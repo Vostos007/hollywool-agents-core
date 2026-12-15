@@ -323,7 +323,9 @@ def test_permit_context_manager_holds_and_releases(hw):
 # --- Ресурсные условия ---------------------------------------------------------
 
 
-def test_start_waits_for_memory_and_load(hw, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("boot_seconds", [0.0, 3600.0])
+def test_start_waits_for_memory_and_load(hw, tmp_path, monkeypatch, capsys, boot_seconds):
+    monkeypatch.setattr(hw.time, "monotonic", lambda: boot_seconds)
     monkeypatch.setenv("HW_PERMIT_MIN_MEM_MB", "999999")  # памяти всегда мало
     sleeps = []
     state = {"n": 0}
@@ -341,7 +343,7 @@ def test_start_waits_for_memory_and_load(hw, tmp_path, monkeypatch, capsys):
     hw.release("tests", index, fd)
     assert len(sleeps) >= 2  # ждал, пока ресурсы не появятся
     err = capsys.readouterr().err
-    assert "жду слот tests" in err and "нагрузка" in err and "память" in err
+    assert err.count("жду слот tests") == 1 and "нагрузка" in err and "память" in err
 
 
 def test_slot_counts_come_from_one_place_and_env(hw, monkeypatch):
@@ -445,7 +447,7 @@ def test_descendant_of_holder_gets_pass_without_new_slot(hw, tmp_path):
     держателями (один из них — предок третьего вызова), третий — потомок
     одного из держателей. Он обязан получить пропуск сразу (fd is None), не
     занимая слот и не дожидаясь освобождения; иначе — взаимоблокировка,
-    как в CI storefront 24.09 (полтора часа простоя, pid 1214356/1214569)."""
+    Synthetic queue contention on an isolated runner."""
     other = _holder(hw, "tests", 0, cmd="чужой держатель")
     inner_pid_path = tmp_path / "inner.pid"
     result_path = tmp_path / "inner_result.json"

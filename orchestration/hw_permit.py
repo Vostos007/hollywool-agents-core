@@ -2940,7 +2940,7 @@ def acquire(kind: str, cmd: list[str], announce=None, sleep=None, take_slot=True
     deadline = None if timeout_s is None else started + timeout_s
     refreshed = 0.0 if claim_token else None
     try:
-        announced = 0.0
+        announced = None
         while True:
             if spend_usd is not None and queue_place((time.monotonic() - started) / 60, spend_usd) == "cloud":
                 raise PermitCloud("ожидание превысило 10 минут: облако")
@@ -3084,7 +3084,7 @@ def acquire(kind: str, cmd: list[str], announce=None, sleep=None, take_slot=True
                         if not cpu_ok and res.get("cpu_psi") is None else ""
                     )
                 )
-            if time.monotonic() - announced >= ANNOUNCE_SEC:
+            if announced is None or time.monotonic() - announced >= ANNOUNCE_SEC:
                 ahead = _ahead(kind, waiter) if take_slot else 0
                 stream = sys.stderr if announce is None else announce
                 if stream is not None:
@@ -3740,7 +3740,8 @@ def cmd_safe_status() -> int:
 
 # --- Сверка держателей CI-слотов с GitHub (status --github-check) ----------------
 #
-# Read-only status check. Network errors produce unknown.\n# сверки — state unknown, status обязан завершаться кодом 0.
+# Read-only status check. Network errors produce unknown.
+# сверки — state unknown, status обязан завершаться кодом 0.
 
 _GH_CHECK_TIMEOUT_S = 15.0  # потолок одного запроса gh api
 _GH_COMPLETED_AGE_S = 120.0  # завершение свежее — сигнал ещё не ставим (just_completed)
