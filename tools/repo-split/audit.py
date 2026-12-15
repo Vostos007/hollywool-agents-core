@@ -1,0 +1,678 @@
+#!/usr/bin/env python3
+"""repo-split audit: nothing is forgotten in a public/private split (SCHEME=snapshot).
+
+    audit.py <repo> --rev <sha> [--report FILE] [--pending FILE]
+
+Reads everything from the commit <rev> (never the working tree): the conf, the deny list, the
+decisions journal and every file. The public set comes from `export.sh list`, the same code that
+publishes. Exit 1 when any finding remains; the report holds paths and signal names, never the
+matched text. Exit 2 on a configuration or tool error.
+
+Checks (each finding names its check):
+  unclassified   a file is neither public (INCLUDE) nor covered by a `private` rule
+  unreviewed     a public file has no `public` decision for its exact blob: every public file is
+                 read once by a reviewer (a regular expression cannot see "this is our server"),
+                 and a change to the file asks again
+  signal         a public file (or a file inside a public archive) shows a private marker that its
+                 decision does not accept: keys, secret assignments, public IPv4, e-mail, phone,
+                 IBAN, host paths, remote access, the repo's deny markers, the repo's domain
+                 signals (below). Every file that is
+                 not plain UTF-8 text carries `binary` (a scan cannot prove it clean): a reviewer
+                 accepts that for the exact blob; archive members are scanned as a hint
+  conflict       a public file is also covered by a `private` rule (the rule wins)
+  depends        a public file names a private file (path literal or Python import)
+  oversized      the private share is above --max-private (files), so too little is open
+
+Informational lists in the report: `could_open` (private files with no signal, no private
+reference and no rule other than a broad directory rule) and `tests_could_open` (private tests
+whose Python import closure is public).
+
+Decisions journal (REPO_SPLIT_DECISIONS, default .github/repo-split.decisions), tab-separated:
+  private <TAB> <path or dir/> <TAB> <reason>
+  public  <TAB> <path> <TAB> <blob sha> <TAB> <accepted signals, comma-separated or -> <TAB> <reason>
+
+Optional domain signals (REPO_SPLIT_SIGNALS_PATH, default .github/repo-split.signals) are read
+from the same commit <rev>: one `name<TAB>Python regex` per line, blank lines and `#` comments
+skipped. Each matches `path + "\n" + content` (inside an archive: the member's name plus its
+content) and is named `domain_<name>` in findings and decisions. A broken signals file is a
+configuration error (exit 2); no file means no domain signals.
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import hashlib
+import io
+import json
+import math
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import warnings
+import zipfile
+
+try:  # optional in some Python builds: checked in run(), a missing one is a tool error (exit 2)
+    import bz2
+    import gzip
+    import lzma
+    import zlib
+    DECODERS_OK = True
+except ImportError:  # pragma: no cover - depends on the interpreter build
+    bz2 = gzip = lzma = zlib = None  # type: ignore[assignment]
+    DECODERS_OK = False
+from pathlib import Path
+from typing import NoReturn
+
+HERE = Path(__file__).resolve().parent
+EXPORT = HERE / "export.sh"
+MAX_ARCHIVE_BYTES = 64 * 1024 * 1024  # unpacked bytes read from one archive, then "archive_too_big"
+
+SIGNALS = {
+    "private_key": r"BEGIN [A-Z ]*PRIVATE KEY",
+    "secret_assignment": r"(?i)\b[a-z0-9_]*(password|passwd|secret|token|api_?key|access_?key|private_?key)[a-z0-9_]*"
+                         r"\s*[:=]\s*['\"]?[A-Za-z0-9+/_\-.]{12,}",
+    "ipv4_public": r"(?<![\d.])(?!(?:10|127|0|255)\.)(?!192\.168\.)(?!172\.(?:1[6-9]|2\d|3[01])\.)"
+                   r"(?!192\.0\.2\.|198\.51\.100\.|203\.0\.113\.)(?:\d{1,3}\.){3}\d{1,3}(?![\d.])",
+    "email": r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@(?!(?:[A-Za-z0-9-]+\.)*(?:example\.(?:com|org|net)|invalid|test|localhost)\b)"
+             r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}",
+    "phone": r"(?<![\w+])\+\d{1,3}[ \-]?\(?\d{1,4}\)?(?:[ \-]?\d{2,4}){2,4}(?!\d)",
+    "iban": r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){3,7}\b",
+    "host_path": r"(?<![\w.])/(?:var/lib|srv|home|root|etc/(?:ssh|systemd|nginx|caddy|repo-split))/",
+    "remote_access": r"\bssh\s+[\w.-]+@|\.ts\.net\b|\btailscale\b",
+}
+
+
+def fail(msg: str) -> NoReturn:
+    """Configuration or tool error: exit 2, never 1 (1 means findings)."""
+    print(f"audit: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+def parse_domain_signals(text: str, source: str) -> dict[str, re.Pattern]:
+    """Domain signals from the repo's signals file: one `name<TAB>Python regex` per line, blank
+    lines and `#` comments skipped. Each becomes `domain_<name>`, matched against the file's path
+    plus its content. Any broken line is a configuration error (exit 2)."""
+    out: dict[str, re.Pattern] = {}
+    for n, line in enumerate(text.split("\n"), 1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        f = line.split("\t")
+        if len(f) != 2:
+            fail(f"{source} line {n}: expected name<TAB>regex (exactly one TAB)")
+        name, expr = f
+        if not re.fullmatch(r"[a-z0-9_]+", name):
+            fail(f"{source} line {n}: the name must be [a-z0-9_]+")
+        if f"domain_{name}" in out:
+            fail(f"{source} line {n}: a second signal named domain_{name}")
+        try:
+            rx = re.compile(expr)
+        except re.error as e:
+            fail(f"{source} line {n}: the expression does not compile: {e}")
+        if rx.search(""):
+            fail(f"{source} line {n}: the expression matches an empty string")
+        out[f"domain_{name}"] = rx
+    return out
+
+
+# Objects exactly as stored: `git replace` must not swap a blob between the tree and the read.
+GIT_ENV = {k: v for k, v in os.environ.items()
+           if k not in ("GIT_REPLACE_REF_BASE", "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS",
+                        "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS")}
+GIT_ENV.update({"GIT_NO_REPLACE_OBJECTS": "1", "LC_ALL": "C"})
+
+
+def gitb(repo: Path, *args: str) -> bytes:
+    r = subprocess.run(["git", "-C", str(repo), *args], check=False, capture_output=True, env=GIT_ENV)
+    if r.returncode != 0:
+        fail(f"git {' '.join(args)}: {r.stderr.decode(errors='replace').strip()}")
+    return r.stdout
+
+
+def git(repo: Path, *args: str) -> str:
+    return gitb(repo, *args).decode()
+
+
+def tree(repo: Path, rev: str) -> dict[str, tuple[str, str]]:
+    """path -> (mode, blob) for every entry of <rev>, links and submodules included."""
+    out = {}
+    for rec in gitb(repo, "ls-tree", "-r", "-z", "--full-tree", rev).split(b"\0"):
+        if rec:
+            meta, path = rec.split(b"\t", 1)
+            mode, _type, sha = meta.decode().split(" ")
+            out[path.decode("utf-8", "surrogateescape")] = (mode, sha)
+    return out
+
+
+def file_at(repo: Path, rev: str, path: str) -> bytes | None:
+    """The blob at <rev>:<path>, None only when the tree has no such entry (read errors exit 2)."""
+    out = gitb(repo, "--literal-pathspecs", "ls-tree", "-z", "--full-tree", rev, "--", path)
+    entries = [e.split(b"\t", 1) for e in out.split(b"\0") if e]
+    exact = [meta for meta, name in entries if name == path.encode("utf-8", "surrogateescape")]
+    if not exact:
+        if entries:  # the name is a directory (or "dir/"): its contents are not the file asked for
+            fail(f"{path} at {rev} is not a file")
+        return None
+    kind, sha = exact[0].decode().split(" ")[1:3]
+    if kind != "blob":
+        fail(f"{path} at {rev} is not a file")
+    return gitb(repo, "cat-file", "blob", sha)
+
+
+def public_set(repo: Path, rev: str, conf: Path, deny: Path) -> tuple[dict[str, str], str]:
+    """(public path -> private path, prefix), computed by export.sh (the code that publishes)."""
+    with tempfile.TemporaryDirectory() as d:
+        env = {**GIT_ENV, "REPO_SPLIT_CONF": str(conf), "REPO_SPLIT_DENY": str(deny)}
+        r = subprocess.run([str(EXPORT), "list", rev, d], cwd=repo, env=env, check=False, capture_output=True)
+        if r.returncode != 0:
+            fail(f"export.sh list failed: {r.stderr.decode('utf-8', 'replace').strip()}")
+        missing = [n for n in ("public", "map", "prefix") if not Path(d, n).is_file()]
+        if missing:
+            fail(f"export.sh list wrote no {', '.join(missing)}")
+        kept = set(Path(d, "public").read_bytes().split(b"\0")) - {b""}
+        pairs = Path(d, "map").read_bytes().split(b"\0")
+        prefix = Path(d, "prefix").read_bytes().decode("utf-8", "surrogateescape")
+    out = {}
+    for pub, src in zip(pairs[0::2], pairs[1::2]):
+        if pub in kept:
+            rel = src.decode("utf-8", "surrogateescape")
+            out[pub.decode("utf-8", "surrogateescape")] = rel if prefix == "." else f"{prefix}/{rel}"
+    return out, prefix
+
+
+def parse_decisions(text: str):
+    """(private rules, public decisions, accepted dependencies). An accepted dependency
+    `depends<TAB>public path<TAB>blob40<TAB>private path<TAB>reason` says a person read that exact
+    blob and confirmed its reference to the private path works in the open repository (it names
+    the public copy that replaces the private original, or is not a file read at all). It holds
+    only for that blob: a changed file needs the decision again."""
+    private_rules, public, depends = [], {}, set()
+    # "\n" only: str.splitlines() also breaks on \x1c, \x1d, \x1e, \x85, \u2028 ..., which would turn
+    # the tail of a comment into a live decision
+    for n, line in enumerate(text.split("\n"), 1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        f = line.split("\t")
+        if f[0] == "private" and len(f) == 3 and f[1] and f[2].strip():
+            private_rules.append(f[1])
+        elif (f[0] == "public" and len(f) == 5 and f[1] and re.fullmatch(r"[0-9a-f]{40}", f[2])
+              and re.fullmatch(r"-|[a-z0-9_]+(,[a-z0-9_]+)*", f[3]) and f[4].strip()):
+            if f[1] in public:
+                fail(f"decisions line {n}: a second public decision for {f[1]}")
+            public[f[1]] = (f[2], set() if f[3] == "-" else set(f[3].split(",")))
+        elif (f[0] == "depends" and len(f) == 5 and f[1] and re.fullmatch(r"[0-9a-f]{40}", f[2])
+              and f[3] and f[4].strip()):
+            if (f[1], f[2], f[3]) in depends:
+                fail(f"decisions line {n}: a second depends decision for {f[1]} -> {f[3]}")
+            depends.add((f[1], f[2], f[3]))
+        else:
+            fail(f"decisions line {n}: not 'private<TAB>path<TAB>reason', "
+                             "'public<TAB>path<TAB>blob<TAB>signals|-<TAB>reason' or "
+                             "'depends<TAB>path<TAB>blob<TAB>private path<TAB>reason' (reason required)")
+    return private_rules, public, depends
+
+
+def covered(path: str, rules: list[str]) -> str | None:
+    for r in rules:
+        if path == r or (r.endswith("/") and path.startswith(r)):
+            return r
+    return None
+
+
+def unpack(name: str, data: bytes, budget: list[int]):
+    """(inner name, bytes) for an archive's members, recursively; raises ValueError if unreadable."""
+    low = name.lower()
+    if not data:
+        raise ValueError("unreadable_archive")
+    single = {".gz": gzip.GzipFile, ".bz2": bz2.BZ2File, ".xz": lzma.LZMAFile}
+    for ext, opener in single.items():
+        if low.endswith(ext) and not low.endswith(".tar" + ext):
+            if budget[0] < 0:  # used up by an earlier member: as on read(negative), never read(-1) = all
+                raise ValueError("unreadable_archive")
+            with opener(fileobj=io.BytesIO(data)) if ext == ".gz" else opener(io.BytesIO(data)) as s:
+                inner = s.read(budget[0] + 1)  # bounded: never more than the budget in memory
+            budget[0] -= len(inner)
+            if budget[0] < 0:
+                raise ValueError("archive_too_big")
+            yield name[: -len(ext)], inner
+            return
+    if data[:2] == b"\x1f\x8b" and not re.search(r"\.(tgz|tar\.gz)$", low):
+        if budget[0] < 0:
+            raise ValueError("unreadable_archive")
+        with gzip.GzipFile(fileobj=io.BytesIO(data)) as s:
+            inner = s.read(budget[0] + 1)
+        budget[0] -= len(inner)
+        if budget[0] < 0:
+            raise ValueError("archive_too_big")
+        yield name, inner
+        return
+    if low.endswith(".zip") or data[:4] == b"PK\x03\x04" or zipfile.is_zipfile(io.BytesIO(data)):
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            for i in z.infolist():
+                if i.flag_bits & 0x1:  # encrypted member: cannot be read without its password
+                    raise ValueError("unreadable_archive")
+                budget[0] -= i.file_size
+                if budget[0] < 0:
+                    raise ValueError("archive_too_big")
+                yield f"{name}!{i.filename}", z.read(i)
+        return
+    if re.search(r"\.(tar|tgz|tar\.(gz|bz2|xz))$", low):
+        with tarfile.open(fileobj=io.BytesIO(data)) as t:
+            for m in t.getmembers():
+                if m.isfile():
+                    budget[0] -= m.size
+                    if budget[0] < 0:
+                        raise ValueError("archive_too_big")
+                    member = t.extractfile(m)
+                    if member is None:
+                        raise ValueError("unreadable_archive")
+                    yield f"{name}!{m.name}", member.read()
+
+
+EMBEDDED = re.compile(rb"PK\x03\x04|PK\x05\x06|PK\x07\x08|\x1f\x8b\x08|BZh[1-9]1AY&SY|\xfd7zXZ\x00|7z\xbc\xaf\x27\x1c|Rar!\x1a\x07")
+ARCHIVE = re.compile(r"\.(gz|bz2|xz|zip|tgz|tar|jar|whl|nupkg|apk|aab|ipa|docx|xlsx|pptx|odt)$", re.IGNORECASE)
+
+
+def deny_hit(deny: Path | None, data: bytes) -> bool:
+    """The repo's deny markers, matched by grep -E exactly as export.sh does (POSIX ERE)."""
+    if deny is None:
+        return False
+    r = subprocess.run(["grep", "-qaE", "-f", str(deny)], input=data, check=False, capture_output=True, env=GIT_ENV)
+    if r.returncode not in (0, 1):
+        fail(f"deny list: grep -E failed: {r.stderr.decode(errors='replace').strip()}")
+    return r.returncode == 0
+
+
+# What a damaged or unsupported archive raises. Anything else (MemoryError, a bug) is a tool
+# error: it reaches run() and exits 2, never "unreadable_archive".
+DECODER_ERRORS: tuple[type[BaseException], ...] = (
+    ValueError, EOFError, OSError, zipfile.BadZipFile, zipfile.LargeZipFile, tarfile.TarError,
+    NotImplementedError, struct.error,  # encrypted zip members are refused before reading
+) + ((zlib.error, lzma.LZMAError) if DECODERS_OK else ())
+
+
+def is_text(data: bytes) -> bool:
+    """Plain UTF-8 text with no NUL and no embedded archive: the only content a scan can read whole."""
+    if b"\0" in data or EMBEDDED.search(data):
+        return False
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def signals_of(name: str, data: bytes, rx: dict[str, re.Pattern], budget: list[int],
+               deny: Path | None = None, member: str | None = None) -> set[str]:
+    """Signal names of one file. The one hard rule: a file that is not plain UTF-8 text (NUL,
+    invalid UTF-8, a compressed-stream or archive signature anywhere) carries `binary`, and only a
+    decision for the exact blob that accepts `binary` clears it; a person looked at it. Unpacking
+    archives is a hint on top: what it finds in members is named, and an archive it cannot read
+    whole is `unreadable_archive` or `archive_too_big`. Recognising every container format is not
+    a guarantee and is not attempted. A `domain_*` signal (the repo's signals file) matches the
+    path plus the content, so a path or a member name alone can be the finding."""
+    found = {"deny_marker"} if deny_hit(deny, data) else set()
+    text = data.decode("utf-8") if is_text(data) else data.decode("latin-1")
+    # a domain_* signal matches the path plus the content (archive members: name plus content);
+    # the built-in signals stay content-only
+    # a member of a ZIP/TAR is matched by its own name inside the archive, not by the composed
+    # `archive!member` label (ревью Codex #904, п. 1)
+    own = name if member is None else member
+    found |= {k for k, r in rx.items() if r.search(f"{own}\n{text}" if k.startswith("domain_") else text)}
+    if not is_text(data):
+        found.add("binary")  # every non-text file, archives included: no magic bytes exempt one
+    if ARCHIVE.search(name) or EMBEDDED.search(data) or zipfile.is_zipfile(io.BytesIO(data)):
+        try:
+            members = list(unpack(name, data, budget))
+        except RecursionError:
+            raise  # a RuntimeError subclass, but the audit ran out of stack: tool error, exit 2
+        except OSError as e:
+            if e.errno is not None:
+                raise  # a system error (ENOMEM, EIO, ...): tool error, exit 2
+            return found | {"unreadable_archive"}  # bz2 and gzip report bad data as OSError without errno
+        except DECODER_ERRORS as e:
+            return found | {"archive_too_big" if str(e) == "archive_too_big" else "unreadable_archive"}
+        if not members or all(not payload for _, payload in members):
+            found.add("unreadable_archive")
+        for inner, payload in members:
+            # built-in signals also look at the member name alone; a domain signal sees the
+            # member name and content together, as the signals file format says (п. 2)
+            found |= {k for k, r in rx.items() if not k.startswith("domain_") and r.search(inner)}
+            label = inner[len(name) + 1:] if inner.startswith(name + "!") else inner
+            found |= signals_of(inner, payload, rx, budget, deny, member=label)
+        return found
+    return found
+
+
+PATH_TOKEN = re.compile(r"[\w./@+~${}-]+")
+ROOT_LEAD = re.compile(r"(?:(?:\.\.?|~|\$\{?\w+\}?)/)+")
+
+
+def path_refs(text: str, names: set[str], deep: set[str], longest: int | None = None,
+              spaced: set[str] | None = None) -> set[str]:
+    """Private paths named in <text>: a path-like token equals a private path, or ends with
+    "/<private path with a directory>" (./x, $ROOT/x, ../x). A bare root name counts only whole."""
+    if spaced is None:  # names that are not one path token (a space ...): found as a substring
+        spaced = {n for n in names if not PATH_TOKEN.fullmatch(n)}
+    out = {n for n in spaced if n in text}
+    for tok in PATH_TOKEN.findall(text):
+        tok = tok.rstrip(".")
+        lead = ROOT_LEAD.match(tok)
+        if lead and tok[lead.end():] in names:
+            out.add(tok[lead.end():])
+        if tok in names:
+            out.add(tok)
+        # only suffixes no longer than the longest private name can match: bounded work per token
+        limit = max(map(len, deep), default=0) if longest is None else longest
+        i = tok.find("/", max(0, len(tok) - limit - 1))
+        while i != -1:
+            if tok[i + 1:] in deep:
+                out.add(tok[i + 1:])
+            i = tok.find("/", i + 1)
+    return out
+
+
+def py_imports(text: str, path: str = "") -> set[str]:
+    """Imported module names; relative imports resolved against <path>'s directory."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # SyntaxWarning of the scanned file, not of the audit
+            t = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return set()
+    mods = set()
+    for n in ast.walk(t):
+        if isinstance(n, ast.Import):
+            mods |= {a.name for a in n.names}
+        elif (isinstance(n, ast.Call) and n.args and isinstance(n.args[0], ast.Constant)
+              and isinstance(n.args[0].value, str)
+              and ((isinstance(n.func, ast.Attribute) and n.func.attr == "import_module"
+                    and isinstance(n.func.value, ast.Name) and n.func.value.id == "importlib")
+                   or (isinstance(n.func, ast.Name) and n.func.id in ("import_module", "__import__")))):
+            mods.add(n.args[0].value)  # importlib.import_module("pkg.mod"), __import__("pkg.mod")
+        elif isinstance(n, ast.ImportFrom):
+            if n.level:
+                pkg = path.split("/")[:-1]
+                if n.level - 1 > len(pkg):
+                    continue
+                pkg = pkg[: len(pkg) - (n.level - 1)]
+                base = ".".join(pkg + ([n.module] if n.module else []))
+            else:
+                base = n.module or ""
+            if base:
+                mods.add(base)
+                mods |= {f"{base}.{a.name}" for a in n.names}
+    return mods
+
+
+def module_files(mod: str, files: set[str], prefix: str = ".") -> set[str]:
+    base = mod.replace(".", "/")
+    out = set()
+    roots = ("", "src/", "scripts/", "tests/", "tools/", "lib/")
+    if prefix != ".":
+        roots += tuple(f"{prefix}/{r}" for r in roots)
+    for root in roots:
+        for cand in (f"{root}{base}.py", f"{root}{base}/__init__.py"):
+            if cand in files:
+                out.add(cand)
+    return out
+
+
+def percent(text: str) -> float:
+    """A finite number from 0 to 100 (nan, inf and out-of-range values are refused, exit 2)."""
+    try:
+        v = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {text}") from None
+    if not math.isfinite(v) or not 0 <= v <= 100:
+        raise argparse.ArgumentTypeError(f"must be a finite number from 0 to 100: {text}")
+    return v
+
+
+def write_outputs(a: argparse.Namespace, report: dict, pending: list[str]) -> None:
+    if a.report:
+        a.report.write_text(json.dumps(report, ensure_ascii=True, indent=1))
+    if a.pending:
+        a.pending.write_bytes(("\n".join(pending) + ("\n" if pending else "")).encode("utf-8", "surrogateescape"))
+
+
+class BlobReader:
+    """One Git process per audit. Only immutable content is reused, never verdicts."""
+
+    def __init__(self, process):
+        self.process = process
+        self.cache = {}
+        self.remaining = 16 * 1024 * 1024
+
+    def read(self, oid: str) -> bytes:
+        if oid in self.cache:
+            return self.cache[oid]
+        if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", oid):
+            fail("invalid blob id")
+        request = oid.encode("ascii")
+        self.process.stdin.write(request + b"\n")
+        self.process.stdin.flush()
+        stream = self.process.stdout
+        header = stream.readline(128)
+        match = re.fullmatch(request + rb" blob ([0-9]+)\n", header)
+        if not match:
+            fail(f"missing or invalid Git blob header for {oid}")
+        size = int(match[1])
+        data = stream.read(size)
+        if len(data) != size or stream.read(1) != b"\n":
+            fail(f"incomplete Git blob {oid}")
+        if size <= self.remaining:
+            self.cache[oid] = data
+            self.remaining -= size
+        return data
+
+    def finish(self):
+        self.process.stdin.close()
+        if self.process.stdout.read(1) or self.process.wait() != 0:
+            fail("git cat-file --batch failed or returned trailing data")
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("repo", type=Path)
+    ap.add_argument("--rev", required=True)
+    ap.add_argument("--report", type=Path)
+    ap.add_argument("--pending", type=Path, help="write public files that need a review decision (path, blob)")
+    ap.add_argument("--max-private", type=percent, default=10.0, help="percent of files, 0-100 (default 10)")
+    a = ap.parse_args(argv)
+    repo = a.repo.resolve()
+    if git(repo, "rev-parse", "--is-bare-repository").strip() == "false":
+        repo = Path(git(repo, "rev-parse", "--show-toplevel").removesuffix("\n"))
+    rev = git(repo, "rev-parse", "--verify", f"{a.rev}^{{commit}}").strip()
+    if git(repo, "for-each-ref", "--format=%(refname)", "refs/replace/"):
+        fail("the repository has refs/replace/: objects could read differently from the tree")
+
+    conf_name = os.environ.get("REPO_SPLIT_CONF_PATH", ".github/repo-split.conf")
+    deny_name = os.environ.get("REPO_SPLIT_DENY_PATH", ".github/repo-split.deny")
+    sig_name = os.environ.get("REPO_SPLIT_SIGNALS_PATH", ".github/repo-split.signals")
+    dec_name = os.environ.get("REPO_SPLIT_DECISIONS", ".github/repo-split.decisions")
+    conf_b, deny_b, dec_b, sig_b = (file_at(repo, rev, n) for n in (conf_name, deny_name, dec_name, sig_name))
+    if conf_b is None or deny_b is None:
+        fail(f"{conf_name} and {deny_name} must exist at {rev}")
+    if b"SCHEME=snapshot" not in conf_b:
+        fail("audit works on SCHEME=snapshot")
+    try:
+        private_rules, decided, accepted_depends = parse_decisions((dec_b or b"").decode("utf-8"))
+    except UnicodeDecodeError:
+        fail(f"{dec_name} is not UTF-8")
+    domain_rx = {}
+    if sig_b is not None:
+        try:
+            domain_rx = parse_domain_signals(sig_b.decode("utf-8"), sig_name)
+        except UnicodeDecodeError:
+            fail(f"{sig_name} is not UTF-8")
+
+    with tempfile.TemporaryDirectory() as d:
+        conf, deny = Path(d, "conf"), Path(d, "deny")
+        conf.write_bytes(conf_b)
+        deny.write_bytes(deny_b)
+        pub, prefix = public_set(repo, rev, conf, deny)
+
+    with subprocess.Popen(["git", "-C", str(repo), "cat-file", "--batch"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=GIT_ENV) as process:
+        return scan(a, repo, rev, pub, prefix, domain_rx, deny_b, private_rules,
+                    decided, accepted_depends, BlobReader(process))
+
+
+def scan(a, repo, rev, pub, prefix, domain_rx, deny_b, private_rules,
+         decided, accepted_depends, reader):
+    entries = tree(repo, rev)
+    files = set(entries)
+    pub_src = set(pub.values())
+    rx = {k: re.compile(v) for k, v in SIGNALS.items()}
+    rx.update(domain_rx)
+    markers = [l for l in deny_b.split(b"\n") if not re.fullmatch(rb"\s*(#.*)?", l)]
+    work = Path(tempfile.mkdtemp(prefix="repo-split-audit-"))
+    deny_file = work / "deny"
+    deny_file.write_bytes(b"\n".join(markers) + b"\n")
+    deny_arg = deny_file if markers else None
+    deny_hit(deny_arg, b"")  # a broken pattern is a configuration error (exit 2), not "no match"
+
+    findings, pending = [], []
+    # 1. every file is public or under a private rule
+    for f in sorted(files):
+        if f not in pub_src and not covered(f, private_rules):
+            findings.append({"check": "unclassified", "path": f})
+    # 1b. a private rule wins over INCLUDE: a public file whose private path (or public path) a rule
+    #     covers is a conflict, whatever its decision says
+    #     A rule naming exactly one private file that an INCLUDE src:dst copy replaces at the same
+    #     path (no PREFIX: both layouts share coordinates) is the intended pairing, not a conflict.
+    #     References to the replaced original stay `depends`: whether a reference reaches the copy
+    #     cannot be read from the text (Codex, rounds 1-11 on #871).
+    for public_path, src in sorted(pub.items()):
+        replaces = prefix == "." and src != public_path and public_path in files
+        rules = [r for r in private_rules if not (replaces and r == public_path)]
+        rule = covered(src, private_rules) or covered(public_path, rules)
+        if rule:
+            findings.append({"check": "conflict", "path": public_path, "private": src, "rule": rule})
+    # 2-4. every public file: reviewed for its exact blob, no unaccepted signal, no private reference
+    private_files = files - pub_src
+    names = set()
+    for p in private_files:
+        names.add(p)
+        if prefix != "." and p.startswith(prefix + "/"):
+            names.add(p[len(prefix) + 1:])  # as code under the prefix writes it
+    # the private files each name can stand for (cfg/key and, under PREFIX=app, app/cfg/key): a
+    # depends decision removes a name only while it stands for exactly the file the person confirmed
+    named_by = {}
+    for p in private_files:
+        named_by.setdefault(p, set()).add(p)
+        if prefix != "." and p.startswith(prefix + "/"):
+            named_by.setdefault(p[len(prefix) + 1:], set()).add(p)
+    deep = {n for n in names if "/" in n}
+    longest = max(map(len, deep), default=0)
+    spaced = {n for n in names if not PATH_TOKEN.fullmatch(n)}  # once, not per file
+    def private_refs(path: str, text: str) -> set[str]:
+        """Private files that <text> (the file at <path>) names: path tokens and Python imports."""
+        refs = path_refs(text, names, deep, longest, spaced)
+        if path.endswith(".py"):
+            for mod in py_imports(text, path):
+                refs |= module_files(mod, files, prefix) & private_files
+        return refs - {path}
+
+    for public_path, src in sorted(pub.items()):
+        mode, blob = entries[src]
+        decision = decided.get(public_path)
+        if not decision or decision[0] != blob:
+            findings.append({"check": "unreviewed", "path": public_path, "blob": blob,
+                             "stale": bool(decision)})
+            pending.append(f"{public_path}\t{blob}")
+        accepted = decision[1] if decision and decision[0] == blob else set()
+        data = reader.read(blob)
+        sig = signals_of(public_path, data, rx, [MAX_ARCHIVE_BYTES], deny_arg) - accepted
+        if sig:
+            findings.append({"check": "signal", "path": public_path, "signals": sorted(sig)})
+        if b"\0" not in data[:8000]:
+            text = data.decode("utf-8", "replace")
+            refs = private_refs(src, text) - {src}
+            confirmed = {priv for pp, b, priv in accepted_depends if pp == public_path and b == blob}
+            refs = {n for n in refs if not (len(named_by.get(n, ())) == 1 and named_by[n] <= confirmed)}
+            if refs:
+                findings.append({"check": "depends", "path": public_path, "private": sorted(refs)[:20]})
+    # 5. private share
+    share = 100.0 * len(private_files) / max(len(files), 1)
+    if share > a.max_private:
+        findings.append({"check": "oversized", "private_percent": round(share, 1), "max": a.max_private})
+
+    # informational: private files that look openable, private tests with a public closure
+    could_open = []
+    for f in sorted(private_files):
+        rule = covered(f, private_rules)
+        mode, blob = entries[f]
+        if mode not in ("100644", "100755") or rule == f:
+            continue
+        data = reader.read(blob)
+        if signals_of(f, data, rx, [MAX_ARCHIVE_BYTES], deny_arg):
+            continue
+        try:
+            if is_text(data) and private_refs(f, data.decode("utf-8")):
+                continue  # it names another private file: opening it alone would break
+        except (RecursionError, MemoryError):  # the parser's stack overflow is a MemoryError
+            continue  # too deep to parse: not suggested (a hint list, not a finding)
+        could_open.append(f)
+    tests_could_open = []
+    py_cache: dict[str, set[str]] = {}
+
+    def closure(f: str, seen: set[str]) -> set[str]:
+        if f in seen or not f.endswith(".py") or entries[f][0] not in ("100644", "100755"):
+            return seen  # a submodule or a link is not a Python file to read
+        seen.add(f)
+        if f not in py_cache:
+            text = reader.read(entries[f][1]).decode("utf-8", "replace")
+            py_cache[f] = set().union(*[module_files(m, files, prefix) for m in py_imports(text, f)] or [set()])
+        for dep in py_cache[f]:
+            closure(dep, seen)
+        return seen
+
+    for f in sorted(private_files):
+        if not re.search(r"(^|/)test_[^/]*\.py$", f):
+            continue
+        try:
+            if (closure(f, set()) - {f}) <= pub_src:
+                tests_could_open.append(f)
+        except (RecursionError, MemoryError):  # the parser's stack overflow is a MemoryError
+            continue  # too deep to parse or to follow: not suggested (a hint list, not a finding)
+
+    reader.finish()
+    report = {"audit_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(), "rev": rev, "files": len(files), "public": len(pub), "private": len(private_files),
+              "private_percent": round(share, 1), "findings": findings,
+              "could_open": could_open, "tests_could_open": tests_could_open}
+    try:
+        write_outputs(a, report, pending)
+    except OSError as e:
+        fail(f"cannot write the report: {e}")
+    counts: dict[str, int] = {}
+    for f in findings:
+        counts[f["check"]] = counts.get(f["check"], 0) + 1
+    print(f"files {len(files)}, public {len(pub)}, private {len(private_files)} ({share:.1f}%)", file=sys.stderr)
+    print(f"findings: {counts or 'none'}; could open: {len(could_open)} files, {len(tests_could_open)} tests",
+          file=sys.stderr)
+    shutil.rmtree(work, ignore_errors=True)
+    return 1 if findings else 0
+
+
+def run(argv: list[str] | None = None) -> int:
+    """main() with one rule: 1 only for findings; anything unexpected is exit 2."""
+    if not DECODERS_OK:
+        print("audit: this Python lacks one of the bz2, gzip, lzma, zlib modules", file=sys.stderr)
+        return 2
+    try:
+        return main(argv)
+    except SystemExit:
+        raise
+    except BaseException as e:  # noqa: BLE001 - KeyboardInterrupt, OSError, bugs: never exit 1
+        print(f"audit: tool error: {type(e).__name__}: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(run())

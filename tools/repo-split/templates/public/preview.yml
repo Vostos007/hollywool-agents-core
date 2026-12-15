@@ -1,0 +1,63 @@
+name: preview
+
+# repo-split public side (canon: public-private-split). Runs only on free GitHub-hosted runners;
+# a self-hosted runner is never attached to a public repository.
+# The private repo's public-ci waits for a push run of THIS file on preview/pr-<N> and the exact
+# exported commit, so keep the file name and keep it the single aggregate result.
+on:
+  push:
+    branches: [main, 'preview/**']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  # The account shares 20 concurrent jobs across all public repos: drop superseded runs.
+  group: preview-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      files: ${{ steps.diff.outputs.files }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: diff
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          base=$(git merge-base origin/main HEAD 2>/dev/null || echo "${BEFORE:-HEAD~1}")
+          # --no-renames lists both sides of a move; -z keeps non-ASCII names unquoted.
+          git diff --no-renames --name-only -z "$base" HEAD | tr '\0' '\n' > files.txt
+          echo "files=$(jq -Rsc 'split("\n") | map(select(length > 0))' files.txt)" >> "$GITHUB_OUTPUT"
+
+  # PROJECT CHECKS: add jobs here (call reusable workflows of this repo). Pin every action by
+  # full commit SHA, keep permissions read-only, no secrets in jobs that build untrusted code.
+  checks:
+    needs: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: echo "replace with the project's checks"
+
+  preview-result:
+    if: always()
+    needs: [changes, checks]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: |
+          echo "$RESULTS"
+          jq -e 'all(.[]; . == "success" or . == "skipped")' <<<"$RESULTS" >/dev/null

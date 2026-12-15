@@ -1,0 +1,169 @@
+name: public-preview
+
+# repo-split merge gate for private PRs (canon: public-private-split). Two required checks:
+#  - export-guard: a PR changes either the public prefix or private files, never both (in total and
+#    in every commit), so a commit message written about private work never becomes public.
+#  - public-ci: for ready PRs that change the prefix, pushes the exported tree to the public repo as
+#    preview/pr-<N> (after gitleaks and the export guards) and waits for the public preview workflow,
+#    which runs the checks on free public runners. Draft PRs skip it; label "preview" runs a draft.
+# Scripts and configuration always come from main (reviewed), never from the PR. That is a
+# consistency guard, not a secret boundary: without environment secrets (GitHub Free, private repo)
+# a pushed branch can edit this workflow. Only collaborators can push.
+# Rendered by tools/repo-split/repo-split.sh render: __KEY_LABEL__, __GITLEAKS_BIN__.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled, closed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: public-preview-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  export-guard:
+    if: github.event.action != 'closed'
+    runs-on: [self-hosted, __KEY_LABEL__]
+    timeout-minutes: 5
+    outputs:
+      public: ${{ steps.scope.outputs.public }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          path: src
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: main
+          path: trusted
+          sparse-checkout: |
+            /tools/repo-split/
+            /.github/repo-split.conf
+          sparse-checkout-cone-mode: false
+      - id: scope
+        working-directory: src
+        env:
+          REPO_SPLIT_CONF: ${{ github.workspace }}/trusted/.github/repo-split.conf
+        # HEAD is the PR merge commit: HEAD^1 is the base, HEAD^2 the PR head.
+        run: ../trusted/tools/repo-split/guard-pr.sh HEAD^1 HEAD^2 >> "$GITHUB_OUTPUT"
+
+  public-ci:
+    needs: export-guard
+    if: >-
+      github.event.action != 'closed' && needs.export-guard.outputs.public == 'true' &&
+      (!github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'preview'))
+    runs-on: [self-hosted, __KEY_LABEL__]
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          path: src
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: main
+          path: trusted
+          sparse-checkout: |
+            /tools/repo-split/
+            /.github/repo-split.conf
+            /.github/repo-split.deny
+            **/.gitleaksignore
+          sparse-checkout-cone-mode: false
+      - name: configuration from main
+        run: |
+          set -euo pipefail
+          conf=trusted/.github/repo-split.conf
+          repo=$(sed -n 's/^PUBLIC_REPO=//p' "$conf" | tail -n 1)
+          prefix=$(sed -n 's/^PREFIX=//p' "$conf" | tail -n 1)
+          [[ $repo =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "::error::bad PUBLIC_REPO"; exit 1; }
+          [[ $prefix = . || $prefix =~ ^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$ ]] || { echo "::error::bad PREFIX"; exit 1; }
+          {
+            echo "PUBLIC_REPO=$repo"
+            echo "REPO_SPLIT_CONF=$GITHUB_WORKSPACE/$conf"
+            echo "REPO_SPLIT_DENY=$GITHUB_WORKSPACE/trusted/.github/repo-split.deny"
+            echo "GITLEAKS_IGNORE=$GITHUB_WORKSPACE/trusted/$prefix/.gitleaksignore"
+          } >> "$GITHUB_ENV"
+      - name: deploy key of the public repo
+        env:
+          KEY: ${{ secrets.PUBLIC_REPO_DEPLOY_KEY }}
+        run: |
+          [ -n "$KEY" ] || { echo "::error::Secret PUBLIC_REPO_DEPLOY_KEY is not set"; exit 1; }
+          install -m 700 -d "$RUNNER_TEMP/ssh"
+          printf '%s\n' "$KEY" > "$RUNNER_TEMP/ssh/key" && chmod 600 "$RUNNER_TEMP/ssh/key"
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$RUNNER_TEMP/ssh/known_hosts" # pinned: api.github.com/meta, SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU
+          echo "GIT_SSH_COMMAND=ssh -i $RUNNER_TEMP/ssh/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/ssh/known_hosts" >> "$GITHUB_ENV"
+      - name: push preview/pr-${{ github.event.pull_request.number }} to the public repo
+        id: push
+        working-directory: src
+        env:
+          GITLEAKS_BIN: __GITLEAKS_BIN__
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: ../trusted/tools/repo-split/export.sh preview "$PR_NUMBER"
+      - run: rm -rf "$RUNNER_TEMP/ssh"
+        if: always()
+      - name: wait for the public preview workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TIP: ${{ steps.push.outputs.tip }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          url="https://github.com/$PUBLIC_REPO/commit/$TIP/checks"
+          echo "Public checks: $url" | tee -a "$GITHUB_STEP_SUMMARY"
+          # Only a push run of .github/workflows/preview.yml on this branch and this commit counts,
+          # not any check that happens to be named like the result.
+          api="https://api.github.com/repos/$PUBLIC_REPO/actions/runs?head_sha=$TIP&branch=preview/pr-$PR_NUMBER&event=push&per_page=50"
+          for i in $(seq 1 170); do
+            body=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" "$api" 2>/dev/null || curl -fsS "$api" || echo '{}')
+            run=$(jq -r --arg sha "$TIP" '[.workflow_runs[]? | select(.path == ".github/workflows/preview.yml" and .head_sha == $sha)]
+                  | sort_by(.created_at) | last // empty | "\(.status) \(.conclusion) \(.html_url)"' <<<"$body")
+            if [ -n "$run" ]; then
+              read -r status conclusion link <<<"$run"
+              if [ "$status" = completed ]; then
+                echo "public preview: $conclusion ($link)" | tee -a "$GITHUB_STEP_SUMMARY"
+                [ "$conclusion" = success ] && exit 0
+                echo "::error::Public checks failed: $link"; exit 1
+              fi
+            fi
+            sleep 30
+          done
+          echo "::error::Timed out waiting for public checks: $url"; exit 1
+
+  cleanup:
+    # Closed or merged: the preview branch is no longer needed.
+    if: github.event.action == 'closed'
+    runs-on: [self-hosted, __KEY_LABEL__]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: main
+          sparse-checkout: |
+            /.github/repo-split.conf
+          sparse-checkout-cone-mode: false
+      - env:
+          KEY: ${{ secrets.PUBLIC_REPO_DEPLOY_KEY }}
+          N: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          [ -n "$KEY" ] || exit 0
+          repo=$(sed -n 's/^PUBLIC_REPO=//p' .github/repo-split.conf | tail -n 1)
+          [[ $repo =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "::error::bad PUBLIC_REPO"; exit 1; }
+          install -m 700 -d "$RUNNER_TEMP/ssh"
+          printf '%s\n' "$KEY" > "$RUNNER_TEMP/ssh/key" && chmod 600 "$RUNNER_TEMP/ssh/key"
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$RUNNER_TEMP/ssh/known_hosts" # pinned: api.github.com/meta, SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/ssh/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/ssh/known_hosts"
+          rc=0; git ls-remote --exit-code "git@github.com:$repo.git" "refs/heads/preview/pr-$N" >/dev/null || rc=$?
+          case $rc in
+            0) git push "git@github.com:$repo.git" ":refs/heads/preview/pr-$N" ;;
+            2) echo "no preview branch" ;;
+            *) echo "::error::ls-remote failed ($rc)"; exit 1 ;;
+          esac
+      - run: rm -rf "$RUNNER_TEMP/ssh"
+        if: always()

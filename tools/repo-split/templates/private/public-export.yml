@@ -1,0 +1,44 @@
+name: public-export
+
+# repo-split (canon: public-private-split). Private main is the single source of truth. Every push
+# to main publishes the prefix to the public repository's main as a fast-forward, after the
+# export guards and gitleaks. The public repo's own CI then runs on free public runners.
+# Rendered by tools/repo-split/repo-split.sh render: __KEY_LABEL__, __GITLEAKS_BIN__.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: public-export
+  cancel-in-progress: false # every export must finish, in order
+
+jobs:
+  export:
+    # A manual run can pick any branch; only main may publish (its export.sh is the reviewed one).
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, __KEY_LABEL__]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: deploy key of the public repo
+        env:
+          KEY: ${{ secrets.PUBLIC_REPO_DEPLOY_KEY }}
+        run: |
+          [ -n "$KEY" ] || { echo "::error::Secret PUBLIC_REPO_DEPLOY_KEY is not set"; exit 1; }
+          install -m 700 -d "$RUNNER_TEMP/ssh"
+          printf '%s\n' "$KEY" > "$RUNNER_TEMP/ssh/key" && chmod 600 "$RUNNER_TEMP/ssh/key"
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$RUNNER_TEMP/ssh/known_hosts" # pinned: api.github.com/meta, SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU
+          echo "GIT_SSH_COMMAND=ssh -i $RUNNER_TEMP/ssh/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/ssh/known_hosts" >> "$GITHUB_ENV"
+      - name: export to public main
+        env:
+          GITLEAKS_BIN: __GITLEAKS_BIN__
+        run: tools/repo-split/export.sh main
+      - if: always()
+        run: rm -rf "$RUNNER_TEMP/ssh"

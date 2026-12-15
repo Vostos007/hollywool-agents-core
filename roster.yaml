@@ -1,0 +1,5 @@
+models:
+  - id: example
+    can: [worker]
+  - id: backup
+    can: [worker]

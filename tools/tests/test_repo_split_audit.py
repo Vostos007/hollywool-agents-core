@@ -1,0 +1,1507 @@
+"""repo-split audit.py: every file is classified, every public file is reviewed, nothing private leaks."""
+from __future__ import annotations
+
+import gzip
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+AUDIT = Path(__file__).resolve().parents[1] / "repo-split" / "audit.py"
+CONF = """PUBLIC_REPO=example/public
+SCHEME=snapshot
+PREFIX=.
+INCLUDE=src
+EXCLUDE=src/hidden
+"""
+
+
+def git(repo: Path, *args: str, input_text: str | None = None) -> str:
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True,
+                          input=input_text).stdout
+
+
+def blob(repo: Path, path: str) -> str:
+    return git(repo, "hash-object", str(repo / path)).strip()
+
+
+class Repo:
+    def __init__(self, root: Path):
+        self.root = root
+        root.mkdir()
+        git(root, "init", "-q", "-b", "main")
+        git(root, "config", "user.name", "t")
+        git(root, "config", "user.email", "t@example.com")
+        self.write(".github/repo-split.conf", CONF)
+        self.write(".github/repo-split.deny", "internal-db-name\n")
+        self.private_rules = [".github/", "src/hidden/"]
+        self.public: dict[str, str] = {}
+        self.accepted: list[tuple[str, str]] = []  # (open path, private path): depends decisions
+
+    def write(self, path: str, data: str | bytes) -> None:
+        p = self.root / path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data.encode() if isinstance(data, str) else data)
+
+    def approve(self, path: str, signals: str = "-") -> None:
+        self.public[path] = signals
+
+    def audit(self, *extra: str) -> tuple[int, dict, str]:
+        lines = [f"private\t{r}\ttest rule" for r in self.private_rules]
+        lines += [f"public\t{p}\t{blob(self.root, p)}\t{s}\tread by a reviewer" for p, s in self.public.items()]
+        lines += [f"depends\t{p}\t{blob(self.root, p)}\t{d}\treaches the open copy" for p, d in self.accepted]
+        self.write(".github/repo-split.decisions", "\n".join(lines) + "\n")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "--allow-empty", "-m", "c")
+        report = self.root.parent / "report.json"
+        r = subprocess.run([sys.executable, str(AUDIT), str(self.root), "--rev", "HEAD", "--report", str(report), *extra],
+                           capture_output=True, text=True)
+        data = json.loads(report.read_text()) if report.exists() and r.returncode in (0, 1) else {}
+        return r.returncode, data, r.stderr
+
+
+def checks(report: dict) -> dict[str, list]:
+    out: dict[str, list] = {}
+    for f in report["findings"]:
+        out.setdefault(f["check"], []).append(f)
+    return out
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Repo:
+    r = Repo(tmp_path / "priv")
+    r.write("src/a.py", "print('open')\n")
+    r.write("src/hidden/conf.py", "DB = 1\n")
+    r.approve("src/a.py")
+    return r
+
+
+def test_clean_split_passes(repo):
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 0, err
+    assert rep["findings"] == []
+    assert rep["public"] == 1
+
+
+def test_file_outside_include_and_rules_is_unclassified(repo):
+    repo.write("notes/plan.md", "x\n")
+    code, rep, _ = repo.audit("--max-private", "100")
+    assert code == 1
+    assert [f["path"] for f in checks(rep)["unclassified"]] == ["notes/plan.md"]
+
+
+def test_public_file_without_decision_and_after_change_is_unreviewed(repo):
+    repo.write("src/b.py", "print('b')\n")
+    code, rep, _ = repo.audit("--max-private", "100")
+    assert code == 1
+    assert [(f["path"], f["stale"]) for f in checks(rep)["unreviewed"]] == [("src/b.py", False)]
+    repo.approve("src/b.py")
+    assert repo.audit("--max-private", "100")[0] == 0
+    # change after the decision: the old decision no longer counts
+    decisions = (repo.root / ".github/repo-split.decisions").read_text()
+    repo.write("src/b.py", "print('changed')\n")
+    repo.write(".github/repo-split.decisions", decisions)
+    git(repo.root, "add", "-A")
+    git(repo.root, "commit", "-q", "-m", "change")
+    report = repo.root.parent / "r2.json"
+    r = subprocess.run([sys.executable, str(AUDIT), str(repo.root), "--rev", "HEAD", "--report", str(report),
+                        "--max-private", "100"], capture_output=True, text=True)
+    assert r.returncode == 1
+    got = checks(json.loads(report.read_text()))["unreviewed"]
+    assert [(f["path"], f["stale"]) for f in got] == [("src/b.py", True)]
+
+
+KEY = "-----BEGIN " + "RSA PRIVATE KEY-----"
+CANARIES = {
+    "private_key": KEY + "\n",
+    "secret_assignment": "api" + "_key = '" + "Ab12" * 4 + "'\n",
+    "ipv4_public": "host = '8.8." + "4.4'\n",
+    "email": "write to boss" + "@demo-mail.example\n",
+    "phone": "call +33 6 12 34 56 78\n",
+    "iban": "FR76 3000 6000 0112 3456 7890 189\n",
+    "host_path": "open('/var/" + "lib/orca/x')\n",
+    "remote_access": "ssh deploy" + "@box\n",
+    "deny_marker": "url = 'internal-db-name'\n",
+}
+
+
+@pytest.mark.parametrize("signal", sorted(CANARIES))
+def test_each_private_signal_is_caught(repo, signal):
+    repo.write("src/leak.txt", CANARIES[signal])
+    repo.approve("src/leak.txt")
+    code, rep, _ = repo.audit("--max-private", "100")
+    assert code == 1
+    assert signal in checks(rep)["signal"][0]["signals"]
+
+
+def test_accepted_signal_for_the_exact_blob_is_not_a_finding(repo):
+    repo.write("src/doc.md", "contact: team" + "@demo-mail.example\n")
+    repo.approve("src/doc.md", "email")
+    assert repo.audit("--max-private", "100")[0] == 0
+
+
+# ---- domain signals from .github/repo-split.signals ----
+
+SIGFILE = ("# shop domain signals\n"
+           "payment\t(?i)payment|unpaid\n"
+           "returns\treturns_vendor/\n"
+           "\n")
+
+
+def test_domain_signal_matched_by_content(repo):
+    repo.write(".github/repo-split.signals", SIGFILE)
+    repo.write("src/leak.php", "handle_payment($order);\n")
+    repo.approve("src/leak.php")
+    code, rep, _ = repo.audit("--max-private", "100")
+    assert code == 1
+    assert checks(rep)["signal"][0] == {"check": "signal", "path": "src/leak.php", "signals": ["domain_payment"]}
+
+
+def test_domain_signal_matched_by_path_alone(repo):
+    repo.write(".github/repo-split.signals", SIGFILE)
+    repo.write("src/returns_vendor/notice.php", "plain text\n")
+    repo.approve("src/returns_vendor/notice.php")
+    code, rep, _ = repo.audit("--max-private", "100")
+    assert code == 1
+    assert checks(rep)["signal"][0] == {"check": "signal", "path": "src/returns_vendor/notice.php", "signals": ["domain_returns"]}
+
+
+def test_domain_signal_decision_holds_only_for_its_exact_blob(repo):
+    repo.write(".github/repo-split.signals", SIGFILE)
+    repo.write("src/pay.php", "payment step\n")
+    repo.approve("src/pay.php", "domain_payment")
+    assert repo.audit("--max-private", "100")[0] == 0
+    # a decision on the old blob does not clear the new one: keep the old decisions text and
+    # run the audit manually, so repo.audit() does not rebuild the journal from the new blob
+    decisions = (repo.root / ".github/repo-split.decisions").read_text()
+    repo.write("src/pay.php", "payment step changed\n")
+    repo.write(".github/repo-split.decisions", decisions)
+    code, rep, _ = run_audit(repo.root, "--max-private", "100")
+    assert code == 1
+    assert checks(rep)["signal"][0] == {"check": "signal", "path": "src/pay.php", "signals": ["domain_payment"]}
+
+
+def test_without_a_signals_file_payment_text_is_not_a_finding(repo):
+    repo.write("src/pay.php", "payment step\n")
+    repo.approve("src/pay.php")
+    assert repo.audit("--max-private", "100")[0] == 0
+
+
+@pytest.mark.parametrize("bad", [
+    "payment\n",                 # no TAB
+    "Payment\tx\n",              # name outside [a-z0-9_]+
+    "payment\ta\npayment\tb\n",  # a second signal of the same name
+    "payment\t[\n",              # the expression does not compile
+    "payment\tx*\n",             # the expression matches an empty string
+])
+def test_broken_signals_file_is_a_configuration_error(repo, bad):
+    repo.write(".github/repo-split.signals", bad)
+    code, _, err = repo.audit()
+    assert code == 2
+    assert ".github/repo-split.signals line" in err
+
+
+def test_domain_signal_in_an_archive_member_name(repo):
+    import io
+    import zipfile
+    repo.write(".github/repo-split.signals", SIGFILE)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("UnpaidOrderReminder.php", "x = 1\n")
+    repo.write("src/bulk.zip", buf.getvalue())
+    repo.approve("src/bulk.zip")
+    code, rep, _ = repo.audit("--max-private", "100")
+    assert code == 1
+    assert "domain_payment" in checks(rep)["signal"][0]["signals"]
+
+
+def _archive(kind: str, member: str, content: bytes) -> bytes:
+    import io
+    import tarfile
+    import zipfile
+    buf = io.BytesIO()
+    if kind == "zip":
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr(member, content)
+    else:
+        with tarfile.open(fileobj=buf, mode="w") as t:
+            info = tarfile.TarInfo(member)
+            info.size = len(content)
+            t.addfile(info, io.BytesIO(content))
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize("kind", ["zip", "tar"])
+def test_anchored_domain_signal_sees_the_member_name_not_the_archive_label(repo, kind):
+    """Ревью Codex #904, п. 1: примета `^payments/` сверяется с именем члена, а не с
+    `src/data.zip!payments/order.php`. Решение, принявшее только binary, архив не пропускает."""
+    repo.write(".github/repo-split.signals", "order\t^payments/\n")
+    repo.write(f"src/data.{kind}", _archive(kind, "payments/order.php", b"hello\n"))
+    repo.approve(f"src/data.{kind}", "binary")
+    code, rep, _ = repo.audit("--max-private", "100")
+    assert code == 1, rep
+    assert "domain_order" in checks(rep)["signal"][0]["signals"]
+
+
+def test_domain_signal_follows_the_name_newline_content_format_for_members(repo):
+    """П. 2: доменная примета видит у члена строку «имя\\nсодержимое», а не имя отдельно:
+    `order\\.php\\Z` не совпадает с `order.php\\nhello`."""
+    repo.write(".github/repo-split.signals", "order\torder\\.php\\Z\n")
+    repo.write("src/data.zip", _archive("zip", "order.php", b"hello\n"))
+    repo.approve("src/data.zip", "binary")
+    code, rep, _ = repo.audit("--max-private", "100")
+    assert code == 0, rep
+
+
+def test_private_file_with_a_domain_signal_is_not_could_open(repo):
+    repo.write("src/hidden/UnpaidOrderReminder.php", "x = 1\n")
+    code, rep, _ = repo.audit("--max-private", "100")
+    assert code == 0, rep
+    assert "src/hidden/UnpaidOrderReminder.php" in rep["could_open"]
+    repo.write(".github/repo-split.signals", SIGFILE)
+    code, rep, _ = repo.audit("--max-private", "100")
+    assert code == 0, rep
+    assert "src/hidden/UnpaidOrderReminder.php" not in rep["could_open"]
+
+
+def test_signal_inside_a_gzip_and_broken_archive(repo):
+    repo.write("src/data.json.gz", gzip.compress(CANARIES["email"].encode()))
+    repo.write("src/bad.gz", b"\x1f\x8b not really gzip")
+    repo.approve("src/data.json.gz")
+    repo.approve("src/bad.gz")
+    code, rep, _ = repo.audit("--max-private", "100")
+    assert code == 1
+    by_path = {f["path"]: f["signals"] for f in checks(rep)["signal"]}
+    assert by_path == {"src/data.json.gz": ["binary", "email"], "src/bad.gz": ["binary", "unreadable_archive"]}
+
+
+def test_every_binary_needs_a_decision_that_accepts_binary(repo):
+    repo.write("src/blob.bin", b"\x00\x01\x02secret")
+    repo.write("src/logo.png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+    repo.approve("src/blob.bin")
+    repo.approve("src/logo.png", "binary")
+    code, rep, _ = repo.audit("--max-private", "100")
+    assert code == 1
+    assert {f["path"]: f["signals"] for f in checks(rep)["signal"]} == {"src/blob.bin": ["binary"]}
+
+
+def test_public_file_naming_a_private_file_depends(repo):
+    repo.write("src/uses_path.sh", "cat src/hidden/conf.py\n")
+    repo.write("src/uses_import.py", "from src.hidden import conf\n")
+    repo.write("src/hidden/__init__.py", "")
+    repo.approve("src/uses_path.sh")
+    repo.approve("src/uses_import.py")
+    code, rep, _ = repo.audit("--max-private", "100")
+    assert code == 1
+    assert {f["path"] for f in checks(rep)["depends"]} == {"src/uses_path.sh", "src/uses_import.py"}
+
+
+def test_private_share_above_the_limit(repo):
+    code, rep, _ = repo.audit("--max-private", "10")
+    assert code == 1
+    assert checks(rep)["oversized"][0]["max"] == 10
+
+
+def test_malformed_decision_line_is_refused(repo):
+    repo.private_rules.append("x/\t")  # empty reason
+    code, _, err = repo.audit()
+    assert code not in (0, 1)
+    assert "decisions line" in err
+
+
+def test_prefix_and_mapped_include_resolve_to_the_private_file(tmp_path):
+    r = Repo(tmp_path / "p2")
+    r.write(".github/repo-split.conf", CONF.replace("PREFIX=.", "PREFIX=app").replace("INCLUDE=src", "INCLUDE=docs:manual"))
+    r.write("app/docs/a.md", "open\n")
+    r.write("app/secret.md", "x\n")
+    r.private_rules += ["app/secret.md"]
+    lines = [f"private\t{p}\ttest rule" for p in r.private_rules]
+    lines.append(f"public\tmanual/a.md\t{blob(r.root, 'app/docs/a.md')}\t-\tread by a reviewer")
+    r.write(".github/repo-split.decisions", "\n".join(lines) + "\n")
+    git(r.root, "add", "-A")
+    git(r.root, "commit", "-q", "-m", "c")
+    report = tmp_path / "rp.json"
+    p = subprocess.run([sys.executable, str(AUDIT), str(r.root), "--rev", "HEAD", "--report", str(report),
+                        "--max-private", "100"], capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr
+    rep = json.loads(report.read_text())
+    assert rep["public"] == 1 and rep["findings"] == []
+
+
+def test_export_list_failure_is_a_tool_error_not_a_finding(repo):
+    repo.write(".github/repo-split.conf", CONF + "INCLUDE=missing\n")
+    code, _, err = repo.audit()
+    assert code == 2
+    assert "matches nothing" in err
+
+
+# ---- Codex round 1: each case below once returned 0 or crashed ----
+
+def run_audit(root: Path, *extra: str) -> tuple[int, dict, str]:
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "--allow-empty", "-m", "c")
+    report = root.parent / f"{root.name}-report.json"
+    report.unlink(missing_ok=True)
+    r = subprocess.run([sys.executable, str(AUDIT), str(root), "--rev", "HEAD", "--report", str(report), *extra],
+                       capture_output=True, text=True)
+    return r.returncode, (json.loads(report.read_text()) if report.exists() else {}), r.stderr
+
+
+def decisions(r: Repo, public: dict[str, str]) -> None:
+    lines = [f"private\t{p}\ttest rule" for p in r.private_rules]
+    lines += [f"public\t{p}\t{blob(r.root, src)}\t-\tread" for p, src in public.items()]
+    r.write(".github/repo-split.decisions", "\n".join(lines) + "\n")
+
+
+def test_prefix_is_the_one_the_shell_reads_not_a_cr_trick(tmp_path):
+    r = Repo(tmp_path / "cr")
+    r.write(".github/repo-split.conf", "PUBLIC_REPO=example/public\nSCHEME=snapshot\nPREFIX=app\n"
+            "INCLUDE=docs:manual\n# note\rPREFIX=safe\n")
+    r.write("app/docs/a.md", "x\n")
+    r.private_rules.append("app/docs/")
+    decisions(r, {"manual/a.md": "app/docs/a.md"})
+    code, rep, err = run_audit(r.root, "--max-private", "100")
+    assert code == 1, err
+    assert [f["private"] for f in checks(rep)["conflict"]] == ["app/docs/a.md"]
+
+
+def test_private_rule_wins_over_include(repo):
+    repo.write("src/secret.py", "X = 1\n")
+    repo.private_rules.append("src/secret.py")
+    repo.approve("src/secret.py")
+    code, rep, _ = repo.audit("--max-private", "100")
+    assert code == 1
+    assert [f["path"] for f in checks(rep)["conflict"]] == ["src/secret.py"]
+
+
+def test_archive_hidden_in_an_image_is_seen(repo):
+    import io
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("x.txt", CANARIES["email"])
+    repo.write("src/logo.gif", b"GIF89a\x00" + buf.getvalue() + b";")
+    repo.approve("src/logo.gif")
+    code, rep, _ = repo.audit("--max-private", "100")
+    assert code == 1
+    assert "binary" in checks(rep)["signal"][0]["signals"]
+
+
+def test_text_inside_a_binary_is_seen(repo):
+    repo.write("src/logo.png", b"\x89PNG\r\n\x1a\n\x00\x00" + CANARIES["email"].encode())
+    repo.approve("src/logo.png")
+    code, rep, _ = repo.audit("--max-private", "100")
+    assert code == 1
+    assert checks(rep)["signal"][0]["signals"] == ["binary", "email"]
+
+
+def test_deny_markers_use_posix_ere_like_the_export(repo):
+    repo.write(".github/repo-split.deny", "# comment\ninternal-[[:digit:]]+\n")
+    repo.write("src/x.txt", "db internal-123\n")
+    repo.write("src/y.json.gz", gzip.compress(b"internal-456"))
+    repo.approve("src/x.txt")
+    repo.approve("src/y.json.gz")
+    code, rep, _ = repo.audit("--max-private", "100")
+    assert code == 1
+    assert {f["path"] for f in checks(rep)["signal"] if "deny_marker" in f["signals"]} == {"src/x.txt", "src/y.json.gz"}
+
+
+def test_broken_deny_pattern_is_a_configuration_error(repo):
+    repo.write(".github/repo-split.deny", "[\n")
+    code, _, err = repo.audit()
+    assert code == 2, err
+
+
+def test_reference_to_a_private_root_file_depends(repo):
+    repo.write("credentials.json", "{}\n")
+    repo.private_rules.append("credentials.json")
+    repo.write("src/run.sh", "cat credentials.json\n")
+    repo.approve("src/run.sh")
+    code, rep, _ = repo.audit("--max-private", "100")
+    assert code == 1
+    assert checks(rep)["depends"][0]["private"] == ["credentials.json"]
+
+
+def test_python_import_under_a_prefix_depends(tmp_path):
+    r = Repo(tmp_path / "pf")
+    r.write(".github/repo-split.conf", "PUBLIC_REPO=example/public\nSCHEME=snapshot\nPREFIX=app\nINCLUDE=main.py\n")
+    r.write("app/main.py", "import hidden.conf\n")
+    r.write("app/hidden/__init__.py", "")
+    r.write("app/hidden/conf.py", "X = 1\n")
+    r.private_rules.append("app/hidden/")
+    decisions(r, {"main.py": "app/main.py"})
+    code, rep, err = run_audit(r.root, "--max-private", "100")
+    assert code == 1, err
+    assert "app/hidden/conf.py" in checks(rep)["depends"][0]["private"]
+
+
+def test_second_public_decision_for_one_path_is_refused(repo):
+    repo.write("src/b.py", "b\n")
+    decisions(repo, {"src/a.py": "src/a.py", "src/b.py": "src/b.py"})
+    text = (repo.root / ".github/repo-split.decisions").read_text()
+    repo.write(".github/repo-split.decisions", text + f"public\tsrc/b.py\t{blob(repo.root, 'src/b.py')}\temail\tagain\n")
+    code, _, err = run_audit(repo.root)
+    assert code == 2
+    assert "second public decision" in err
+
+
+def test_corrupt_and_empty_gzip_are_unreadable(repo):
+    good = gzip.compress(b"hello world" * 100)
+    repo.write("src/bad.gz", good[:12] + b"\xff" * 30 + good[-8:])
+    repo.write("src/empty.gz", b"")
+    repo.approve("src/bad.gz")
+    repo.approve("src/empty.gz")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 1, err
+    assert {f["path"]: f["signals"] for f in checks(rep)["signal"]} == {
+        "src/bad.gz": ["binary", "unreadable_archive"], "src/empty.gz": ["unreadable_archive"]}
+
+
+def test_name_with_invalid_utf8_still_gives_a_report(repo):
+    import os
+    os.makedirs(repo.root / "notes", exist_ok=True)
+    with open(os.fsencode(repo.root / "notes") + b"/\xff.txt", "wb") as fh:
+        fh.write(b"x\n")
+    code, rep, err = repo.audit("--max-private", "100", "--pending", str(repo.root.parent / "pending.tsv"))
+    assert code == 1, err
+    assert len(checks(rep)["unclassified"]) == 1
+
+
+def test_path_written_with_a_root_variable_or_dot_slash_depends(repo):
+    repo.write("src/a.sh", 'cat "$ROOT/src/hidden/conf.py"\n')
+    repo.write("src/b.sh", "cat ./src/hidden/conf.py.\n")
+    repo.write("src/c.sh", "cat other/conf.py\n")  # same file name, another directory: not a reference
+    for p in ("src/a.sh", "src/b.sh", "src/c.sh"):
+        repo.approve(p)
+    code, rep, _ = repo.audit("--max-private", "100")
+    assert code == 1
+    assert {f["path"] for f in checks(rep)["depends"]} == {"src/a.sh", "src/b.sh"}
+
+
+# ---- Codex round 2 ----
+
+def test_archive_after_8000_bytes_of_text_is_an_archive(repo):
+    import io
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("x.txt", "internal-db-name")
+    repo.write("src/logo.gif", b"GIF89a" + b"a" * 8000 + buf.getvalue() + b";")
+    repo.approve("src/logo.gif")
+    code, rep, _ = repo.audit("--max-private", "100")
+    assert code == 1
+    assert {"binary", "deny_marker"} <= set(checks(rep)["signal"][0]["signals"])
+
+
+def test_compressed_text_in_a_png_still_needs_a_binary_decision(repo):
+    import zlib
+    repo.write("src/a.png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\x10zTXt" + zlib.compress(CANARIES["email"].encode()))
+    repo.approve("src/a.png")
+    code, rep, _ = repo.audit("--max-private", "100")
+    assert code == 1
+    assert "binary" in checks(rep)["signal"][0]["signals"]
+
+
+def test_zip_comment_and_member_names_are_scanned(repo):
+    import io
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("x", "harmless")
+        z.writestr("boss" + "@demo-mail.example.txt", "harmless")
+        z.comment = b"internal-db-name"
+    repo.write("src/a.zip", buf.getvalue())
+    repo.approve("src/a.zip", "binary")
+    code, rep, _ = repo.audit("--max-private", "100")
+    assert code == 1
+    assert set(checks(rep)["signal"][0]["signals"]) == {"deny_marker", "email"}
+
+
+def test_valid_gzip_of_nothing_is_unreadable(repo):
+    repo.write("src/nothing.gz", gzip.compress(b""))
+    repo.approve("src/nothing.gz", "binary")
+    code, rep, _ = repo.audit("--max-private", "100")
+    assert code == 1
+    assert checks(rep)["signal"][0]["signals"] == ["unreadable_archive"]
+
+
+def test_root_file_named_through_root_variable_or_parent_depends(repo):
+    repo.write("credentials.json", "{}\n")
+    repo.private_rules.append("credentials.json")
+    repo.write("src/a.sh", 'cat "$ROOT/credentials.json"\n')
+    repo.write("src/b.sh", "cat ../credentials.json\n")
+    repo.write("src/c.sh", "cat ${HOME}/credentials.json\n")
+    repo.write("src/d.sh", "cat config/credentials.json\n")  # another directory: not this file
+    for p in ("src/a.sh", "src/b.sh", "src/c.sh", "src/d.sh"):
+        repo.approve(p)
+    code, rep, _ = repo.audit("--max-private", "100")
+    assert code == 1
+    assert {f["path"] for f in checks(rep)["depends"]} == {"src/a.sh", "src/b.sh", "src/c.sh"}
+
+
+def test_private_name_with_a_space_depends(repo):
+    repo.write("src/hidden/a b.txt", "x\n")
+    repo.write("src/run.sh", 'cat "src/hidden/a b.txt"\n')
+    repo.approve("src/run.sh")
+    code, rep, _ = repo.audit("--max-private", "100")
+    assert code == 1
+    assert checks(rep)["depends"][0]["private"] == ["src/hidden/a b.txt"]
+
+
+def test_relative_import_of_a_private_module_depends(repo):
+    repo.write("src/pkg/__init__.py", "")
+    repo.write("src/pkg/main.py", "from .hidden import conf\nfrom . import secret\n")
+    repo.write("src/pkg/hidden.py", "conf = 1\n")
+    repo.write("src/pkg/secret.py", "X = 1\n")
+    repo.write(".github/repo-split.conf", CONF + "EXCLUDE=src/pkg/hidden.py\nEXCLUDE=src/pkg/secret.py\n")
+    repo.private_rules += ["src/pkg/hidden.py", "src/pkg/secret.py"]
+    repo.approve("src/pkg/__init__.py")
+    repo.approve("src/pkg/main.py")
+    code, rep, _ = repo.audit("--max-private", "100")
+    assert code == 1
+    assert set(checks(rep)["depends"][0]["private"]) == {"src/pkg/hidden.py", "src/pkg/secret.py"}
+
+
+def test_decisions_not_utf8_and_unwritable_report_are_tool_errors(repo):
+    repo.write(".github/repo-split.decisions", b"private\t\xff/\treason\n")
+    code, _, err = run_audit(repo.root)
+    assert code == 2, err
+    decisions(repo, {"src/a.py": "src/a.py"})
+    git(repo.root, "add", "-A")
+    git(repo.root, "commit", "-q", "-m", "ok")
+    r = subprocess.run([sys.executable, str(AUDIT), str(repo.root), "--rev", "HEAD", "--max-private", "100",
+                        "--report", str(repo.root.parent / "no-such-dir" / "r.json")], capture_output=True, text=True)
+    assert r.returncode == 2, r.stderr
+
+
+# ---- Codex round 3 ----
+
+def test_zip_inside_a_gif_is_binary_and_archive(repo):
+    import io
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("x.txt", "harmless")
+    repo.write("src/logo.gif", b"GIF89a\x01\x00\x01\x00\x00\x00\x00!\xfe" + buf.getvalue() + b"\x00;")
+    repo.approve("src/logo.gif")
+    code, rep, _ = repo.audit("--max-private", "100")
+    assert code == 1
+    assert checks(rep)["signal"][0]["signals"] == ["binary"]
+
+
+def test_prefix_missing_in_the_working_tree_is_read_from_the_commit(tmp_path):
+    import shutil
+    r = Repo(tmp_path / "wt")
+    r.write(".github/repo-split.conf", "PUBLIC_REPO=example/public\nSCHEME=snapshot\nPREFIX=app\nINCLUDE=a.md\n")
+    r.write("app/a.md", "x\n")
+    decisions(r, {"a.md": "app/a.md"})
+    git(r.root, "add", "-A")
+    git(r.root, "commit", "-q", "-m", "c")
+    shutil.rmtree(r.root / "app")
+    report = tmp_path / "wt.json"
+    p = subprocess.run([sys.executable, str(AUDIT), str(r.root), "--rev", "HEAD", "--report", str(report),
+                        "--max-private", "100"], capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr
+    assert json.loads(report.read_text())["public"] == 1
+
+
+def test_refused_export_with_a_non_utf8_name_is_exit_2(repo):
+    import os
+    os.makedirs(os.fsencode(repo.root / "src") + b"/\xff", exist_ok=True)
+    with open(os.fsencode(repo.root / "src") + b"/\xff/.env", "wb") as fh:
+        fh.write(b"A=1\n")
+    code, _, err = repo.audit("--max-private", "100")
+    assert code == 2, err
+
+
+def test_unreadable_journal_object_is_exit_2(repo):
+    import os
+    repo.audit("--max-private", "100")
+    sha = git(repo.root, "rev-parse", "HEAD:.github/repo-split.decisions").strip()
+    obj = repo.root / ".git" / "objects" / sha[:2] / sha[2:]
+    os.chmod(obj, 0o644)
+    obj.write_bytes(b"not a git object")
+    r = subprocess.run([sys.executable, str(AUDIT), str(repo.root), "--rev", "HEAD", "--max-private", "100"],
+                       capture_output=True, text=True)
+    assert r.returncode == 2, r.stderr
+
+
+# ---- Codex round 4 ----
+
+def test_audit_given_a_subdirectory_sees_the_whole_repo(repo):
+    repo.audit("--max-private", "100")
+    (repo.root / "other").mkdir()
+    r = subprocess.run([sys.executable, str(AUDIT), str(repo.root / "other"), "--rev", "HEAD", "--max-private", "100",
+                        "--report", str(repo.root.parent / "sub.json")], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert json.loads((repo.root.parent / "sub.json").read_text())["public"] == 1
+
+
+def gif_with(payload: bytes) -> bytes:
+    return b"GIF89a\x01\x00\x01\x00\x00\x00\x00!\xfe" + payload + b"\x00;"
+
+
+def test_ustar_bytes_do_not_exempt_an_image_from_binary(repo):
+    import io
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("x.txt", "harmless")
+    data = bytearray(gif_with(b"\x00" * 300 + buf.getvalue()))
+    data[257:262] = b"ustar"
+    repo.write("src/logo.gif", bytes(data))
+    repo.approve("src/logo.gif")
+    code, rep, _ = repo.audit("--max-private", "100")
+    assert code == 1
+    assert checks(rep)["signal"][0]["signals"] == ["binary"]
+
+
+def test_empty_zip_with_a_comment_inside_an_image_stays_a_finding(repo):
+    import io
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.comment = b"note"
+    repo.write("src/logo.gif", gif_with(buf.getvalue()))
+    repo.approve("src/logo.gif", "binary")
+    code, rep, _ = repo.audit("--max-private", "100")
+    assert code == 1
+    assert checks(rep)["signal"][0]["signals"] == ["unreadable_archive"]  # binary accepted, the hint remains
+
+
+def run_patched(root: Path, patch: str) -> subprocess.CompletedProcess:
+    """Run audit.py as __main__ after <patch> (Python source) changed the process."""
+    code = "\n".join([
+        "import runpy, subprocess, sys, tempfile",
+        patch,
+        f"sys.argv = ['audit.py', {str(root)!r}, '--rev', 'HEAD', '--max-private', '100']",
+        f"runpy.run_path({str(AUDIT)!r}, run_name='__main__')",
+    ])
+    return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+
+
+def test_grep_killed_by_a_signal_is_exit_2(repo):
+    repo.audit("--max-private", "100")
+    # The audit's own deny grep "dies by SIGKILL" (returncode -9); export.sh keeps the real grep.
+    r = run_patched(repo.root, "\n".join([
+        "real = subprocess.run",
+        "def fake(cmd, *a, **k):",
+        "    if cmd[0] == 'grep':",
+        "        return subprocess.CompletedProcess(cmd, -9, b'', b'')",
+        "    return real(cmd, *a, **k)",
+        "subprocess.run = fake",
+    ]))
+    assert r.returncode == 2, r.stderr
+    assert "deny list" in r.stderr
+
+
+def test_no_usable_temp_directory_is_exit_2(repo):
+    repo.audit("--max-private", "100")
+    r = run_patched(repo.root, "\n".join([
+        "def boom(*a, **k):",
+        "    raise FileNotFoundError('no temp')",
+        "tempfile.mkdtemp = boom",
+    ]))
+    assert r.returncode == 2, r.stderr
+    assert "tool error" in r.stderr
+
+
+# ---- the one hard rule (round 5): binary under any name, a scan of members is only a hint ----
+
+def _containers() -> dict[str, bytes]:
+    import bz2
+    import io
+    import lzma
+    import tarfile
+    import zipfile
+    out = {"gzip": gzip.compress(b"x"), "bz2": bz2.compress(b"x"), "xz": lzma.compress(b"x")}
+    for name, members in (("zip", {"x.txt": "x"}), ("empty_zip", {})):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            for k, v in members.items():
+                z.writestr(k, v)
+        out[name] = buf.getvalue()
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        info = tarfile.TarInfo("GIF89a.txt")
+        info.size = 1
+        tf.addfile(info, io.BytesIO(b"x"))
+    out["tar"] = buf.getvalue() + b";"
+    return out
+
+
+@pytest.mark.parametrize("kind", sorted(_containers()))
+@pytest.mark.parametrize("name", ["src/logo.gif", "src/notes.txt", "src/data.bin"])
+def test_every_container_under_any_name_is_binary(repo, kind, name):
+    repo.write(name, _containers()[kind])
+    repo.approve(name)
+    code, rep, _ = repo.audit("--max-private", "100")
+    assert code == 1
+    assert "binary" in checks(rep)["signal"][0]["signals"]
+
+
+def test_text_ar_archive_is_read_as_text_and_its_content_is_seen(repo):
+    repo.write("src/lib.a", "!<arch>\nm.txt/          0           0     0     644     28        `\n" + CANARIES["email"])
+    repo.approve("src/lib.a")
+    code, rep, _ = repo.audit("--max-private", "100")
+    assert code == 1
+    assert checks(rep)["signal"][0]["signals"] == ["email"]
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-1", "101", "x"])
+def test_max_private_must_be_a_finite_percent(repo, value):
+    code, _, err = repo.audit("--max-private", value)
+    assert code == 2, err
+
+
+def test_work_tree_name_ending_in_a_space_is_kept(tmp_path):
+    r = Repo(tmp_path / "proj ")
+    r.write("src/a.py", "print(1)\n")
+    r.private_rules.append("src/")  # nothing public: the audit must see this repo, not a neighbour
+    (tmp_path / "proj").mkdir()
+    git(tmp_path / "proj", "init", "-q", "-b", "main")
+    code, rep, err = r.audit("--max-private", "100")
+    assert code in (0, 1), err
+    assert rep["files"] == 4
+    assert len(rep["audit_sha256"]) == 64
+
+
+# ---- Codex round 6 ----
+
+def test_replace_refs_are_refused(repo):
+    repo.write("src/logo.bin", b"\x00binary")
+    repo.approve("src/logo.bin")
+    repo.audit("--max-private", "100")
+    text = git(repo.root, "hash-object", "-w", "--stdin", input_text="plain text\n").strip()
+    git(repo.root, "replace", blob(repo.root, "src/logo.bin"), text)
+    r = subprocess.run([sys.executable, str(AUDIT), str(repo.root), "--rev", "HEAD", "--max-private", "100"],
+                       capture_output=True, text=True)
+    assert r.returncode == 2, r.stderr
+    assert "refs/replace" in r.stderr
+
+
+@pytest.mark.parametrize("line", ["private\t\treason", "public\tsrc/b.py\t{blob}\t\treason",
+                                  "public\t\t{blob}\t-\treason", "public\tsrc/b.py\t{blob}\temail,\treason"])
+def test_empty_or_malformed_journal_fields_are_refused(repo, line):
+    # src/b.py has no other decision: the only possible error is the malformed field itself
+    repo.write("src/b.py", "b\n")
+    decisions(repo, {"src/a.py": "src/a.py"})
+    text = (repo.root / ".github/repo-split.decisions").read_text()
+    repo.write(".github/repo-split.decisions", text + line.format(blob=blob(repo.root, "src/b.py")) + "\n")
+    code, _, err = run_audit(repo.root, "--max-private", "100")
+    assert code == 2, err
+
+
+def test_deny_grep_uses_the_c_locale_like_the_export(repo):
+    import os
+    repo.write(".github/repo-split.deny", "^..$\n")
+    repo.write("src/ru.txt", "я\n")
+    repo.approve("src/ru.txt")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 1, err
+    assert "deny_marker" in {s for f in checks(rep)["signal"] for s in f["signals"]}
+    assert os.environ  # the audit sets LC_ALL=C itself, whatever the caller's locale
+
+
+# ---- Codex round 7 ----
+
+def test_journal_name_with_pathspec_magic_is_read_literally(repo):
+    import os
+    repo.write("src/b.py", "b\n")
+    repo.private_rules += ["decisions", ":decisions"]
+    decisions(repo, {"src/a.py": "src/a.py", "src/b.py": "src/b.py"})
+    allow_all = (repo.root / ".github/repo-split.decisions").read_text()
+    repo.write("decisions", allow_all)                                  # what "decisions" as a pathspec reads
+    repo.write(":decisions", allow_all + "private\tsrc/b.py\tkept private\n")  # the journal actually named
+    git(repo.root, "add", "-A")
+    git(repo.root, "commit", "-q", "-m", "c")
+    env = {**os.environ, "REPO_SPLIT_DECISIONS": "decisions"}
+    r = subprocess.run([sys.executable, str(AUDIT), str(repo.root), "--rev", "HEAD", "--max-private", "100"],
+                       capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stderr  # control: the allow-all journal is clean
+    env["REPO_SPLIT_DECISIONS"] = ":decisions"
+    report = repo.root.parent / "magic.json"
+    r = subprocess.run([sys.executable, str(AUDIT), str(repo.root), "--rev", "HEAD", "--max-private", "100",
+                        "--report", str(report)], capture_output=True, text=True, env=env)
+    assert r.returncode == 1, r.stderr
+    assert [f["path"] for f in checks(json.loads(report.read_text()))["conflict"]] == ["src/b.py"]
+
+
+def test_memory_error_while_unpacking_is_exit_2(repo):
+    repo.write("src/d.gz", gzip.compress(b"x"))
+    repo.approve("src/d.gz", "binary")
+    repo.audit("--max-private", "100")
+    r = run_patched(repo.root, "\n".join([
+        "import gzip",
+        "def boom(self, *a, **k):",
+        "    raise MemoryError()",
+        "gzip.GzipFile.read = boom",
+    ]))
+    assert r.returncode == 2, r.stderr
+
+
+def test_python_without_lzma_is_exit_2(repo):
+    repo.audit("--max-private", "100")
+    r = run_patched(repo.root, "sys.modules['lzma'] = None")
+    assert r.returncode == 2, r.stderr
+    assert "lzma" in r.stderr
+
+
+@pytest.mark.parametrize("kind", ["ar", "tar_as_gif"])
+def test_canary_in_a_real_ar_or_tar_is_found_by_the_full_audit(repo, tmp_path, kind):
+    """Even with binary accepted, private text inside a real archive stays a finding."""
+    import shutil
+    import tarfile
+    work = tmp_path / "build"
+    work.mkdir()
+    (work / "m.txt").write_text(CANARIES["email"])
+    if kind == "ar":
+        if not shutil.which("ar"):
+            pytest.skip("ar (binutils) is not installed")
+        subprocess.run(["ar", "rc", "lib.a", "m.txt"], cwd=work, check=True)
+        data, name = (work / "lib.a").read_bytes(), "src/lib.a"
+    else:
+        with tarfile.open(work / "t.tar", "w") as tf:
+            tf.add(work / "m.txt", arcname="m.txt")
+        data, name = (work / "t.tar").read_bytes(), "src/logo.gif"
+    repo.write(name, data)
+    repo.approve(name, "binary")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 1, err
+    assert checks(rep)["signal"] == [{"check": "signal", "path": name, "signals": ["email"]}]
+
+
+# ---- Codex round 8 ----
+
+def test_python_without_zlib_is_exit_2(repo):
+    repo.audit("--max-private", "100")
+    r = run_patched(repo.root, "sys.modules['zlib'] = None")
+    assert r.returncode == 2, r.stderr
+
+
+def test_deeply_nested_gzip_is_a_tool_error_not_unreadable(repo):
+    data = b"x"
+    for _ in range(1100):
+        data = gzip.compress(data)
+    repo.write("src/deep.gz", data)
+    repo.approve("src/deep.gz", "binary")
+    code, _, err = repo.audit("--max-private", "100")
+    assert code == 2, err
+
+
+def test_signal_names_with_digits_can_be_accepted(repo):
+    repo.write("src/hosts.md", CANARIES["ipv4_public"])
+    repo.approve("src/hosts.md", "ipv4_public")
+    code, _, err = repo.audit("--max-private", "100")
+    assert code == 0, err
+
+
+def test_recursion_error_inside_a_decoder_is_exit_2(repo):
+    repo.write("src/d.gz", gzip.compress(b"x"))
+    repo.approve("src/d.gz", "binary")
+    repo.audit("--max-private", "100")
+    r = run_patched(repo.root, "\n".join([
+        "import gzip",
+        "def deep(self, *a, **k):",
+        "    raise RecursionError('maximum recursion depth exceeded')",
+        "gzip.GzipFile.read = deep",
+    ]))
+    assert r.returncode == 2, r.stderr
+
+
+# ---- Codex round 9 ----
+
+def test_journal_name_that_is_a_directory_is_refused(repo):
+    import os
+    repo.write("decisions/00.tsv", "private\tsrc/\tall\n")
+    repo.private_rules.append("decisions/")
+    decisions(repo, {"src/a.py": "src/a.py"})
+    git(repo.root, "add", "-A")
+    git(repo.root, "commit", "-q", "-m", "c")
+    for name in ("decisions/", "decisions"):
+        r = subprocess.run([sys.executable, str(AUDIT), str(repo.root), "--rev", "HEAD", "--max-private", "100"],
+                           capture_output=True, text=True, env={**os.environ, "REPO_SPLIT_DECISIONS": name})
+        assert r.returncode == 2, (name, r.stderr)
+
+
+def test_email_scan_is_linear_on_long_runs_of_letters():
+    import importlib.util
+    import re
+    import time
+    spec = importlib.util.spec_from_file_location("audit_mod", AUDIT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    rx = re.compile(mod.SIGNALS["email"])
+    start = time.monotonic()
+    assert rx.search("a" * 200_000) is None
+    assert time.monotonic() - start < 2.0
+    assert rx.search("x " + "boss" + "@demo-mail.example")
+
+
+# ---- Codex round 10 ----
+
+def test_comment_with_a_unicode_line_break_stays_a_comment(repo):
+    repo.write("src/logo.bin", b"\x00")
+    decisions(repo, {"src/a.py": "src/a.py"})
+    text = (repo.root / ".github/repo-split.decisions").read_text()
+    revoked = f"# revoked\x1cpublic\tsrc/logo.bin\t{blob(repo.root, 'src/logo.bin')}\tbinary\told decision\n"
+    repo.write(".github/repo-split.decisions", text + revoked)
+    code, rep, err = run_audit(repo.root, "--max-private", "100")
+    assert code == 1, err
+    assert [f["path"] for f in checks(rep)["unreviewed"]] == ["src/logo.bin"]
+
+
+def test_reference_search_is_bounded_on_long_runs_of_slashes():
+    import importlib.util
+    import time
+    spec = importlib.util.spec_from_file_location("audit_mod2", AUDIT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    deep = {"src/hidden/conf.py"}
+    start = time.monotonic()
+    assert mod.path_refs("/" * 400_000, deep, deep) == set()
+    assert time.monotonic() - start < 2.0
+    assert mod.path_refs("cat $ROOT/src/hidden/conf.py", deep, deep) == {"src/hidden/conf.py"}
+
+
+# ---- Codex round 11 ----
+
+def test_system_oserror_while_unpacking_is_exit_2(repo):
+    repo.write("src/d.gz", gzip.compress(b"x"))
+    repo.approve("src/d.gz", "binary,unreadable_archive")
+    repo.audit("--max-private", "100")
+    r = run_patched(repo.root, "\n".join([
+        "import errno, gzip",
+        "def nomem(self, *a, **k):",
+        "    raise OSError(errno.ENOMEM, 'Cannot allocate memory')",
+        "gzip.GzipFile.read = nomem",
+    ]))
+    assert r.returncode == 2, r.stderr
+
+
+def test_corrupt_bz2_is_still_unreadable(repo):
+    repo.write("src/d.bz2", b"BZh9 this is not a bzip2 stream")
+    repo.approve("src/d.bz2", "binary")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 1, err
+    assert checks(rep)["signal"][0]["signals"] == ["unreadable_archive"]
+
+
+# ---- Codex round 12 ----
+
+def test_export_list_ignores_replace_refs_under_any_base(repo, tmp_path):
+    import os
+    repo.audit("--max-private", "100")
+    # a tree for src with one extra file, put in as a replacement under a custom base
+    tree = git(repo.root, "rev-parse", "HEAD:src").strip()
+    extra = git(repo.root, "hash-object", "-w", "--stdin", input_text="extra\n").strip()
+    listing = git(repo.root, "ls-tree", tree) + f"100644 blob {extra}\textra.py\n"
+    fake = git(repo.root, "mktree", input_text=listing).strip()
+    git(repo.root, "update-ref", f"refs/custom/{tree}", fake)
+    out = tmp_path / "list"
+    out.mkdir()
+    env = {**os.environ, "GIT_REPLACE_REF_BASE": "refs/custom/",
+           "REPO_SPLIT_CONF": str(repo.root / ".github/repo-split.conf"),
+           "REPO_SPLIT_DENY": str(repo.root / ".github/repo-split.deny")}
+    assert git(repo.root, "-c", "core.useReplaceRefs=true", "ls-tree", "--name-only", "HEAD:src") != ""
+    r = subprocess.run([str(AUDIT.parent / "export.sh"), "list", "HEAD", str(out)], cwd=repo.root, env=env,
+                       capture_output=True)
+    assert r.returncode == 0, r.stderr
+    public = set((out / "public").read_bytes().split(b"\0")) - {b""}
+    assert public == {b"src/a.py"}
+
+
+def test_runtime_error_inside_a_decoder_is_exit_2(repo):
+    repo.write("src/d.gz", gzip.compress(b"x"))
+    repo.approve("src/d.gz", "binary,unreadable_archive")
+    repo.audit("--max-private", "100")
+    r = run_patched(repo.root, "\n".join([
+        "import gzip",
+        "def broken(self, *a, **k):",
+        "    raise RuntimeError('internal decoder failure')",
+        "gzip.GzipFile.read = broken",
+    ]))
+    assert r.returncode == 2, r.stderr
+
+
+def test_encrypted_zip_member_is_unreadable(repo):
+    import io
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("x.txt", "secret")
+    data = bytearray(buf.getvalue())
+    cd = data.rindex(b"PK\x01\x02")
+    data[cd + 8] |= 0x1  # general purpose flag, bit 0: encrypted
+    repo.write("src/e.zip", bytes(data))
+    repo.approve("src/e.zip", "binary")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 1, err
+    assert checks(rep)["signal"][0]["signals"] == ["unreadable_archive"]
+
+
+# ---- Codex round 13 ----
+
+def test_export_list_from_a_subdirectory_uses_root_paths(repo, tmp_path):
+    import os
+    repo.write("src/hidden/x.py", "x\n")
+    repo.audit("--max-private", "100")
+    out = tmp_path / "list"
+    out.mkdir()
+    env = {**os.environ, "REPO_SPLIT_CONF": str(repo.root / ".github/repo-split.conf"),
+           "REPO_SPLIT_DENY": str(repo.root / ".github/repo-split.deny")}
+    r = subprocess.run([str(AUDIT.parent / "export.sh"), "list", "HEAD", str(out)], cwd=repo.root / "src", env=env,
+                       capture_output=True)
+    assert r.returncode == 0, r.stderr
+    public = set((out / "public").read_bytes().split(b"\0")) - {b""}
+    assert public == {b"src/a.py"}  # root paths, and EXCLUDE=src/hidden still applied
+
+
+# ---- Codex round 14 ----
+
+@pytest.mark.parametrize("var", ["GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS",
+                                 "GIT_ICASE_PATHSPECS"])
+def test_pathspec_environment_does_not_change_the_public_set(repo, tmp_path, var):
+    import os
+    repo.write("src/hidden/x.py", "x\n")
+    repo.audit("--max-private", "100")
+    out = tmp_path / "list"
+    out.mkdir()
+    env = {**os.environ, var: "1", "REPO_SPLIT_CONF": str(repo.root / ".github/repo-split.conf"),
+           "REPO_SPLIT_DENY": str(repo.root / ".github/repo-split.deny")}
+    r = subprocess.run([str(AUDIT.parent / "export.sh"), "list", "HEAD", str(out)], cwd=repo.root, env=env,
+                       capture_output=True)
+    assert r.returncode == 0, r.stderr
+    assert set((out / "public").read_bytes().split(b"\0")) - {b""} == {b"src/a.py"}
+    r = subprocess.run([sys.executable, str(AUDIT), str(repo.root), "--rev", "HEAD", "--max-private", "100"],
+                       capture_output=True, text=True, env={**os.environ, var: "1"})
+    assert r.returncode == 0, r.stderr
+
+
+def test_private_file_naming_another_private_file_is_not_openable(repo):
+    repo.write("src/hidden/run.sh", "python src/hidden/conf.py\n")
+    repo.write("src/hidden/main.py", "from src.hidden import conf\n")
+    repo.write("src/hidden/__init__.py", "")
+    code, rep, _ = repo.audit("--max-private", "100")
+    assert code == 0
+    assert "src/hidden/conf.py" in rep["could_open"]
+    assert "src/hidden/run.sh" not in rep["could_open"]
+    assert "src/hidden/main.py" not in rep["could_open"]
+
+
+def test_importlib_and_dunder_import_of_a_private_module_depend(repo):
+    repo.write("src/hidden/__init__.py", "")
+    repo.write("src/dyn.py", "import importlib\nm = importlib.import_module('src.hidden.conf')\n")
+    repo.write("src/dyn2.py", "m = __import__('src.hidden.conf')\n")
+    repo.approve("src/dyn.py")
+    repo.approve("src/dyn2.py")
+    code, rep, _ = repo.audit("--max-private", "100")
+    assert code == 1
+    assert {f["path"] for f in checks(rep)["depends"]} == {"src/dyn.py", "src/dyn2.py"}
+
+
+def test_python_file_with_a_bad_escape_gives_no_warning(repo):
+    repo.write("src/re_old.py", "import re\nP = re.compile('\\d+')\n")
+    repo.approve("src/re_old.py")
+    code, _, err = repo.audit("--max-private", "100")
+    assert code == 0, err
+    assert "SyntaxWarning" not in err
+
+
+def test_a_used_up_budget_is_not_read_as_no_limit():
+    import importlib.util
+    import io
+    import re
+    import zipfile
+    spec = importlib.util.spec_from_file_location("audit_mod3", AUDIT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    big = gzip.compress(b"\0" * 1_000_000)
+    nested = io.BytesIO()
+    with zipfile.ZipFile(nested, "w", zipfile.ZIP_STORED) as z:
+        z.writestr("member.bin", b"x" * 1002)  # 2 bytes over the budget left: it becomes -2, read(-1)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
+        z.writestr("a.zip", nested.getvalue())  # leaves the shared budget negative
+        z.writestr("b.gz", big)  # its sibling: read(negative) would unpack all of it
+    read = []
+    real = mod.gzip.GzipFile.read
+
+    def spy(self, size=-1):
+        out = real(self, size)
+        read.append(len(out))
+        return out
+    mod.gzip.GzipFile.read = spy
+    try:
+        found = mod.signals_of("pack.zip", buf.getvalue(), {"x": re.compile("never")}, [len(nested.getvalue()) + len(big) + 1000])
+    finally:
+        mod.gzip.GzipFile.read = real
+    assert "archive_too_big" in found
+    assert max(read, default=0) <= 1001
+
+def test_broken_gzip_after_a_used_up_budget_stays_unreadable(repo):
+    import io
+    import zipfile
+    nested = io.BytesIO()
+    with zipfile.ZipFile(nested, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("huge.bin", b"\0" * (64 * 1024 * 1024 + 10))  # over the whole budget
+    outer = io.BytesIO()
+    with zipfile.ZipFile(outer, "w", zipfile.ZIP_STORED) as z:
+        z.writestr("a.zip", nested.getvalue())
+        z.writestr("b.gz", b"\x1f\x8b not really gzip")
+    repo.write("src/pack.zip", outer.getvalue())
+    repo.approve("src/pack.zip", "binary,archive_too_big")
+    code, rep, _ = repo.audit("--max-private", "100")
+    assert code == 1
+    assert "unreadable_archive" in checks(rep)["signal"][0]["signals"]
+
+
+def test_too_deep_private_python_is_only_left_out_of_could_open(repo):
+    repo.write("src/hidden/generated.py", "x = " + "1+" * 10000 + "1\n")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 0, err
+    assert "src/hidden/generated.py" not in rep["could_open"]
+
+
+def test_private_test_importing_too_deep_python_is_only_left_out(repo):
+    repo.write("src/hidden/generated.py", "x = " + "1+" * 10000 + "1\n")
+    repo.write("src/hidden/test_dyn.py", "__import__('src.hidden.generated')\n")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 0, err
+    assert "src/hidden/test_dyn.py" not in rep["tests_could_open"]
+
+
+def test_parser_stack_overflow_in_private_python_is_only_left_out(repo):
+    repo.write("src/hidden/gen.py", "x=" + "-" * 10000 + "1\n")
+    repo.write("src/hidden/test_gen.py", "__import__('src.hidden.gen')\n")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 0, err
+    assert "src/hidden/gen.py" not in rep["could_open"]
+    assert "src/hidden/test_gen.py" not in rep["tests_could_open"]
+
+
+def test_private_test_importing_a_submodule_is_not_read_as_a_file(repo):
+    sub = repo.root / "vendor.py"  # an embedded repository: `git add -A` records it as a gitlink
+    sub.mkdir()
+    git(sub, "init", "-q", "-b", "main")
+    git(sub, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "s")
+    repo.private_rules.append("vendor.py")
+    repo.write("src/hidden/test_dyn.py", "__import__('vendor')\n")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert git(repo.root, "ls-tree", "HEAD", "vendor.py").startswith("160000")
+    assert code == 0, err
+
+
+def test_a_method_named_import_module_is_not_an_import(repo):
+    repo.write("src/loader.py", "loader.import_module('src.hidden.conf')\n")
+    repo.approve("src/loader.py")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 0, err
+
+
+def test_accepted_dependency_holds_for_its_blob_and_that_private_path_only(repo):
+    """Ложную зависимость снимает только решение depends на точный blob и точный закрытый путь;
+    другая ссылка того же файла остаётся, изменённый файл требует решения снова."""
+    repo.write("roster.yaml", "agents: [secret-note]\n")
+    repo.private_rules.append("roster.yaml")
+    repo.write("src/run.sh", "cat roster.yaml\ncat src/hidden/conf.py\n")
+    repo.approve("src/run.sh")
+    repo.accepted.append(("src/run.sh", "roster.yaml"))
+    code, rep, err = repo.audit("--max-private", "100")
+    assert {f["path"]: f["private"] for f in checks(rep)["depends"]} == {"src/run.sh": ["src/hidden/conf.py"]}, err
+    # файл изменился: решение было на прежний blob — зависимость снова видна
+    lines = (repo.root / ".github/repo-split.decisions").read_text()
+    repo.write("src/run.sh", "cat roster.yaml\ncat src/hidden/conf.py\necho changed\n")
+    repo.write(".github/repo-split.decisions", lines)
+    git(repo.root, "add", "-A")
+    git(repo.root, "commit", "-q", "-m", "change")
+    report = repo.root.parent / "report2.json"
+    subprocess.run([sys.executable, str(AUDIT), str(repo.root), "--rev", "HEAD", "--report", str(report),
+                    "--max-private", "100"], capture_output=True, text=True)
+    rep2 = json.loads(report.read_text())
+    assert {f["path"]: f["private"] for f in checks(rep2)["depends"]} == {
+        "src/run.sh": ["roster.yaml", "src/hidden/conf.py"]}
+
+
+def test_depends_decision_needs_a_reason_and_no_duplicate(repo):
+    repo.write("roster.yaml", "x\n")
+    repo.private_rules.append("roster.yaml")
+    repo.write("src/run.sh", "cat roster.yaml\n")
+    repo.approve("src/run.sh")
+    repo.accepted += [("src/run.sh", "roster.yaml"), ("src/run.sh", "roster.yaml")]
+    code, _, err = repo.audit("--max-private", "100")
+    assert code == 2 and "second depends decision" in err
+    repo.accepted = []
+    b = blob(repo.root, "src/run.sh")
+    lines = [f"private\t{r}\ttest rule" for r in repo.private_rules]
+    lines += [f"public\t{p}\t{blob(repo.root, p)}\t{s}\tread" for p, s in repo.public.items()]
+    lines.append(f"depends\tsrc/run.sh\t{b}\troster.yaml\t ")
+    repo.write(".github/repo-split.decisions", "\n".join(lines) + "\n")
+    git(repo.root, "add", "-A")
+    git(repo.root, "commit", "-q", "-m", "c")
+    r = subprocess.run([sys.executable, str(AUDIT), str(repo.root), "--rev", "HEAD", "--report",
+                        str(repo.root.parent / "r.json")], capture_output=True, text=True)
+    assert r.returncode == 2 and "reason required" in r.stderr
+
+
+def test_depends_decision_is_per_open_path_and_never_removes_an_ambiguous_name(tmp_path):
+    """Codex, круг 1 на #881: под PREFIX=app имя cfg/key означает и cfg/key, и app/cfg/key —
+    решение его не снимает. Решение для одного открытого файла не снимает ту же ссылку
+    у другого файла с тем же blob."""
+    r = Repo(tmp_path / "amb")
+    r.write(".github/repo-split.conf", CONF.replace("PREFIX=.", "PREFIX=app").replace(
+        "INCLUDE=src", "INCLUDE=run.sh\nINCLUDE=one.sh\nINCLUDE=two.sh").replace("EXCLUDE=src/hidden\n", ""))
+    r.write("cfg/key", "k1\n")
+    r.write("app/cfg/key", "k2\n")
+    r.write("app/run.sh", "cat ../cfg/key\ncat cfg/key\n")
+    r.write("roster.yaml", "x\n")
+    r.write("app/one.sh", "cat ../roster.yaml\n")
+    r.write("app/two.sh", "cat ../roster.yaml\n")
+    r.private_rules = [".github/", "cfg/", "app/cfg/", "roster.yaml"]
+    lines = [f"private\t{p}\ttest rule" for p in r.private_rules]
+    for dst in ("run.sh", "one.sh", "two.sh"):
+        lines.append(f"public\t{dst}\t{blob(r.root, 'app/' + dst)}\t-\tread")
+    lines.append(f"depends\trun.sh\t{blob(r.root, 'app/run.sh')}\tcfg/key\tconfirmed one")
+    lines.append(f"depends\tone.sh\t{blob(r.root, 'app/one.sh')}\troster.yaml\tconfirmed")
+    r.write(".github/repo-split.decisions", "\n".join(lines) + "\n")
+    git(r.root, "add", "-A")
+    git(r.root, "commit", "-q", "-m", "c")
+    report = tmp_path / "amb.json"
+    p = subprocess.run([sys.executable, str(AUDIT), str(r.root), "--rev", "HEAD", "--report", str(report),
+                        "--max-private", "100"], capture_output=True, text=True)
+    rep = json.loads(report.read_text())
+    dep = {f["path"]: f["private"] for f in checks(rep).get("depends", [])}
+    assert "cfg/key" in dep.get("run.sh", []), (p.stderr, rep)
+    assert dep.get("two.sh") == ["roster.yaml"] and "one.sh" not in dep, (p.stderr, rep)
+
+
+def test_depends_decision_lapses_when_its_name_now_means_another_private_file(tmp_path):
+    """Codex, круг 2 на #881: решение про закрытый cfg/key не снимает ссылку, когда cfg/key
+    удалён, а то же имя под PREFIX=app теперь означает app/cfg/key (blob скрипта тот же).
+    Решение, записанное полным путём app/cfg/key, снимает короткое имя, пока оно однозначно."""
+    def run(name, files, decided):
+        r = Repo(tmp_path / name)
+        r.write(".github/repo-split.conf", CONF.replace("PREFIX=.", "PREFIX=app").replace(
+            "INCLUDE=src", "INCLUDE=run.sh").replace("EXCLUDE=src/hidden\n", ""))
+        for path in files:
+            r.write(path, "k\n")
+        r.write("app/run.sh", "cat cfg/key\n")
+        rules = [".github/", "cfg/", "app/cfg/"]
+        lines = [f"private\t{p}\ttest rule" for p in rules]
+        b = blob(r.root, "app/run.sh")
+        lines.append(f"public\trun.sh\t{b}\t-\tread")
+        lines.append(f"depends\trun.sh\t{b}\t{decided}\tconfirmed")
+        r.write(".github/repo-split.decisions", "\n".join(lines) + "\n")
+        git(r.root, "add", "-A")
+        git(r.root, "commit", "-q", "-m", "c")
+        report = tmp_path / f"{name}.json"
+        p = subprocess.run([sys.executable, str(AUDIT), str(r.root), "--rev", "HEAD", "--report", str(report),
+                            "--max-private", "100"], capture_output=True, text=True)
+        rep = json.loads(report.read_text())
+        return {f["path"]: f["private"] for f in checks(rep).get("depends", [])}, p.stderr
+    dep, err = run("moved", ["app/cfg/key"], "cfg/key")
+    assert dep.get("run.sh") == ["cfg/key"], err
+    dep, err = run("full", ["app/cfg/key"], "app/cfg/key")
+    assert "run.sh" not in dep, err
+    dep, err = run("same", ["cfg/key"], "cfg/key")
+    assert "run.sh" not in dep, err
+
+
+def _audit_mapped(r: Repo, public: dict[str, str], tmp_path: Path) -> tuple[int, dict, str]:
+    """Audit with decisions for open paths whose blobs come from their (mapped) sources."""
+    lines = [f"private\t{p}\ttest rule" for p in r.private_rules]
+    lines += [f"public\t{dst}\t{blob(r.root, src)}\t-\tread by a reviewer" for dst, src in public.items()]
+    r.write(".github/repo-split.decisions", "\n".join(lines) + "\n")
+    git(r.root, "add", "-A")
+    git(r.root, "commit", "-q", "-m", "c")
+    report = tmp_path / "mapped.json"
+    p = subprocess.run([sys.executable, str(AUDIT), str(r.root), "--rev", "HEAD", "--report", str(report),
+                        "--max-private", "100"], capture_output=True, text=True)
+    return p.returncode, (json.loads(report.read_text()) if report.exists() else {}), p.stderr
+
+
+def test_public_copy_replacing_a_private_original_is_not_a_conflict_but_references_still_depend(tmp_path):
+    """INCLUDE=public/roster.yaml:roster.yaml puts the reviewed copy where the private roster.yaml was:
+    the exact private rule is not a conflict. A reference to roster.yaml stays `depends`: whether it
+    reaches the copy cannot be read from the text (Codex, rounds 1-11 on #871)."""
+    r = Repo(tmp_path / "priv")
+    r.write(".github/repo-split.conf", CONF.replace("INCLUDE=src", "INCLUDE=src\nINCLUDE=public/roster.yaml:roster.yaml"))
+    r.write("roster.yaml", "agents: [secret-note]\n")
+    r.write("public/roster.yaml", "agents: []\n")
+    r.write("src/a.py", "ROSTER = 'roster.yaml'\n")
+    r.write("src/hidden/conf.py", "DB = 1\n")
+    r.private_rules += ["roster.yaml"]
+    code, rep, err = _audit_mapped(r, {"src/a.py": "src/a.py", "roster.yaml": "public/roster.yaml"}, tmp_path)
+    assert not checks(rep).get("conflict"), (err, rep)
+    assert {f["path"]: f["private"] for f in checks(rep).get("depends", [])} == {"src/a.py": ["roster.yaml"]}, (err, rep)
+
+
+def test_prefix_copy_covers_only_the_name_it_occupies(tmp_path):
+    """Codex на #871: PREFIX=app, закрытый app/settings.py, копия занимает только settings.py.
+    import settings и 'settings.py' ведут к копии; import app.settings и 'app/settings.py' — нет."""
+    r = Repo(tmp_path / "pp")
+    r.write(".github/repo-split.conf", CONF.replace("PREFIX=.", "PREFIX=app").replace(
+        "INCLUDE=src", "INCLUDE=src\nINCLUDE=public/settings.py:settings.py").replace("EXCLUDE=src/hidden\n", ""))
+    r.write("app/settings.py", "TOKEN = 1\n")
+    r.write("app/public/settings.py", "TOKEN = 0\n")
+    r.write("app/src/ok.py", "import settings\n")  # a text path under PREFIX: see the round-5 test
+    r.write("app/src/bad.py", "import app.settings\nPATH = 'app/settings.py'\n")
+    r.private_rules = [".github/", "app/settings.py"]
+    code, rep, err = _audit_mapped(r, {"src/ok.py": "app/src/ok.py", "src/bad.py": "app/src/bad.py",
+                                       "settings.py": "app/public/settings.py"}, tmp_path)
+    dep = {f["path"]: f["private"] for f in checks(rep).get("depends", [])}
+    # Codex, круги 5-6: под PREFIX копия не снимает ни одной ссылки — раскладки в разных
+    # координатах, поэтому и import settings в ok.py остаётся зависимостью
+    assert dep == {"src/bad.py": ["app/settings.py"], "src/ok.py": ["app/settings.py"]}, (err, rep)
+
+
+def test_directory_rule_over_the_replaced_path_still_conflicts(tmp_path):
+    r = Repo(tmp_path / "priv")
+    r.write(".github/repo-split.conf", CONF.replace("INCLUDE=src", "INCLUDE=src\nINCLUDE=public/x.yaml:cfg/x.yaml"))
+    r.write("cfg/x.yaml", "secret: 1\n")
+    r.write("public/x.yaml", "secret: 0\n")
+    r.write("src/a.py", "print('open')\n")
+    r.write("src/hidden/conf.py", "DB = 1\n")
+    r.private_rules += ["cfg/", "cfg/x.yaml"]
+    r.approve("src/a.py")
+    code, rep, err = r.audit("--max-private", "100")
+    assert any(f["path"] == "cfg/x.yaml" and f["rule"] == "cfg/" for f in checks(rep).get("conflict", []))
+
+
+def test_reference_to_a_private_file_without_a_public_copy_still_depends(tmp_path):
+    r = Repo(tmp_path / "priv")
+    r.write(".github/repo-split.conf", CONF.replace("INCLUDE=src", "INCLUDE=src\nINCLUDE=public/roster.yaml:roster.yaml"))
+    r.write("roster.yaml", "agents: [secret-note]\n")
+    r.write("public/roster.yaml", "agents: []\n")
+    r.write("src/a.py", "ROSTER = 'roster.yaml'\nCONF = 'src/hidden/conf.py'\n")
+    r.write("src/hidden/conf.py", "DB = 1\n")
+    r.private_rules += ["roster.yaml"]
+    code, rep, err = _audit_mapped(r, {"src/a.py": "src/a.py", "roster.yaml": "public/roster.yaml"}, tmp_path)
+    dep = checks(rep).get("depends", [])
+    assert [f["private"] for f in dep] == [["roster.yaml", "src/hidden/conf.py"]], (err, rep)
+
+
+def test_same_named_public_module_elsewhere_does_not_hide_a_private_import(tmp_path):
+    """Codex, круг 2 на #871: открытый tests/local_config.py не закрывает import local_config
+    в src/main.py, если рядом лежит закрытый src/local_config.py без открытой копии."""
+    r = Repo(tmp_path / "same")
+    r.write(".github/repo-split.conf", CONF.replace("INCLUDE=src", "INCLUDE=src\nINCLUDE=tests") + "EXCLUDE=src/local_config.py\n")
+    r.write("src/main.py", "import local_config\n")
+    r.write("src/hidden/conf.py", "DB = 1\n")
+    r.write("src/local_config.py", "TOKEN = 1\n")
+    r.write("tests/local_config.py", "TOKEN = 0\n")
+    r.private_rules += ["src/local_config.py"]
+    code, rep, err = _audit_mapped(r, {"src/main.py": "src/main.py", "tests/local_config.py": "tests/local_config.py"},
+                                   tmp_path)
+    dep = {f["path"]: f["private"] for f in checks(rep).get("depends", [])}
+    assert dep == {"src/main.py": ["src/local_config.py"]}, (err, rep)
+
+
+def test_relative_import_is_resolved_from_the_open_place_of_the_file(tmp_path):
+    """Codex, круг 3 на #871: PREFIX=app, pkg/main.py открыт из app/pkg/main.py, а открытая копия
+    app/pkg/config.py (из app/app/pkg/config.py) лежит в другом месте. `from . import config`
+    в открытой раскладке ищет pkg/config.py, которого нет: зависимость от закрытого остаётся."""
+    r = Repo(tmp_path / "rel")
+    r.write(".github/repo-split.conf", CONF.replace("PREFIX=.", "PREFIX=app").replace(
+        "INCLUDE=src", "INCLUDE=pkg/main.py\nINCLUDE=app/pkg/config.py").replace("EXCLUDE=src/hidden\n", ""))
+    r.write("app/pkg/main.py", "from . import config\n")
+    r.write("app/pkg/config.py", "TOKEN = 1\n")
+    r.write("app/app/pkg/config.py", "TOKEN = 0\n")
+    r.private_rules = [".github/", "app/pkg/config.py"]
+    code, rep, err = _audit_mapped(r, {"pkg/main.py": "app/pkg/main.py",
+                                       "app/pkg/config.py": "app/app/pkg/config.py"}, tmp_path)
+    dep = {f["path"]: f["private"] for f in checks(rep).get("depends", [])}
+    assert dep == {"pkg/main.py": ["app/pkg/config.py"]}, (err, rep)
+
+
+def test_one_import_open_resolution_does_not_vouch_for_another(tmp_path):
+    """Codex, круг 4 на #871: рядом с `from . import config` стоит `import app.pkg.config`.
+    Открытое разрешение абсолютного импорта не снимает зависимость относительного:
+    каждый импорт сверяется со своим же разрешением из открытого места."""
+    r = Repo(tmp_path / "pair")
+    r.write(".github/repo-split.conf", CONF.replace("PREFIX=.", "PREFIX=app").replace(
+        "INCLUDE=src", "INCLUDE=pkg/main.py\nINCLUDE=app/pkg/config.py").replace("EXCLUDE=src/hidden\n", ""))
+    r.write("app/pkg/main.py", "from . import config\nimport app.pkg.config\n")
+    r.write("app/pkg/config.py", "TOKEN = 1\n")
+    r.write("app/app/pkg/config.py", "TOKEN = 0\n")
+    r.private_rules = [".github/", "app/pkg/config.py"]
+    code, rep, err = _audit_mapped(r, {"pkg/main.py": "app/pkg/main.py",
+                                       "app/pkg/config.py": "app/app/pkg/config.py"}, tmp_path)
+    dep = {f["path"]: f["private"] for f in checks(rep).get("depends", [])}
+    assert "app/pkg/config.py" in dep.get("pkg/main.py", []), (err, rep)
+
+
+def test_text_path_under_prefix_keeps_the_dependency(tmp_path):
+    """Codex, круг 5 на #871: PREFIX=app, закрытый app/roster.yaml, открытая копия app/roster.yaml
+    (из app/app/roster.yaml). app/src/a.sh читает ../../app/roster.yaml: после выгрузки путь
+    выходит за корень открытого репо. Под PREFIX текстовый путь копией не снимается."""
+    r = Repo(tmp_path / "txt")
+    r.write(".github/repo-split.conf", CONF.replace("PREFIX=.", "PREFIX=app").replace(
+        "INCLUDE=src", "INCLUDE=src\nINCLUDE=app/roster.yaml").replace("EXCLUDE=src/hidden\n", ""))
+    r.write("app/roster.yaml", "agents: [secret-note]\n")
+    r.write("app/app/roster.yaml", "agents: []\n")
+    r.write("app/src/a.sh", "cat ../../app/roster.yaml\n")
+    r.private_rules = [".github/", "app/roster.yaml"]
+    code, rep, err = _audit_mapped(r, {"src/a.sh": "app/src/a.sh", "app/roster.yaml": "app/app/roster.yaml"},
+                                   tmp_path)
+    dep = {f["path"]: f["private"] for f in checks(rep).get("depends", [])}
+    assert dep == {"src/a.sh": ["app/roster.yaml"]}, (err, rep)
+
+
+def test_moved_file_text_path_keeps_the_dependency(tmp_path):
+    """Круг 5 на #871: без PREFIX файл, сдвинутый INCLUDE src:dst, разрешает относительные пути
+    из другого места — имя заменённого файла в нём остаётся ссылкой на закрытый оригинал."""
+    r = Repo(tmp_path / "mv")
+    r.write(".github/repo-split.conf", CONF.replace(
+        "INCLUDE=src", "INCLUDE=src\nINCLUDE=public/roster.yaml:roster.yaml\nINCLUDE=public/run.sh:bin/run.sh"))
+    r.write("roster.yaml", "agents: [secret-note]\n")
+    r.write("public/roster.yaml", "agents: []\n")
+    r.write("public/run.sh", "cat ../roster.yaml\n")
+    r.write("src/hidden/conf.py", "DB = 1\n")
+    r.private_rules += ["roster.yaml"]
+    code, rep, err = _audit_mapped(r, {"roster.yaml": "public/roster.yaml", "bin/run.sh": "public/run.sh"}, tmp_path)
+    dep = {f["path"]: f["private"] for f in checks(rep).get("depends", [])}
+    assert dep == {"bin/run.sh": ["roster.yaml"]}, (err, rep)
+
+
+def test_moved_script_import_keeps_the_dependency(tmp_path):
+    """Codex, круг 6 на #871: src/main.py открыт как bin/main.py и делает import local_config.
+    Закрытый src/local_config.py заменён копией на том же пути, но из bin/ модуль не найдётся:
+    в сдвинутом файле импорт заменённого файла остаётся зависимостью."""
+    r = Repo(tmp_path / "mvimp")
+    r.write(".github/repo-split.conf", CONF.replace(
+        "INCLUDE=src", "INCLUDE=src/main.py:bin/main.py\nINCLUDE=public/local_config.py:src/local_config.py"))
+    r.write("src/main.py", "import local_config\n")
+    r.write("src/local_config.py", "TOKEN = 1\n")
+    r.write("public/local_config.py", "TOKEN = 0\n")
+    r.write("src/hidden/conf.py", "DB = 1\n")
+    r.private_rules += ["src/local_config.py", "src/main.py", "src/hidden/"]
+    code, rep, err = _audit_mapped(r, {"bin/main.py": "src/main.py",
+                                       "src/local_config.py": "public/local_config.py"}, tmp_path)
+    dep = {f["path"]: f["private"] for f in checks(rep).get("depends", [])}
+    assert dep == {"bin/main.py": ["src/local_config.py"]}, (err, rep)
+
+
+def test_windows_path_and_aliased_sys_path_keep_the_dependency(tmp_path):
+    """Codex, круг 9 на #871: r"C:\\work\\private\\roster.yaml" — целый путь, хвост которого
+    совпадает с заменённым именем; `from sys import path` + path.insert уводит импорт.
+    Оба остаются зависимостью."""
+    r = Repo(tmp_path / "win")
+    r.write(".github/repo-split.conf", CONF.replace("INCLUDE=src", "INCLUDE=src\nINCLUDE=public/roster.yaml:roster.yaml"
+                                                    "\nINCLUDE=public/local_config.py:local_config.py"))
+    r.write("roster.yaml", "agents: [secret-note]\n")
+    r.write("public/roster.yaml", "agents: []\n")
+    r.write("local_config.py", "TOKEN = 1\n")
+    r.write("public/local_config.py", "TOKEN = 0\n")
+    r.write("src/win.py", 'open(r"C:\\work\\private\\roster.yaml")\n')
+    r.write("src/alias.py", 'from sys import path\npath.insert(0, "../private")\nimport local_config\n')
+    r.write("src/hidden/conf.py", "DB = 1\n")
+    r.private_rules += ["roster.yaml", "local_config.py"]
+    pub = {"src/win.py": "src/win.py", "src/alias.py": "src/alias.py",
+           "roster.yaml": "public/roster.yaml", "local_config.py": "public/local_config.py"}
+    code, rep, err = _audit_mapped(r, pub, tmp_path)
+    dep = {f["path"]: f["private"] for f in checks(rep).get("depends", [])}
+    assert dep == {"src/win.py": ["roster.yaml"], "src/alias.py": ["local_config.py"]}, (err, rep)
+
