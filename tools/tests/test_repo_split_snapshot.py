@@ -569,3 +569,31 @@ def test_snapshot_test_fails_when_only_the_collection_pass_fails(snap):
     r = snaptest(priv, "HEAD")
     assert r.returncode == 1, r.stdout + r.stderr
     assert summary(r)["collected"] == "1" and summary(r)["passed"] == "1"
+
+
+@needs_gitleaks
+def test_previous_export_is_verified_with_its_own_list(snap):
+    priv, pub = snap
+    assert export(priv, pub, "init", "--push").returncode == 0
+    config = priv / ".github/repo-split.conf"
+    config.write_text(CONF + "INCLUDE=docs/private.md\n")
+    commit(priv, "approve another example")
+    result = export(priv, pub, "main")
+    assert result.returncode == 0, result.stderr
+    assert pub_files(pub) == ["docs/open.md", "docs/private.md", "tools/open/a.py"]
+    config.write_text(CONF)
+    commit(priv, "withdraw the example")
+    result = export(priv, pub, "main")
+    assert result.returncode == 0, result.stderr
+    assert pub_files(pub) == ["docs/open.md", "tools/open/a.py"]
+
+
+@needs_gitleaks
+def test_previous_export_rejects_repository_switch(snap):
+    priv, pub = snap
+    assert export(priv, pub, "init", "--push").returncode == 0
+    before = git(pub, "rev-parse", "main").stdout
+    (priv / ".github/repo-split.conf").write_text(CONF.replace("example/public", "example/other"))
+    commit(priv, "different destination")
+    refused(export(priv, pub, "main"), "previous snapshot repository or prefix mismatch")
+    assert git(pub, "rev-parse", "main").stdout == before

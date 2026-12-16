@@ -3,12 +3,14 @@ on:
   push:
     branches: [main, 'preview/**']
   pull_request:
+  schedule:
+    - cron: '17 20 * * *'
 
 permissions:
   contents: read
 
 concurrency:
-  group: preview-${{ github.ref }}
+  group: preview-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -36,6 +38,7 @@ jobs:
           set -euo pipefail
           export REPO_SPLIT_TEST_GITLEAKS="$RUNNER_TEMP/gitleaks"
           python3 - <<'PY'
+          import os
           import subprocess
           import sys
           from pathlib import Path
@@ -43,14 +46,29 @@ jobs:
 
           paths = subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0")
           suites = [p for p in paths if Path(p).name.startswith("test_") and p.endswith(".py") or p.endswith("_test.py")]
+          if os.environ.get("GITHUB_EVENT_NAME") == "schedule":
+              nightly = ["tools/memory/tests/test_memclean.py", "tools/memory/tests/test_obsarchive.py"]
+              if not set(nightly).issubset(suites):
+                  sys.exit("Nightly tests missing")
+              suites = nightly
           if not suites:
               sys.exit("No exported tests")
 
           class Coverage:
+              def __init__(self):
+                  self.seen = set()
+
+              @pytest.hookimpl(tryfirst=True)
+              def pytest_runtest_logstart(self, nodeid, location):
+                  if nodeid in self.seen:
+                      pytest.exit("Duplicate test", returncode=1)
+                  self.seen.add(nodeid)
+                  print("CASE", nodeid, flush=True)
+
               def pytest_sessionfinish(self, session, exitstatus):
                   stats = session.config.pluginmanager.getplugin("terminalreporter").stats
                   passed = len(stats.get("passed", []))
-                  if (not passed or passed != session.testscollected or
+                  if (not passed or passed != session.testscollected or len(self.seen) != passed or
                           any(stats.get(key) for key in ("skipped", "deselected", "xfailed", "xpassed"))):
                       session.exitstatus = pytest.ExitCode.TESTS_FAILED
 

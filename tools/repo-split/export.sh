@@ -72,6 +72,7 @@ conf() { # conf KEY: value of KEY=... (last wins); empty if absent
   [ -f "$CONF" ] || die "missing $CONF"
   sed -n "s/^$1=//p" "$CONF" | tail -n 1
 }
+read_split_config() {
 PUBLIC_REPO=$(conf PUBLIC_REPO)
 PREFIX=$(conf PREFIX)
 DENY_PATHS_EXTRA=$(conf DENY_PATHS_EXTRA)
@@ -101,6 +102,8 @@ case $SCHEME in
     [ -z "$ADOPT" ] || [[ $ADOPT =~ ^[0-9a-f]{40}$ ]] || die "ADOPT in $CONF must be a full commit SHA" ;;
   *) die "SCHEME in $CONF must be subtree or snapshot" ;;
 esac
+}
+read_split_config
 [ -s "$DENY_FILE" ] || die "missing or empty $DENY_FILE: list this repo's private markers (addresses, host names)"
 DENY_EXTRA=$(grep -vE '^[[:space:]]*(#|$)' "$DENY_FILE" | paste -sd'|' -) || die "no patterns in $DENY_FILE"
 
@@ -233,6 +236,22 @@ snapshot_of() {
     git commit-tree "$tree" ${parent:+-p "$parent"} -m "Export snapshot" -m "$TRAILER: $src"
 }
 
+# Rebuild the previous release from its committed allow list. Never execute
+# historical code or use historical rules to select files for the new release.
+previous_snapshot_tree() (
+  local src=$1 repo=$PUBLIC_REPO prefix=$PREFIX old
+  old=$(mktemp -d)
+  trap 'rm -rf "$old"' EXIT
+  [[ $(git ls-tree "$src" -- .github/repo-split.conf) == "100644 blob "* ]] \
+    || die "previous release needs a regular committed split config"
+  CONF=$old/config
+  git cat-file blob "$src:.github/repo-split.conf" > "$CONF"
+  read_split_config
+  [[ $SCHEME = snapshot && $PUBLIC_REPO = "$repo" && $PREFIX = "$prefix" ]] \
+    || die "previous snapshot repository or prefix mismatch"
+  snapshot_tree "$src"
+)
+
 # trusted_public_main <pub> <rev>: public main is exactly what an earlier export published, from
 # an ancestor of <rev>. Refuses a commit pushed to public main by anyone else (the next snapshot
 # would silently overwrite it) and an export older than the last one.
@@ -244,7 +263,9 @@ trusted_public_main() {
   src=$(git log -1 --format="%(trailers:key=$TRAILER,valueonly)" "$pub" | head -n 1)
   [[ $src =~ ^[0-9a-f]{40}$ ]] || die "public main $pub has no $TRAILER trailer"
   git cat-file -e "$src^{commit}" 2>/dev/null || die "public main was exported from $src, which this checkout does not have"
-  [ "$(snapshot_tree "$src")" = "$(git rev-parse "$pub^{tree}")" ] \
+  local prior
+  prior=$(previous_snapshot_tree "$src")
+  [ "$prior" = "$(git rev-parse "$pub^{tree}")" ] \
     || die "public main $pub differs from the snapshot of $src: it was changed outside the export"
   git merge-base --is-ancestor "$src" "$rev" || die "public main was exported from $src, not an ancestor of $rev: refusing to go back"
 }

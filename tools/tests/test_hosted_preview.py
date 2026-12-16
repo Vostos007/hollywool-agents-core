@@ -21,7 +21,8 @@ def test_preview_is_read_only_and_hosted():
     assert list(DOCUMENT["jobs"]) == ["preview-result"]
     assert JOB["runs-on"] == "ubuntu-24.04"
     assert JOB["steps"][0]["with"]["persist-credentials"] is False
-    assert set(DOCUMENT[True]) == {"push", "pull_request"}
+    assert "github.event_name" in DOCUMENT["concurrency"]["group"]
+    assert set(DOCUMENT[True]) == {"push", "pull_request", "schedule"}
     assert not re.search(r"secrets|github[.\[]+['\"]?token", WORKFLOW.read_text(), re.IGNORECASE)
     assert all("${{" not in step.get("run", "") for step in JOB["steps"])
     for step in JOB["steps"]:
@@ -57,3 +58,24 @@ def test_exported_command(tmp_path, body, ok):
     assert (result.returncode == 0) == ok, result.stdout + result.stderr
     if ok:
         assert "2 passed" in result.stdout
+        assert result.stdout.count("CASE ") == 2
+
+@pytest.mark.parametrize("duplicate", [True, False])
+def test_nightly_scope(tmp_path, duplicate):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    tests = tmp_path / "tools/memory/tests"
+    tests.mkdir(parents=True)
+    for name in ("test_memclean", "test_obsarchive"):
+        (tests / (name + ".py")).write_text("def test_ok(): pass")
+    (tmp_path / "test_other.py").write_text("def test_unrelated(): assert False")
+    if duplicate:
+        (tmp_path / "conftest.py").write_text("def pytest_collection_modifyitems(items): items.append(items[0])")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    env = {"PATH": f"{Path(sys.executable).parent}:{os.defpath}", "HOME": str(tmp_path),
+           "PYTHONPATH": os.pathsep.join(sys.path), "GITHUB_EVENT_NAME": "schedule",
+           "RUNNER_TEMP": str(tmp_path), "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
+    result = subprocess.run(["bash", "-c", JOB["steps"][-1]["run"]], env=env, cwd=tmp_path,
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == int(duplicate), result.stdout + result.stderr
+    assert ("Duplicate test" in result.stdout + result.stderr) == duplicate
+    assert result.stdout.count("CASE ") == 2
