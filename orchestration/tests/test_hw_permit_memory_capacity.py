@@ -492,3 +492,28 @@ def test_priority_env_ci_acts_like_github_actions(hw, monkeypatch):
     res = hw.resources()
     assert res["parent_head_mb"] == 14 * 1024
     assert res["mem_ok"] is True
+
+
+def test_local_wait_reports_worker_cache_without_granting_early(hw, monkeypatch):
+    worker = service(hw)
+    group(worker, 16*G, 18*G, 16*G)
+    (worker / "memory.stat").write_text(f"anon {4*G}\ninactive_file {6*G}\n")
+    with pytest.raises(hw.PermitTimeout) as error:
+        hw.acquire("tests", ["synthetic"], timeout_s=0)
+    assert "слот не освободился" not in str(error.value)
+    assert "example-worker.service" in str(error.value)
+    assert "anon=4096 MiB, inactive_file=6144 MiB" in str(error.value)
+    (worker / "memory.stat").write_text("anon broken\ninactive_file 0\n")
+    with pytest.raises(hw.PermitTimeout) as error:
+        hw.acquire("tests", ["synthetic"], timeout_s=0)
+    assert "anon=" not in str(error.value)
+    calls = []
+
+    def recover(_):
+        calls.append(1)
+        assert calls == [1]
+        group(worker, 16*G, 18*G, 10*G)
+
+    fd, index = hw.acquire("tests", ["synthetic"], sleep=recover)
+    hw.release("tests", index, fd)
+    assert calls == [1]

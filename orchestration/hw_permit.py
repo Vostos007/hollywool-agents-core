@@ -390,6 +390,21 @@ def _parent_head_mb() -> int | None:
     return _memory_capacity()[0]
 
 
+def _blocked_memory_detail(group: MemoryGroup) -> str:
+    """Diagnostic only. Never count potentially reclaimable cache as free here."""
+    name = "example-worker.service" if group.path == (
+        CGROUP_ROOT / "system.slice" / "example-worker.service"
+    ) else "caller/ancestor"
+    try:
+        stats = dict(line.split() for line in _read_small(group.path / "memory.stat").splitlines())
+        anon, inactive = (int(stats[key]) for key in ("anon", "inactive_file"))
+        if min(anon, inactive) >= 0 and anon + inactive <= group.current:
+            return f"{name}, anon={anon // 2**20} MiB, inactive_file={inactive // 2**20} MiB"
+    except (OSError, UnicodeError, KeyError, ValueError):
+        pass
+    return name
+
+
 def _memory_wait_note(res: dict) -> str:
     if res.get("memory_unknown"):
         return f"; memory unknown: {res['memory_unknown']}"
@@ -399,7 +414,8 @@ def _memory_wait_note(res: dict) -> str:
     if head is not None:
         needed = res.get("cgroup_needed_mb")
         suffix = f" (нужно {needed})" if needed is not None else ""
-        return f"; cgroup headroom {head} MiB{suffix}"
+        detail = res.get("blocked_memory_detail")
+        return f"; cgroup headroom {head} MiB{suffix}" + (f"; {detail}" if detail else "")
     # Старые фейковые dict без пары тесной группы — прежний вывод без «нужно».
     head = res.get("parent_head_mb")
     return f"; cgroup headroom {head} MiB" if head is not None else ""
@@ -555,6 +571,10 @@ def resources(kind: str | None = None) -> dict:
         "load1": round(load1, 2),
         "cores": cores,
         "parent_head_mb": parent_head,
+        "blocked_memory_detail": (
+            _blocked_memory_detail(groups[capacity.index(tightest)])
+            if capacity and tightest[0] < tightest[1] else None
+        ),
         "cgroup_head_mb": tightest[0],
         "cgroup_needed_mb": tightest[1],
         "memory_unknown": memory_unknown,
@@ -3121,7 +3141,7 @@ def acquire(kind: str, cmd: list[str], announce=None, sleep=None, take_slot=True
                 _log_slot_wait_bg(kind, waited, False)  # наблюдение — в потоке, отказ не ждёт
                 raise PermitTimeout(
                     f"вид {kind}: ждали {waited} с (лимит {timeout_s} с), "
-                    f"слот не освободился; держат: "
+                    f"допуск не получен; держат: "
                     + ("; ".join(holders) if holders else "никто (ждём ресурсы)")
                     + f"; живых ждущих впереди: {ahead}"
                     + ("; не удалось подтвердить старшинство" if turn_unavailable else "")
