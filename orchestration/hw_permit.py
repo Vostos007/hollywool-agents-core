@@ -1893,6 +1893,9 @@ def _waiters(kind: str) -> list[dict]:
         if not isinstance(data, dict) or not _waiter_alive(data):
             path.unlink(missing_ok=True)
             continue
+        arrival = data.get("arrival")
+        if isinstance(arrival, float) and 0 < arrival <= started:
+            started = arrival
         data["waited_sec"] = int(time.time() - started)
         entries.append((_queue_since(path, data), data))
     return [data for _position, data in sorted(entries, key=lambda item: item[0])]
@@ -2441,9 +2444,18 @@ def _waiter_priority(data: dict) -> str:
     return value if value in ("ci", "local") else "local"
 
 
+def _aged_test(data: dict) -> bool:
+    until = data.get("ready_until")
+    return (data.get("kind") == "tests" and data.get("priority") == "local"
+            and "queue_class" not in data and "queue_since" not in data
+            and isinstance(until, float) and time.monotonic() < until)
+
+
 def _queue_class(data: dict) -> str:
     if _urgent_of(data):
         return "store"
+    if _aged_test(data):
+        return "ready"
     value = data.get("queue_class", data.get("priority"))
     return QUEUE_ALIASES.get(value, value if value in QUEUE_CLASSES else "agent")
 
@@ -2723,7 +2735,7 @@ def _reserve_note(kind: str, index: int, need_mb: int, free_mb) -> str:
 def _queue_since(path: Path, data: dict) -> float:
     """Место в очереди: время создания брони (queue_since), у записей без
     брони и старых записей — время прихода (mtime); недоступное — бесконечность."""
-    value = data.get("queue_since")
+    value = data.get("queue_since", data.get("arrival"))
     if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
         return float(value)
     try:
@@ -2733,6 +2745,30 @@ def _queue_since(path: Path, data: dict) -> float:
 
 
 SHORT_TEST_SECONDS = 120
+LOCAL_FAIR_WAIT_SECONDS = 120
+TURN_LEASE_SECONDS = 10
+
+
+def _refresh_test_turn(path: Path, ready: bool) -> bool:
+    """Join ordinary CI in arrival order, only while eligible and polling."""
+    try:
+        data = json.loads(_read_regular_text(path))
+        if _waiter_identity(data) is not True:
+            return False
+        if not ready and "ready_until" not in data:
+            return False
+        data.setdefault("arrival", path.stat().st_mtime)
+        if ready:
+            now = time.monotonic()
+            if _aged_test(data) and data["ready_until"] - now > TURN_LEASE_SECONDS / 2:
+                return True
+            data["ready_until"] = float(now + TURN_LEASE_SECONDS)
+        else:
+            data.pop("ready_until", None)
+        _write_json(path, data)
+        return ready
+    except (OSError, ValueError):
+        return False
 
 
 def _short_test(kind: str, data: dict) -> bool:
@@ -2740,7 +2776,8 @@ def _short_test(kind: str, data: dict) -> bool:
             and _queue_class(data) == "agent" and "queue_since" not in data)
 
 
-def _ahead(kind: str, my_path: Path, explicit_only: bool = False) -> int:
+def _ahead(kind: str, my_path: Path, explicit_only: bool = False, *,
+           serialize_ci: bool = False, skip_index: int | None = None) -> int:
     """Сколько ЖИВЫХ ждущих стоят в очереди раньше меня.
     Порядок (п.13): приоритет, потом время; у ждущих с бронью время — время
     создания брони (наряд load-plan), у остальных — время прихода (mtime).
@@ -2759,10 +2796,11 @@ def _ahead(kind: str, my_path: Path, explicit_only: bool = False) -> int:
             mine_since = my_path.stat().st_mtime
         except OSError:
             mine_since = float("inf")
+    mine_aged = kind == "tests" and _aged_test(mine_data)
     mine_short = _short_test(kind, mine_data)
     peers = []
     reserved = "queue_since" in mine_data
-    holders = _live_holders(kind) if kind in REPO_LIMITED_KINDS else []
+    holders = _live_holders(kind, skip_index=skip_index) if kind in REPO_LIMITED_KINDS else []
     for path in _waiters_dir(kind).glob("*.json"):
         if path == my_path:
             continue
@@ -2772,11 +2810,19 @@ def _ahead(kind: str, my_path: Path, explicit_only: bool = False) -> int:
             continue  # исчезла или повреждена, пока считали — не ждущая
         if not _waiter_alive(data):
             continue  # мёртвая запись — не впереди (status её чистит)
+        if (mine_aged and _waiter_priority(data) == "ci" and not _urgent_of(data)
+                and not data.get("plan") and data.get("queue_class") not in QUEUE_CLASSES
+                and _waiter_identity(data) is not True):
+            continue
+        if (serialize_ci and _waiter_priority(data) == "ci" and not _urgent_of(data)
+                and not data.get("plan")
+                and any(h.get("priority") == "ci" for h in holders)):
+            continue
         other_class = _queue_class(data)
         if other_class == my_class and "queue_since" in data:
             reserved = True
         other_short = _short_test(kind, data)
-        if explicit_only and data.get("queue_class") not in QUEUE_CLASSES:
+        if explicit_only and data.get("queue_class") not in QUEUE_CLASSES and not _aged_test(data):
             if not ((mine_short or other_short) and my_class == other_class):
                 continue
         if kind in REPO_LIMITED_KINDS:
@@ -2906,7 +2952,8 @@ def acquire(kind: str, cmd: list[str], announce=None, sleep=None, take_slot=True
     времени создания брони; ждущий с бронёй уступает слот живым ждущим, стоящим
     впереди (_ahead: срочные, CI-приоритет п.13, более ранняя бронь) — и при
     приоритете CI тоже (возврат P2: порядок брони, а не скорость опроса). Без
-    брони порядок прежний: кто первый опросил свободный слот.
+    брони приоритет CI действует первые две минуты ожидания обычного локального
+    теста. Затем готовый тест и обычный CI сравниваются по времени прихода.
     Возврат attempt 1: токен проверяется и погашается в момент занятия слота
     (_consume_reservation под flock); мёртвый — ReservationDead, слот не
     занимается. Срез _pinned перепроверяется под замком слота (P1-1).
@@ -2977,7 +3024,13 @@ def acquire(kind: str, cmd: list[str], announce=None, sleep=None, take_slot=True
                 reserve_mb = (_urgent_need_mb() if urgent
                               else _my_reserve_mb() if kind == "tests" else 0)
                 deferred = False
-                if take_slot and fd is not None and ready and my_priority != "ci" and claim_token is None and not urgent and queue_class is None:
+                aged = turn_unavailable = False
+                if (kind == "tests" and take_slot and my_priority == "local"
+                        and not urgent and claim_token is None and plan is None
+                        and queue_class is None and time.monotonic() - started >= LOCAL_FAIR_WAIT_SECONDS):
+                    aged = _refresh_test_turn(waiter, ready)
+                    turn_unavailable = ready and not aged
+                if not aged and take_slot and fd is not None and ready and my_priority != "ci" and claim_token is None and not urgent and queue_class is None:
                     # п.4: уступаем только тем CI-ждущим, кого реально можно пустить, и
                     # только когда свободных мест (с моим) не больше их числа
                     if kind in REPO_LIMITED_KINDS:
@@ -2992,7 +3045,9 @@ def acquire(kind: str, cmd: list[str], announce=None, sleep=None, take_slot=True
                         and ready and claim_token is None and _ahead(kind, waiter) > 0):
                     deferred = True
                 if not deferred and take_slot and fd is not None and ready and claim_token is None:
-                    if queue_class is not None:
+                    if aged:
+                        ahead = _ahead(kind, waiter, serialize_ci=pressure_high, skip_index=index)
+                    elif queue_class is not None:
                         ahead = _ahead(kind, waiter)
                     else:
                         ahead = _ahead(kind, waiter, explicit_only=True)
@@ -3061,7 +3116,7 @@ def acquire(kind: str, cmd: list[str], announce=None, sleep=None, take_slot=True
                     deadline = time.monotonic() + 1.0
                     continue
                 holders = _slot_holders(kind)
-                ahead = _ahead(kind, waiter) if take_slot else 0
+                ahead = _ahead(kind, waiter, serialize_ci=pressure_high and aged) if take_slot else 0
                 waited = round(time.monotonic() - started)
                 _log_slot_wait_bg(kind, waited, False)  # наблюдение — в потоке, отказ не ждёт
                 raise PermitTimeout(
@@ -3069,6 +3124,7 @@ def acquire(kind: str, cmd: list[str], announce=None, sleep=None, take_slot=True
                     f"слот не освободился; держат: "
                     + ("; ".join(holders) if holders else "никто (ждём ресурсы)")
                     + f"; живых ждущих впереди: {ahead}"
+                    + ("; не удалось подтвердить старшинство" if turn_unavailable else "")
                     + ("; лимит репозитория: его другой прогон уже держит слот" if limited else "")
                     + (f"; host mem psi {host_psi:g} >= {TESTS_MAX_HOST_MEM_PSI:g}: "
                        "обычный потолок, один прогон tests" if pressure_high else "")
@@ -3085,7 +3141,7 @@ def acquire(kind: str, cmd: list[str], announce=None, sleep=None, take_slot=True
                     )
                 )
             if announced is None or time.monotonic() - announced >= ANNOUNCE_SEC:
-                ahead = _ahead(kind, waiter) if take_slot else 0
+                ahead = _ahead(kind, waiter, serialize_ci=pressure_high and aged) if take_slot else 0
                 stream = sys.stderr if announce is None else announce
                 if stream is not None:
                     psi_note = ""
@@ -3102,6 +3158,8 @@ def acquire(kind: str, cmd: list[str], announce=None, sleep=None, take_slot=True
                                      ": обычный потолок, один прогон tests")
                     if serialized:
                         psi_note += ", сериализация: другой прогон tests держит слот"
+                    if turn_unavailable:
+                        psi_note += ", очередь: не удалось подтвердить старшинство"
                     psi_note += reserve_note
                     holders_now = _slot_holders_brief(kind) if take_slot else []
                     print(

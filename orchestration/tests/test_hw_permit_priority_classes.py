@@ -230,3 +230,113 @@ def test_run_only_promotes_bounded_local_tests(monkeypatch, cap, expected):
 
 def test_planned_waiter_cannot_claim_a_short_head_start():
     assert not hp._short_test("tests", {"short_test": True, "queue_since": 10})
+
+
+@pytest.mark.parametrize("wait,peer,wins", [
+    (119, "later", False),
+    (120, "later", True),
+    (125, "earlier", False),
+    (125, "pressure", True),
+    (125, "urgent", False),
+    (125, "store", False),
+])
+def test_local_waiter_gets_a_turn_after_two_minutes(tmp_path, monkeypatch, wait, peer, wins):
+    """One free slot after a long hold. Use a real lock and a controlled clock."""
+    monkeypatch.setattr(hp, "SLOTS", {**hp.SLOTS, "tests": 1})
+    monkeypatch.setattr(hp, "_slot_held_by_ancestor", lambda kind: None)
+    monkeypatch.setattr(hp, "_my_priority", lambda: "local")
+    monkeypatch.setattr(hp, "_my_repo_run", lambda: ("", ""))
+    monkeypatch.setattr(hp, "_my_reserve_mb", lambda: 0)
+    monkeypatch.setattr(hp, "_log_slot_wait_bg", lambda *args: None)
+    monkeypatch.setattr(hp, "resources", lambda kind: {
+        "mem_ok": True, "cpu_ok": True, "load_ok": True, "io_ok": True,
+        "load1": 0, "cores": 1, "available_mb": 100000,
+    })
+    if peer == "pressure":
+        resources = hp.resources
+        monkeypatch.setattr(hp, "resources", lambda k: {**resources(k), "host_mem_psi": hp.TESTS_MAX_HOST_MEM_PSI})
+        monkeypatch.setattr(hp, "_live_holders", lambda kind, skip_index=None: [{"priority": "ci"}])
+    now = [0]
+    monkeypatch.setattr(hp.time, "monotonic", lambda: now[0])
+    slots = hp._free_slots
+    monkeypatch.setattr(hp, "_free_slots", lambda *a, **kw: slots(*a, **kw) if now[0] else (None, None))
+    directory = hp._waiters_dir("tests")
+    ci = directory / "ci.json"
+
+    def advance(_):
+        mine = directory / f"{os.getpid()}.json"
+        data = json.loads(mine.read_text())
+        data["priority"] = "ci"
+        if peer == "urgent":
+            data["urgent"] = True
+        if peer == "store":
+            data["queue_class"] = "store"
+        ci.write_text(json.dumps(data))
+        stamp = mine.stat().st_mtime + (-1 if peer in ("earlier", "pressure") else 1)
+        os.utime(ci, (stamp, stamp))
+        now[0] = wait
+
+    if wins:
+        fd, index = hp.acquire("tests", ["job"], timeout_s=wait, sleep=advance)
+        hp.release("tests", index, fd)
+    else:
+        with pytest.raises(hp.PermitTimeout):
+            hp.acquire("tests", ["job"], timeout_s=wait, sleep=advance)
+    assert ci.exists()
+
+
+def test_ci_yields_only_while_older_local_turn_is_live(tmp_path, monkeypatch):
+    monkeypatch.setattr(hp, "_my_priority", lambda: "local")
+    monkeypatch.setattr(hp, "_my_repo_run", lambda: ("", ""))
+    monkeypatch.setattr(hp, "_my_reserve_mb", lambda: 0)
+    now = [120.0]
+    monkeypatch.setattr(hp.time, "monotonic", lambda: now[0])
+    local = hp._wait_here("tests", ["job"])
+    os.utime(local, (10, 10))
+    ci = local.with_name("ci.json")
+    ci.write_text(json.dumps({**json.loads(local.read_text()), "priority": "ci"}))
+    os.utime(ci, (11, 11))
+
+    def ahead():
+        return hp._ahead("tests", ci, explicit_only=True)
+
+    assert ahead() == 0
+    assert hp._refresh_test_turn(local, True)
+    assert ahead() == 1
+    assert hp._ahead("tests", local) == 0
+    assert not hp._refresh_test_turn(local, False)
+    assert ahead() == 0
+    assert hp._refresh_test_turn(local, True)
+    assert ahead() == 1
+    now[0] += hp.TURN_LEASE_SECONDS + 1
+    assert ahead() == 0
+    assert hp._queue_since(local, json.loads(local.read_text())) == 10
+
+
+def test_turn_refresh_preserves_visible_wait_and_ignores_blocked_ci(monkeypatch):
+    monkeypatch.setattr(hp, "_my_priority", lambda: "local")
+    monkeypatch.setattr(hp, "_my_repo_run", lambda: ("", ""))
+    monkeypatch.setattr(hp, "_my_reserve_mb", lambda: 0)
+    monkeypatch.setattr(hp, "_live_holders", lambda kind, skip_index=None: [] if skip_index == 0 else [{"priority": "ci"}])
+    local = hp._wait_here("tests", ["job"])
+    stamp = time.time() - 150
+    os.utime(local, (stamp, stamp))
+    ci = local.with_name("ci.json")
+    data = {**json.loads(local.read_text()), "priority": "ci"}
+    ci.write_text(json.dumps(data))
+    os.utime(ci, (stamp - 1, stamp - 1))
+    assert hp._refresh_test_turn(local, True)
+    assert hp._waiters("tests")[-1]["waited_sec"] >= 150
+    assert hp._ahead("tests", local) == 1
+    assert hp._ahead("tests", local, serialize_ci=True) == 0
+    assert hp._ahead("tests", local, serialize_ci=True, skip_index=0) == 1
+    ci.write_text(json.dumps({**data, "queue_class": "ready"}))
+    os.utime(ci, (stamp - 1, stamp - 1))
+    assert hp._ahead("tests", local, serialize_ci=True) == 0
+    ci.write_text(json.dumps({**data, "urgent": True}))
+    assert hp._ahead("tests", local, serialize_ci=True) == 1
+    monkeypatch.setattr(hp, "_waiter_identity", lambda data: None)
+    assert not hp._refresh_test_turn(local, True)
+    ci.write_text(json.dumps(data))
+    os.utime(ci, (stamp - 1, stamp - 1))
+    assert hp._ahead("tests", local) == 0
