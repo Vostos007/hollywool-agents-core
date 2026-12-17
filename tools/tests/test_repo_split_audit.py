@@ -121,7 +121,7 @@ CANARIES = {
     "email": "write to boss" + "@demo-mail.example\n",
     "phone": "call +33 6 12 34 56 78\n",
     "iban": "FR76 3000 6000 0112 3456 7890 189\n",
-    "host_path": "open('/var/" + "lib/orca/x')\n",
+    "host_path": "open('/var/" + "lib/demo/x')\n",
     "remote_access": "ssh deploy" + "@box\n",
     "deny_marker": "url = 'internal-db-name'\n",
 }
@@ -1504,4 +1504,318 @@ def test_windows_path_and_aliased_sys_path_keep_the_dependency(tmp_path):
     code, rep, err = _audit_mapped(r, pub, tmp_path)
     dep = {f["path"]: f["private"] for f in checks(rep).get("depends", [])}
     assert dep == {"src/win.py": ["roster.yaml"], "src/alias.py": ["local_config.py"]}, (err, rep)
+
+
+
+@pytest.mark.parametrize("open_path,content,kind", [
+    ("src/services.xml", r'<service class="App\Closed\Svc"/>', "class"),
+    ("src/use.php", r'<?php use App\Closed\Svc;', "interface"),
+    ("src/escaped.yaml", r'class: "\\App\\Closed\\Svc"', "trait"),
+    ("src/enum.xml", r'<service class="\App\Closed\Svc"/>', "enum"),
+])
+def test_private_php_class_reference_depends(repo, open_path, content, kind):
+    repo.write("src/hidden/Svc.php", r'<?php namespace App\Closed; ' + kind + ' Svc {}')
+    repo.write(open_path, content)
+    repo.approve(open_path)
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 1, err
+    assert {f["path"]: f["private"] for f in checks(rep)["depends"]}[open_path] == ["src/hidden/Svc.php"]
+
+
+@pytest.mark.parametrize("constructor,template", [
+    ("TwigFunction", "{% if hw_fn() %}{% endif %}"),
+    ("TwigFilter", "{{ value|hw_filter }}"),
+])
+def test_private_twig_extension_depends(repo, constructor, template):
+    name = "hw_fn" if constructor == "TwigFunction" else "hw_filter"
+    repo.write("src/hidden/Extension.php", f'<?php new {constructor}("{name}", $cb);')
+    repo.write("src/view.twig", template)
+    repo.approve("src/view.twig")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 1, err
+    assert {f["path"]: f["private"] for f in checks(rep)["depends"]}["src/view.twig"] == ["src/hidden/Extension.php"]
+
+
+def test_relative_xml_import_depends(repo):
+    repo.write(".github/repo-split.conf", CONF + "EXCLUDE=src/returns.xml\n")
+    repo.private_rules.append("src/returns.xml")
+    repo.write("src/returns.xml", "<services/>")
+    repo.write("src/services.xml", '<import resource="returns.xml"/>')
+    repo.approve("src/services.xml")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 1, err
+    assert {f["path"]: f["private"] for f in checks(rep)["depends"]}["src/services.xml"] == ["src/returns.xml"]
+
+
+@pytest.mark.parametrize("statement", [
+    r"use Foo\Namespace;",
+    r"return $namespace;",
+    r"$obj->namespace;",
+    r"Foo::NAMESPACE;",
+], ids=["use-name", "variable", "property", "constant"])
+def test_php_namespace_word_does_not_reset_declaration_namespace(repo, statement):
+    repo.write("src/hidden/Secret.php", r"<?php namespace App\Closed; " + statement + " class Secret {}")
+    repo.write("src/services.xml", r'<service class="App\Closed\Secret"/>')
+    repo.approve("src/services.xml")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 1, err
+    assert checks(rep)["depends"][0]["private"] == ["src/hidden/Secret.php"]
+
+
+@pytest.mark.parametrize("source", [
+    r"<?php namespace App\Closed; function f(Secret $s) {}",
+    r"<?php namespace App; new Closed\Secret();",
+    r"<?php namespace Other; use App\Closed as C; new C\Secret();",
+    r"<?php namespace Other; use App\Closed\Secret as S; new S();",
+], ids=["same-namespace", "relative", "namespace-alias", "class-alias"])
+def test_php_resolved_class_depends(repo, source):
+    repo.write("src/hidden/Secret.php", r"<?php namespace App\Closed; class Secret {}")
+    repo.write("src/use.php", source)
+    repo.approve("src/use.php")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 1, err
+    assert checks(rep)["depends"][0]["private"] == ["src/hidden/Secret.php"]
+
+
+def test_php_unindexed_short_name_and_comment_do_not_depend(repo):
+    repo.write("src/hidden/Secret.php", r"<?php namespace App\Closed; class Secret {}")
+    repo.write("src/use.php", "<?php namespace App\\Closed; new Other(); // Secret\n $s = 'Secret';")
+    repo.approve("src/use.php")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 0, err
+    assert "depends" not in checks(rep)
+
+
+def test_php_class_in_attribute_depends(repo):
+    repo.write("src/hidden/Secret.php", r"<?php namespace App; class Secret {}")
+    repo.write("src/use.php", r"<?php namespace App; #[Secret()] class OpenClass {}")
+    repo.approve("src/use.php")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 1, err
+    assert checks(rep)["depends"][0]["private"] == ["src/hidden/Secret.php"]
+
+
+def test_php_fully_qualified_name_in_comment_is_not_a_reference(repo):
+    repo.write("src/hidden/Secret.php", r"<?php namespace App\Closed; class Secret {}")
+    repo.write("src/use.php", "<?php // App\\Closed\\Secret\n $s = 'App\\Closed\\Secret';")
+    repo.approve("src/use.php")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 0, err
+    assert "depends" not in checks(rep)
+
+
+def test_php_relative_name_does_not_match_an_unrelated_global_name(repo):
+    repo.write("src/hidden/Secret.php", r"<?php namespace Closed; class Secret {}")
+    repo.write("src/use.php", r"<?php namespace App; new Closed\Secret();")
+    repo.approve("src/use.php")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 0, err
+    assert "depends" not in checks(rep)
+
+
+def test_php_names_do_not_match_a_longer_name(repo):
+    repo.write("src/hidden/Svc.php", r'<?php namespace App\Closed; class Svc {}')
+    repo.write("src/hidden/Other.php", r'<?php namespace App\Closed; class Other {}')
+    repo.write("src/services.xml", r'<service class="App\Closed\SvcService"/><service class="App\Closed\Other"/>')
+    repo.approve("src/services.xml")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 1, err
+    assert checks(rep)["depends"][0]["private"] == ["src/hidden/Other.php"]
+
+
+def test_duplicate_private_declarations_depend_on_each(repo):
+    repo.write("src/hidden/One.php", r'<?php namespace App\Closed; class Svc {}')
+    repo.write("src/hidden/Two.php", r'<?php namespace App\Closed; class Svc {}')
+    repo.write("src/services.xml", r'<service class="App\Closed\Svc"/>')
+    repo.approve("src/services.xml")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 1, err
+    assert checks(rep)["depends"][0]["private"] == ["src/hidden/One.php", "src/hidden/Two.php"]
+
+
+def test_only_private_php_declarations_are_indexed(repo):
+    repo.write("src/Open.php", r'<?php namespace App\Closed; class Svc {}')
+    repo.write("src/hidden/Other.php", r'<?php namespace App\Closed; class Other {}')
+    repo.write("src/services.xml", r'<service class="App\Closed\Svc"/><service class="App\Closed\Other"/>')
+    repo.approve("src/Open.php")
+    repo.approve("src/services.xml")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 1, err
+    assert {f["path"]: f["private"] for f in checks(rep)["depends"]} == {"src/services.xml": ["src/hidden/Other.php"]}
+
+
+@pytest.mark.parametrize("other", ["src/hidden/tests/Stub.php", "src/Open.php"])
+def test_php_duplicate_and_unique_test_class(repo, other):
+    declaration = r'<?php namespace App\Closed; class Svc {}'
+    repo.write("src/hidden/Svc.php", declaration)
+    repo.write(other, declaration)
+    repo.write("src/hidden/tests/Only.php", r'<?php namespace App\Closed; class Only {}')
+    repo.write("src/use.php", r'<?php use App\Closed\Svc; use App\Closed\Only;')
+    if other == "src/Open.php":
+        repo.approve(other)
+    repo.approve("src/use.php")
+    code, rep, err = repo.audit("--max-private", "100")
+    # A stub in a test directory does not hide the real private class; an open class does.
+    # A class declared only in tests serves no code outside tests (a stub of a vendor class).
+    if other == "src/Open.php":
+        assert code == 0, err
+        assert "depends" not in checks(rep)
+    else:
+        assert code == 1, err
+        assert checks(rep)["depends"][0]["private"] == ["src/hidden/Svc.php"]
+
+
+@pytest.mark.parametrize("directory", ["vendor", "node_modules"])
+def test_third_party_php_and_twig_are_not_indexed(repo, directory):
+    repo.write(f"src/hidden/{directory}/Lib.php", r"<?php namespace Lib; class Svc {} new TwigFunction('third', $cb);")
+    repo.write("src/use.php", r"<?php use Lib\Svc;")
+    repo.write("src/view.twig", "{{ third() }}")
+    repo.approve("src/use.php")
+    repo.approve("src/view.twig")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 0, err
+    assert "depends" not in checks(rep)
+
+
+@pytest.mark.parametrize("constructor,template", [("TwigFunction", "{{ same() }}"), ("TwigFilter", "{{ value|same }}")])
+@pytest.mark.parametrize("other", ["src/hidden/tests/Stub.php", "src/Open.php"])
+def test_twig_test_stub_does_not_hide_a_private_extension(repo, constructor, template, other):
+    declaration = f"<?php new {constructor}('same', $cb);"
+    repo.write("src/hidden/Extension.php", declaration)
+    repo.write(other, declaration)
+    if other == "src/Open.php":
+        repo.approve(other)
+    repo.write("src/view.twig", template)
+    repo.approve("src/view.twig")
+    code, rep, err = repo.audit("--max-private", "100")
+    if other == "src/Open.php":
+        assert code == 0, err
+        assert "depends" not in checks(rep)
+    else:
+        assert code == 1, err
+        assert checks(rep)["depends"][0]["private"] == ["src/hidden/Extension.php"]
+
+
+def test_grouped_php_use_depends(repo):
+    repo.write("src/hidden/C.php", r'<?php namespace A\B; class C {}')
+    repo.write("src/hidden/D.php", r'<?php namespace A\B; class D {}')
+    repo.write("src/use.php", r'<?php use A\B\{C, D as E};')
+    repo.approve("src/use.php")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 1, err
+    assert checks(rep)["depends"][0]["private"] == ["src/hidden/C.php", "src/hidden/D.php"]
+
+
+@pytest.mark.parametrize("pattern", ["*.xml", "?.xml", "[ab].xml"])
+def test_xml_import_glob_depends(repo, pattern):
+    repo.write("src/hidden/routes/a.xml", "<routes/>")
+    repo.write("src/hidden/routes/b.xml", "<routes/>")
+    repo.write("src/config/services.xml", f'<import resource="../hidden/routes/{pattern}"/>')
+    repo.approve("src/config/services.xml")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 1, err
+    assert checks(rep)["depends"][0]["private"] == ["src/hidden/routes/a.xml", "src/hidden/routes/b.xml"]
+
+
+def test_php_dependency_decision_is_blob_specific(repo):
+    repo.write("src/hidden/Svc.php", r'<?php namespace App\Closed; class Svc {}')
+    repo.write("src/services.xml", r'<service class="App\Closed\Svc"/>')
+    repo.approve("src/services.xml")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 1, err
+    assert checks(rep)["depends"][0]["private"] == ["src/hidden/Svc.php"]
+    repo.accepted.append(("src/services.xml", "src/hidden/Svc.php"))
+    assert repo.audit("--max-private", "100")[0] == 0
+    lines = (repo.root / ".github/repo-split.decisions").read_text()
+    repo.write("src/services.xml", r'<service class="App\Closed\Svc"/> changed')
+    repo.write(".github/repo-split.decisions", lines)
+    git(repo.root, "add", "-A")
+    git(repo.root, "commit", "-q", "-m", "change")
+    code, rep, err = run_audit(repo.root, "--max-private", "100")
+    assert code == 1, err
+    assert checks(rep)["depends"][0]["private"] == ["src/hidden/Svc.php"]
+
+
+
+def test_php_class_names_are_case_insensitive(repo):
+    repo.write("src/hidden/Svc.php", r'<?php namespace App\Closed; class Svc {}')
+    repo.write("src/use.php", r'<?php use app\closed\svc;')
+    repo.approve("src/use.php")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 1, err
+    assert checks(rep)["depends"][0]["private"] == ["src/hidden/Svc.php"]
+
+
+def test_twig_function_and_filter_names_are_distinct(repo):
+    repo.write("src/hidden/Filter.php", "<?php new TwigFilter('same', $cb);")
+    repo.write("src/hidden/Function.php", "<?php new TwigFunction('same', $cb);")
+    repo.write("src/view.twig", "{{ same(value) }}")
+    repo.approve("src/view.twig")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 1, err
+    assert checks(rep)["depends"][0]["private"] == ["src/hidden/Function.php"]
+
+
+def test_test_declarations_are_never_a_provider(repo):
+    """Tests re-declare vendor classes as stubs: a declaration in a test directory is no source."""
+    repo.write("src/hidden/tests/A.php", r'<?php namespace T; class Fake {}')
+    repo.write("src/hidden/fixtures/B.php", r'<?php namespace T; class Fake {}')
+    repo.write("src/tests/UseTest.php", r'<?php use T\Fake;')
+    repo.write("src/use.php", r'<?php use T\Fake;')
+    repo.approve("src/tests/UseTest.php")
+    repo.approve("src/use.php")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 0, err
+    assert "depends" not in checks(rep)
+
+
+def test_open_test_stub_does_not_cover_a_private_class(repo):
+    repo.write("src/hidden/Real.php", r'<?php namespace T; class Real {}')
+    repo.write("tests/Stub.php", r'<?php namespace T; class Real {}')
+    repo.write("src/use.php", r'<?php use T\Real;')
+    repo.approve("tests/Stub.php")
+    repo.approve("src/use.php")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 1, err
+    assert checks(rep)["depends"][0]["private"] == ["src/hidden/Real.php"]
+
+
+@pytest.mark.parametrize("open_text", [
+    "<?php namespace A\\B; // class C moved\n",
+    "<?php namespace A\\B; /* class C {} */\n",
+    "<?php namespace A\\B; # class C\n",
+    "<?php namespace A\\B; $s = 'class C {}';\n",
+    "<?php namespace A\\B; $s = <<<EOT\nclass C {}\nEOT;\n",
+    "<?php namespace A\\B {} namespace { class C {} }\n",
+], ids=["line-comment", "block-comment", "hash-comment", "string", "heredoc", "global-namespace"])
+def test_no_fake_open_declaration_hides_a_private_class(repo, open_text):
+    """Ревью #900: комментарий, строка или глобальный namespace не объявляют A\\B\\C."""
+    repo.write("src/hidden/C.php", r'<?php namespace A\B; class C {}')
+    repo.write("src/Open.php", open_text)
+    repo.write("src/use.php", r'<?php use A\B\C;')
+    repo.approve("src/Open.php")
+    repo.approve("src/use.php")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 1, err
+    assert {f["path"]: f["private"] for f in checks(rep)["depends"]} == {"src/use.php": ["src/hidden/C.php"]}
+
+
+def test_commented_twig_function_is_no_open_provider(repo):
+    repo.write("src/hidden/Ext.php", "<?php new TwigFunction('same', $cb);")
+    repo.write("src/Open.php", "<?php // new TwigFunction('same', $cb);\n")
+    repo.write("src/view.twig", "{{ same() }}")
+    repo.approve("src/Open.php")
+    repo.approve("src/view.twig")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 1, err
+    assert checks(rep)["depends"][0] == {"check": "depends", "path": "src/view.twig", "private": ["src/hidden/Ext.php"]}
+
+
+def test_comment_inside_grouped_use_and_uppercase_keywords(repo):
+    repo.write("src/hidden/C.php", r'<?php NAMESPACE A\B; FINAL CLASS C {}')
+    repo.write("src/use.php", "<?php USE A\\B\\{D, /* service */ C as E}; new E();")
+    repo.approve("src/use.php")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 1, err
+    assert checks(rep)["depends"][0]["private"] == ["src/hidden/C.php"]
 

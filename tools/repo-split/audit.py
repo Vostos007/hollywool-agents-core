@@ -20,7 +20,7 @@ Checks (each finding names its check):
                  not plain UTF-8 text carries `binary` (a scan cannot prove it clean): a reviewer
                  accepts that for the exact blob; archive members are scanned as a hint
   conflict       a public file is also covered by a `private` rule (the rule wins)
-  depends        a public file names a private file (path literal or Python import)
+  depends        a public file references a private path, Python import, PHP class, Twig function/filter or XML import
   oversized      the private share is above --max-private (files), so too little is open
 
 Informational lists in the report: `could_open` (private files with no signal, no private
@@ -41,11 +41,13 @@ from __future__ import annotations
 
 import argparse
 import ast
+import fnmatch
 import hashlib
 import io
 import json
 import math
 import os
+import posixpath
 import re
 import shutil
 import struct
@@ -352,6 +354,100 @@ PATH_TOKEN = re.compile(r"[\w./@+~${}-]+")
 ROOT_LEAD = re.compile(r"(?:(?:\.\.?|~|\$\{?\w+\}?)/)+")
 
 
+# PHP read for declarations and imports: comments never declare anything, and neither do strings
+# or heredocs (a declaration index fed by `// class C moved` would invent an open provider and
+# hide the real private class). `#[` starts an attribute, not a comment. Keywords are matched
+# case-insensitively, as PHP does.
+PHP_LEX = re.compile(r"""(?s)(?P<comment>(?://|\#(?!\[))[^\n]*|/\*.*?(?:\*/|\Z))"""
+                     r"""|(?P<string>'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"""  '"'
+                     r"""|<<<[ \t]*(['"]?)([A-Za-z_]\w*)\3\r?\n.*?\n[ \t]*\4\b)""")
+PHP_NAME = r"[A-Za-z_\x80-\xff][\w\x80-\xff]*"
+PHP_DECL = re.compile(rf"(?<![$>:\\\w])(?P<ns>\bnamespace\b)\s*(?:(?P<name>{PHP_NAME}(?:\\{PHP_NAME})*)\s*[;{{]|\{{)"
+                      rf"|(?<![:\w$])\b(?:class|interface|trait|enum)\s+(?P<cls>{PHP_NAME})", re.I)
+PHP_USE = re.compile(r"(?<![$>:\\\w])\buse\b(?!\s*\()\s+([^;{}]+(?:\{[^{}]*\})?)\s*;", re.I)
+PHP_TOKEN = re.compile(rf"(?<!->)(?<!::)(?<![$\\\w])\\?{PHP_NAME}(?:\\{PHP_NAME})*", re.I)
+PHP_IMPORT = re.compile(rf"^\s*\\?({PHP_NAME}(?:\\{PHP_NAME})*)(?:\s+as\s+({PHP_NAME}))?\s*$", re.I)
+
+
+def php_code(text: str, keep_strings: bool) -> str:
+    """PHP text with comments blanked, and strings too unless keep_strings."""
+    def blank(m: re.Match) -> str:
+        if m.group("comment") is not None or not keep_strings:
+            return " "
+        return m.group()
+    return PHP_LEX.sub(blank, text)
+
+
+def php_refs(text: str, classes: dict[str, set[str]]) -> set[str]:
+    """Resolve class names against the namespace and class imports in PHP code."""
+    code = php_code(text, keep_strings=False)
+    events = sorted([(m.start(), 0, m) for m in PHP_DECL.finditer(code) if m.group("ns")]
+                    + [(m.start(), 1, m) for m in PHP_USE.finditer(code)]
+                    + [(m.start(), 2, m) for m in PHP_TOKEN.finditer(code)], key=lambda e: (e[0], e[1]))
+    refs: set[str] = set()
+    namespace, aliases = "", {}
+    cursor = depth = namespace_depth = skip_until = brackets = 0
+    attributes: list[int] = []
+    for start, kind, m in events:
+        segment = code[cursor:start]
+        depth += segment.count("{") - segment.count("}")
+        for bracket in re.finditer(r"[\[\]]", segment):
+            pos = cursor + bracket.start()
+            if bracket.group() == "[":
+                brackets += 1
+                if pos and code[pos - 1] == "#":
+                    attributes.append(brackets)
+            else:
+                if attributes and attributes[-1] == brackets:
+                    attributes.pop()
+                brackets -= 1
+        cursor = start
+        if start < skip_until:
+            continue
+        if kind == 0:
+            namespace, aliases = m.group("name") or "", {}
+            namespace_depth = depth + int(m.group().endswith("{"))
+            skip_until = m.end()
+        elif kind == 1:
+            if depth > namespace_depth:  # trait uses are references, not namespace imports
+                continue
+            clause = m.group(1).strip()
+            if re.match(r"(?:function|const)\b", clause, re.I):
+                skip_until = m.end()
+                continue
+            if "{" in clause:
+                prefix, items = clause.split("{", 1)
+                items = [prefix.strip().rstrip("\\") + "\\" + item.strip()
+                         for item in items.rstrip("}").split(",")]
+            else:
+                items = clause.split(",")
+            for item in items:
+                imported = PHP_IMPORT.fullmatch(item)
+                if imported:
+                    name = imported.group(1)
+                    aliases[(imported.group(2) or name.rsplit("\\", 1)[-1]).lower()] = name
+                    refs |= classes.get(name.lower(), set())
+            skip_until = m.end()
+        else:
+            before, after = code[max(0, start - 100):start], code[m.end():m.end() + 100]
+            if re.search(r"\b(?:function\s+&?\s*|(?:class|interface|trait|enum)\s+)$", before, re.I):
+                continue
+            if re.match(r"\s*\(", after) and not re.search(r"\bnew\s+$", before, re.I) and not attributes:
+                continue
+            name = m.group()
+            parts = name.lstrip("\\").split("\\")
+            if name.startswith("\\"):
+                resolved = name[1:]
+            elif parts[0].lower() == "namespace" and len(parts) > 1:
+                resolved = "\\".join(filter(None, [namespace, *parts[1:]]))
+            elif parts[0].lower() in aliases:
+                resolved = "\\".join([aliases[parts[0].lower()], *parts[1:]])
+            else:
+                resolved = "\\".join(filter(None, [namespace, name]))
+            refs |= classes.get(resolved.lower(), set())
+    return refs
+
+
 def path_refs(text: str, names: set[str], deep: set[str], longest: int | None = None,
               spaced: set[str] | None = None) -> set[str]:
     """Private paths named in <text>: a path-like token equals a private path, or ends with
@@ -571,12 +667,61 @@ def scan(a, repo, rev, pub, prefix, domain_rx, deny_b, private_rules,
     deep = {n for n in names if "/" in n}
     longest = max(map(len, deep), default=0)
     spaced = {n for n in names if not PATH_TOKEN.fullmatch(n)}  # once, not per file
+    php_classes: dict[str, set[str]] = {}
+    twig_names: dict[tuple[str, str], set[str]] = {}
+    for p in files:
+        mode, blob = entries[p]
+        if (not p.endswith(".php") or mode not in ("100644", "100755")
+                or {"vendor", "node_modules"} & set(p.split("/"))):
+            continue
+        text = reader.read(blob).decode("utf-8", "replace")
+        namespace = ""
+        code = php_code(text, keep_strings=False)
+        for m in PHP_DECL.finditer(code):
+            if m.group("ns") is not None:
+                namespace = m.group("name") or ""  # `namespace {` is the global namespace
+            elif namespace and not re.search(r"\bnew\s*$", code[:m.start()][-40:], re.I):
+                php_classes.setdefault((namespace + "\\" + m.group("cls")).lower(), set()).add(p)
+        for m in re.finditer(r"\bnew\s+(?:\\?[\w\\]+\\)?Twig(Function|Filter)\s*\(\s*(['\"])([\w]+)\2",
+                             php_code(text, keep_strings=True), re.I):
+            twig_names.setdefault((m.group(1).capitalize(), m.group(3)), set()).add(p)
+    # Which file a name resolves to at run time: only declarations outside tests count. Tests and
+    # fixtures re-declare vendor classes and Twig functions as stubs (Twig\TwigFunction,
+    # Symfony\..., Shopware\Core\...), so a declaration there says nothing about where the name
+    # lives. A name declared in an open file outside tests is not a dependency; declared only in
+    # private files outside tests it is one, on each of them. An open test that does need a
+    # private test's class fails in the test run of the exported tree (snapshot_test.sh).
+    test_dirs = {"tests", "test", "Tests", "Test", "fixtures", "__tests__"}
+    def providers(paths: set[str]) -> set[str]:
+        chosen = {p for p in paths if not test_dirs & set(p.split("/")[:-1])}
+        return set() if chosen - private_files else chosen
+    php_classes = {n: ps for n, ps in ((n, providers(ps)) for n, ps in php_classes.items()) if ps}
+    twig_names = {n: ps for n, ps in ((n, providers(ps)) for n, ps in twig_names.items()) if ps}
+
     def private_refs(path: str, text: str) -> set[str]:
-        """Private files that <text> (the file at <path>) names: path tokens and Python imports."""
+        """Private files referenced by paths, imports, PHP classes or Twig names."""
         refs = path_refs(text, names, deep, longest, spaced)
         if path.endswith(".py"):
             for mod in py_imports(text, path):
                 refs |= module_files(mod, files, prefix) & private_files
+        if path.endswith(".php"):
+            refs |= php_refs(text, php_classes)
+        else:
+            for m in re.finditer(r"(?<!\w)[A-Za-z_\x80-\xff][\w\x80-\xff]*(?:\\[A-Za-z_\x80-\xff][\w\x80-\xff]*)+", text.replace("\\\\", "\\")):
+                refs |= php_classes.get(m.group().lower(), set())
+        if path.endswith(".twig"):
+            for m in re.finditer(r"\|\s*([A-Za-z_]\w*)|\b([A-Za-z_]\w*)\s*\(", text):
+                kind, name = ("Filter", m.group(1)) if m.group(1) else ("Function", m.group(2))
+                refs |= twig_names.get((kind, name), set())
+        if path.endswith(".xml"):
+            for m in re.finditer(r"<import\b[^>]*\bresource\s*=\s*(['\"])(.*?)\1", text):
+                target = posixpath.normpath(posixpath.join(posixpath.dirname(path), m.group(2)))
+                if any(c in target for c in "*?["):
+                    parts = target.split("/")
+                    refs |= {p for p in private_files if len(p.split("/")) == len(parts)
+                             and all(fnmatch.fnmatchcase(s, pattern) for s, pattern in zip(p.split("/"), parts))}
+                elif target in private_files:
+                    refs.add(target)
         return refs - {path}
 
     for public_path, src in sorted(pub.items()):

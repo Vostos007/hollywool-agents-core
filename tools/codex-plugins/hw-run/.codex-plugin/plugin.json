@@ -1,0 +1,9 @@
+{
+  "name": "hw-run",
+  "version": "1.1.0",
+  "description": "hw-run shared engine",
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "hw-run"
+  }
+}
