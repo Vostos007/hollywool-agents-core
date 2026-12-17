@@ -1,0 +1,21 @@
+{
+  "orca_cli": "unconfigured-demo-only",
+  "cwd": ".",
+  "runtime_id": "offline-example",
+  "workers": 1,
+  "line_limit": 20,
+  "inbox_limit": 5,
+  "content_handles": [
+    "demo-sender"
+  ],
+  "inbox_handles": [
+    "demo-sender"
+  ],
+  "expected_incarnations": {
+    "demo-sender": "synthetic-only"
+  },
+  "inbox_only": true,
+  "jev_enabled": false,
+  "run_bindings": {},
+  "own_sender": "demo-reader"
+}
