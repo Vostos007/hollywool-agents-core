@@ -1,0 +1,36 @@
+#!/usr/bin/env python3
+"""install/check - проверка целей инструкций (hollywool-agents).
+
+Код 0 только при ok (строгий режим: CI, launchd, хук). --allow-unverified - для первичной
+установки (bootstrap): цели зелёные, но непробенные строки не красят установку (нит круга 4).
+"""
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from instructions import check
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="install/check")
+    ap.add_argument("--root")
+    ap.add_argument("--home")
+    ap.add_argument("--allow-unverified", action="store_true")
+    ap.add_argument("--project")
+    a = ap.parse_args(argv)
+    if a.project:
+        from instructions import agents_root, check_project
+        root = Path(a.root) if a.root else agents_root()
+        rep = check_project(root, Path(a.home) if a.home else Path.home(), Path(a.project))
+        print(json.dumps(rep, ensure_ascii=False, indent=2))
+        return 0 if rep["ok"] else 1
+    rep = check(root=Path(a.root) if a.root else None, home=Path(a.home) if a.home else None)
+    print(json.dumps(rep, ensure_ascii=False, indent=2))
+    ok = rep["targets_ok"] if a.allow_unverified else rep["ok"]
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
