@@ -1,3 +1,3 @@
 #!/bin/sh
 # hw-ci: бережное ожидание CI через gh (наряд ci-wait)
-exec python3 "$(dirname "$(readlink -f "$0")")/../tools/hw_ci.py" "$@"
+exec python3 -B "$(dirname "$(readlink -f "$0")")/../tools/hw_ci.py" "$@"

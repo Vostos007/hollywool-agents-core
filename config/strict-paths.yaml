@@ -1,0 +1,3 @@
+# Public demonstration only. Require strict review on every path.
+paths: ["*", "**/*"]
+words: ["sample"]
