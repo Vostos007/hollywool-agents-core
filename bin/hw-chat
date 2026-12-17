@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Сменить модель и уровень размышлений у уже открытого чата Orca, без новой сессии.
+
+hw-chat model <orca-session-id> --model <id> [--effort <level>] [--json]
+
+Проверено живьём 13.12.2026 на Orca Chat:
+- Claude: сообщения `/model <id>` и `/effort <level>`, отправленные в чат через
+  `orca agent send`, меняют модель и уровень размышлений этой сессии (ответ чата
+  «Set model to …», «Set effort level to …»); `/fast` в чате на SDK недоступен.
+- Codex: тот же `/model <id>` через `orca agent send` уходит обычным текстом, журнал
+  Codex показывает прежнюю модель. Поэтому для Codex и других агентов отказ
+  `in_place_unsupported` (код 4) с подсказкой: переключатель модели в окне чата Orca.
+
+Модель сверяется со списком `orca agent models --agent <agent>`; уровень — из
+фиксированного набора. Сообщение в чат собирается только из проверенных значений.
+Команды ставятся в очередь чата (state «queued»: Orca приняла сообщение) и применяются
+до следующего хода. Применение команда не подтверждает: у сообщений стенограммы Orca нет
+id, и ответ «Set model to …» другого клиента от нашего не отличить (ревью #828). Итог
+видно в самом чате: `orca agent read <id>`.
+"""
+import argparse
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT / 'tools/hw-run/wrap'))
+from hw_run_adoption import orca_cli_command  # noqa: E402
+
+SESSION_RE = re.compile(r'(?:orca_session_id:)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
+MODEL_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,79}')
+EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
+IN_PLACE = {'claude'}
+HINT = ('Смена модели у открытого чата этого агента через CLI не подтверждена: переключи модель '
+        'переключателем в окне чата Orca. Новую сессию ради смены модели не открывай.')
+TIMEOUT = 30
+
+
+def orca(cli, *args, timeout=TIMEOUT):
+    try:
+        proc = subprocess.run([cli, *args, '--json'], capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, type(exc).__name__
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError:
+        return None, f'orca exit {proc.returncode}: bad json'
+    if proc.returncode != 0 or not isinstance(data, dict) or data.get('ok') is False:
+        error = data.get('error') if isinstance(data, dict) else None
+        code = error.get('code') if isinstance(error, dict) else error
+        return None, f'orca exit {proc.returncode}: {code or "refused"}'
+    result = data.get('result')
+    if not isinstance(result, dict):
+        return None, f'orca exit {proc.returncode}: no result'
+    return result, None
+
+
+def chat_place(cli, sid):
+    result, error = orca(cli, 'agent', 'show', sid)
+    if error:
+        return None, error
+    places = result.get('places')
+    place = places[0] if isinstance(places, list) and places and isinstance(places[0], dict) else None
+    if place is None:
+        return None, 'session_not_found'
+    if place.get('kind') != 'chat':
+        return None, 'not_a_chat'
+    return place, None
+
+
+def send(cli, sid, text):
+    result, error = orca(cli, 'agent', 'send', sid, text)
+    if error:
+        return {'text': text, 'ok': False, 'error': error}
+    if result.get('status') != 'accepted':  # живьём 13.12: «accepted» — чат принял сообщение
+        return {'text': text, 'ok': False, 'error': f"not_accepted: {result.get('status')}"}
+    receipt = result.get('receipt') if isinstance(result.get('receipt'), dict) else {}
+    request_id = receipt.get('requestId')
+    if not isinstance(request_id, str) or not request_id:
+        return {'text': text, 'ok': False, 'error': 'no_request_id'}
+    return {'text': text, 'ok': True, 'request_id': request_id, 'state': 'queued'}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest='command', required=True)
+    model = sub.add_parser('model', allow_abbrev=False)
+    model.add_argument('session')
+    model.add_argument('--model', required=True)
+    model.add_argument('--effort', choices=EFFORTS)
+    model.add_argument('--json', action='store_true')
+    args = parser.parse_args(argv)
+
+    def report(code, payload):
+        print(json.dumps(payload, ensure_ascii=False, indent=None if args.json else 2), flush=True)
+        return code
+
+    if not SESSION_RE.fullmatch(args.session):
+        return report(2, {'ok': False, 'error': 'bad_session_id'})
+    if not MODEL_RE.fullmatch(args.model):
+        return report(2, {'ok': False, 'error': 'bad_model_id'})
+    sid = args.session.removeprefix('orca_session_id:')
+    cli = orca_cli_command()
+    place, error = chat_place(cli, sid)
+    if error:
+        return report(1, {'ok': False, 'error': error, 'session': sid})
+    agent = place.get('agent')
+    if agent not in IN_PLACE:
+        return report(4, {'ok': False, 'error': 'in_place_unsupported', 'agent': agent,
+                          'session': sid, 'hint': HINT})
+    catalog, error = orca(cli, 'agent', 'models', '--agent', agent, timeout=90)
+    if error:
+        return report(1, {'ok': False, 'error': f'models: {error}', 'session': sid})
+    known = {m.get('id') for m in catalog.get('models') or [] if isinstance(m, dict)}
+    if args.model not in known:
+        return report(2, {'ok': False, 'error': 'unknown_model', 'agent': agent, 'model': args.model})
+    steps = [send(cli, sid, f'/model {args.model}')]
+    if args.effort and steps[0]['ok']:
+        steps.append(send(cli, sid, f'/effort {args.effort}'))
+    ok = all(step['ok'] for step in steps) and len(steps) == (2 if args.effort else 1)
+    return report(0 if ok else 1, {'ok': ok, 'agent': agent, 'session': sid, 'model': args.model,
+                                   'effort': args.effort, 'steps': steps,
+                                   'check': f'orca agent read {sid}'})
+
+
+if __name__ == '__main__':
+    sys.exit(main())
