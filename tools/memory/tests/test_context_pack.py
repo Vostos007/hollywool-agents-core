@@ -19,6 +19,9 @@ from types import SimpleNamespace
 import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "tools" / "memory"))
+from memmigrate import DEV_PREFIX  # noqa: E402
+
 CONTEXT_PACK = ROOT / "tools" / "memory" / "context_pack.py"
 TIMEOUT = 120  # сек: дочерние python не должны висеть; 301 страница — минута
 
@@ -579,7 +582,7 @@ def folder_name_of(path):
 
 
 def project_name_of(path):
-    name = folder_name_of(path).removeprefix("-workspace-projects-")
+    name = folder_name_of(path).removeprefix(DEV_PREFIX)
     return name.lstrip("-")
 
 

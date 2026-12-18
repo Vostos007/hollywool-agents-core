@@ -704,6 +704,9 @@ TRIO = {"MEMORY.md": "# Memory Index\n\n- [p1](p1.md)\n- [f1](f1.md)\n",
         "p1.md": REC_PREF, "f1.md": REC_FACT}
 
 
+DEMO_FOLDER = memmigrate.DEV_PREFIX + "-demo-repository"
+
+
 def build_root(tmp_path):
     root = tmp_path / "projects"
 
@@ -715,7 +718,7 @@ def build_root(tmp_path):
         return mem
 
     mk("alpha", TRIO)
-    mk("-workspace-projects--demo-repository", TRIO)
+    mk(DEMO_FOLDER, TRIO)
     mk("scratchpad-proj", TRIO)
     mk("claude-tmp-1", TRIO)
     mk("hollow", {})          # пустая папка memory
@@ -738,7 +741,7 @@ def test_apply_all_processes_and_skips(tmp_path):
     for skipped in ("scratchpad-proj", "claude-tmp-1", "hollow"):
         assert not (root / skipped / "memory" / ".archive").exists(), \
             f"{skipped} обработан, хотя должен быть пропущен"
-    for processed in ("alpha", "-workspace-projects--demo-repository"):
+    for processed in ("alpha", DEMO_FOLDER):
         memdir = root / processed / "memory"
         snaps, migs = applied_labels(memdir)
         assert len(snaps) == 1 and len(migs) == 1
@@ -748,8 +751,8 @@ def test_apply_all_processes_and_skips(tmp_path):
         assert report["migrated"][0]["slug"] == (
             f"memory/{report['project']}/f1")
     demo_store = json.loads(
-        (root / "-workspace-projects--demo-repository" / "memory" / ".archive"
-         / sorted(p.name for p in (root / "-workspace-projects--demo-repository"
+        (root / DEMO_FOLDER / "memory" / ".archive"
+         / sorted(p.name for p in (root / DEMO_FOLDER
                                    / "memory" / ".archive").iterdir()
                   if p.name.endswith("-migrated"))[0]
          / "REPORT.json").read_text(encoding="utf-8"))

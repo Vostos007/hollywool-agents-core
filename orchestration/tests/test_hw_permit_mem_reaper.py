@@ -17,6 +17,10 @@ from pathlib import Path
 
 import pytest
 
+from orchestration.hw_permit import WORKER_UNIT
+
+WORKER_SERVICE = WORKER_UNIT.rsplit("/", 1)[-1]
+
 REPO = Path(__file__).resolve().parents[2]
 MODULE = REPO / "orchestration" / "hw_permit.py"
 
@@ -56,7 +60,7 @@ def hw(tmp_path, monkeypatch):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("HW_PERMIT_DIR", str(tmp_path / "slots"))
     # Подложная иерархия: служба с потолком 16 ГБ и текущим 1 ГБ (запас 14648 МБ).
-    service = tmp_path / "sysfs" / "system.slice" / "example-worker.service"
+    service = tmp_path / "sysfs" / "system.slice" / WORKER_SERVICE
     service.mkdir(parents=True, exist_ok=True)
     (service / "memory.high").write_text("max\n")
     for name, value in (("high", "max"), ("max", "max"), ("current", "0")):
@@ -64,7 +68,7 @@ def hw(tmp_path, monkeypatch):
     (service / "memory.max").write_text(f"{20 * 1024**3}\n", encoding="utf-8")
     (service / "memory.current").write_text(f"{5 * 1024**3}\n", encoding="utf-8")
     proc = tmp_path / "proc-self-cgroup"
-    proc.write_text("0::/system.slice/example-worker.service\n", encoding="utf-8")
+    proc.write_text(f"0::/system.slice/{WORKER_SERVICE}\n", encoding="utf-8")
     monkeypatch.setenv("HW_PERMIT_CGROUP_ROOT", str(tmp_path / "sysfs"))
     monkeypatch.setenv("HW_PERMIT_PROC_CGROUP", str(proc))
     monkeypatch.setenv("HW_PERMIT_MIN_MEM_MB", "1")
@@ -105,7 +109,7 @@ def test_mem_ok_true_when_parent_head_is_big(hw, monkeypatch):
 def test_mem_ok_unknown_without_service_files(hw, monkeypatch):
     """Missing service facts must not grant new heavy admission."""
     hw.CGROUP_ROOT.joinpath  # exists check only
-    (hw.CGROUP_ROOT / "system.slice" / "example-worker.service" / "memory.max").unlink()
+    (hw.CGROUP_ROOT / "system.slice" / WORKER_SERVICE / "memory.max").unlink()
     monkeypatch.setattr(hw, "_meminfo_fields", lambda *a, **k: {"MemAvailable": 8_000_000})
     res = hw.resources()
     assert res["parent_head_mb"] is None
@@ -492,7 +496,7 @@ def test_ci_priority_gets_higher_load_ceiling(hw, monkeypatch, load1):
 
 
 def _write_cpu_pressure(hw, body: str) -> None:
-    service = hw.CGROUP_ROOT / "system.slice" / "example-worker.service"
+    service = hw.CGROUP_ROOT / "system.slice" / WORKER_SERVICE
     (service / "cpu.pressure").write_text(body, encoding="utf-8")
 
 
@@ -503,7 +507,7 @@ PSI_BODY = (
 
 
 def test_cpu_psi_read_from_fake_cgroup(hw):
-    """cpu_psi берётся из some avg60 подложного cgroup example-worker."""
+    """cpu_psi берётся из some avg60 подложного worker cgroup."""
     _write_cpu_pressure(hw, PSI_BODY)
     res = hw.resources()
     assert res["cpu_psi"] == 25.0
@@ -558,13 +562,13 @@ def test_psi_admits_when_quiet(hw, monkeypatch):
 
 def test_psi_fallback_service_dir_from_app_slice_scope(hw, monkeypatch):
     """P1 (тред codex): панель в app.slice/example-daemon-*.scope — в её
-    /proc/self/cgroup нет example-worker.service; канонический каталог
-    system.slice/example-worker.service существует → гейт PSI работает."""
+    /proc/self/cgroup нет службы; канонический каталог
+    the system service directory exists → гейт PSI работает."""
     hw.PROC_CGROUP.write_text(
         "0::/app.slice/example-daemon-9f2.scope/lane-x-1\n", encoding="utf-8")
     _write_cpu_pressure(hw, PSI_BODY)
     assert hw._worker_service_dir() == (
-        hw.CGROUP_ROOT / "system.slice" / "example-worker.service")
+        hw.CGROUP_ROOT / "system.slice" / WORKER_SERVICE)
     res = hw.resources()
     assert res["cpu_psi"] == 25.0 and res["cpu_ok"] is False
 
@@ -587,7 +591,7 @@ def test_psi_fallback_absent_service_fail_open(hw):
     """Службы нет ни в /proc/self/cgroup, ни в подложном корне — fail-open."""
     hw.PROC_CGROUP.write_text(
         "0::/app.slice/example-daemon-9f2.scope/lane-x-1\n", encoding="utf-8")
-    service = hw.CGROUP_ROOT / "system.slice" / "example-worker.service"
+    service = hw.CGROUP_ROOT / "system.slice" / WORKER_SERVICE
     for name in ("memory.high", "memory.max", "memory.current"):
         (service / name).unlink()
     service.rmdir()

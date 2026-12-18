@@ -202,7 +202,7 @@ def test_status_shows_reserve(hw, monkeypatch, capsys):
 
 
 def _io_file(mod):
-    return mod.CGROUP_ROOT / "system.slice/example-worker.service/io.pressure"
+    return mod.CGROUP_ROOT / mod.WORKER_UNIT.lstrip("/") / "io.pressure"
 
 
 def test_io_psi_is_read_like_cpu_psi(psi_hw, monkeypatch):

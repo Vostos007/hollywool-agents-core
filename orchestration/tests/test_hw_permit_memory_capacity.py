@@ -5,6 +5,10 @@ from pathlib import Path
 
 import pytest
 
+from orchestration.hw_permit import WORKER_UNIT
+
+WORKER_SERVICE = WORKER_UNIT.rsplit("/", 1)[-1]
+
 MODULE = Path(__file__).resolve().parents[1] / "hw_permit.py"
 M = 1024**2
 G = 1024**3
@@ -21,9 +25,9 @@ def group(path, high="max", maximum="max", current=0):
 def hw(tmp_path, monkeypatch):
     root = tmp_path / "cgroup"
     group(root / "system.slice")
-    group(root / "system.slice/example-worker.service", 28*G, 32*G, G)
+    group(root / f"system.slice/{WORKER_SERVICE}", 28*G, 32*G, G)
     proc = tmp_path / "membership"
-    proc.write_text("0::/system.slice/example-worker.service\n")
+    proc.write_text(f"0::/system.slice/{WORKER_SERVICE}\n")
     monkeypatch.setenv("HW_PERMIT_CGROUP_ROOT", str(root))
     monkeypatch.setenv("HW_PERMIT_PROC_CGROUP", str(proc))
     monkeypatch.setenv("HW_PERMIT_DIR", str(tmp_path / "slots"))
@@ -42,13 +46,13 @@ def hw(tmp_path, monkeypatch):
 
 
 def service(hw):
-    return hw.CGROUP_ROOT / "system.slice/example-worker.service"
+    return hw.CGROUP_ROOT / f"system.slice/{WORKER_SERVICE}"
 
 
 def test_memory_burst_diagnosis_reuses_admission_for_worker_only(hw, monkeypatch):
     group(service(hw), 16*G, 18*G, 15*G)
     assert not hw.resources("lane")["mem_ok"]
-    assert hw.memory_burst_blocker() == (True, "example-worker.service")
+    assert hw.memory_burst_blocker() == (True, WORKER_SERVICE)
     assert not hw.memory_burst_blocker(17*G)[0]  # 2 GiB is still below the permit threshold
     assert hw.memory_burst_blocker(20*G)[0]
 
@@ -74,7 +78,7 @@ def test_memory_burst_diagnosis_reuses_admission_for_worker_only(hw, monkeypatch
 def test_memory_burst_cli_is_advisory(hw, capsys):
     group(service(hw), 16*G, 18*G, 15*G)
     assert hw.main(["memory-burst"]) == 0
-    assert "candidate (example-worker.service)" in capsys.readouterr().out
+    assert f"candidate ({WORKER_SERVICE})" in capsys.readouterr().out
     assert not hw.SLOT_DIR.exists()
 
 
@@ -132,7 +136,7 @@ def test_unreadable_facts_are_unknown(hw, monkeypatch, filename):
         target.chmod(0o644)
 
 
-@pytest.mark.parametrize("body", [None, "", "1:memory:/system.slice/example-worker.service\n", "0::relative\n", "0::/../example-worker.service\n", "0::/system.slice/../example-worker.service\n", "0::/system.slice//example-worker.service\n", "0::/\n0::/system.slice\n"])
+@pytest.mark.parametrize("body", [None, "", f"1:memory:/system.slice/{WORKER_SERVICE}\n", "0::relative\n", f"0::/../{WORKER_SERVICE}\n", f"0::/system.slice/../{WORKER_SERVICE}\n", f"0::/system.slice//{WORKER_SERVICE}\n", "0::/\n0::/system.slice\n"])
 def test_invalid_membership_cannot_be_replaced_by_worker_fallback(hw, body):
     hw.PROC_CGROUP.unlink() if body is None else hw.PROC_CGROUP.write_text(body)
     res = hw.resources()
@@ -149,7 +153,7 @@ def test_symlink_escape_is_unknown(hw, tmp_path):
 
 def test_inner_lane_and_ancestors_use_their_own_current(hw):
     group(service(hw) / "lane", 4*G, 8*G, 4*G-70*M)
-    hw.PROC_CGROUP.write_text("0::/system.slice/example-worker.service/lane\n")
+    hw.PROC_CGROUP.write_text(f"0::/system.slice/{WORKER_SERVICE}/lane\n")
     assert hw.resources()["parent_head_mb"] == 70
     group(service(hw).parent, 40*G, 50*G, 40*G-40*M)
     assert hw.resources()["parent_head_mb"] == 40
@@ -356,7 +360,7 @@ def test_worker_service_dir_reads_membership_safely(hw, tmp_path):
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, old)
-    assert found == hw.CGROUP_ROOT / "system.slice" / "example-worker.service"
+    assert found == hw.CGROUP_ROOT / "system.slice" / WORKER_SERVICE
 
 
 # --- порог группы: половина своего потолка, но не больше MIN_AVAILABLE_MB -------
@@ -433,7 +437,7 @@ def _real_membership(hw, monkeypatch, tmp_path, line):
 
 def test_own_cgroup_outside_worker_ignores_full_worker(hw, monkeypatch, tmp_path):
     monkeypatch.setenv("HW_PERMIT_OWN_CGROUP", "1")
-    _real_membership(hw, monkeypatch, tmp_path, "0::/user.slice/user-997.slice/user@997.service/app.slice/x.service\n")
+    _real_membership(hw, monkeypatch, tmp_path, "0::/user.slice/user-1000.slice/user@1000.service/app.slice/x.service\n")
     _ci_runner(hw)
     assert hw._my_priority() == "local"
     res = hw.resources()
@@ -452,7 +456,7 @@ def test_own_cgroup_other_value_keeps_worker(hw, monkeypatch):
 def test_own_cgroup_cannot_be_faked_from_under_worker(hw, monkeypatch, tmp_path):
     """Подложная HW_PERMIT_PROC_CGROUP не снимает worker: решает штатная принадлежность."""
     monkeypatch.setenv("HW_PERMIT_OWN_CGROUP", "1")
-    _real_membership(hw, monkeypatch, tmp_path, "0::/system.slice/example-worker.service/main\n")
+    _real_membership(hw, monkeypatch, tmp_path, f"0::/system.slice/{WORKER_SERVICE}/main\n")
     _ci_runner(hw)
     res = hw.resources()
     assert res["parent_head_mb"] == 0
@@ -470,7 +474,7 @@ def test_own_cgroup_leaf_under_worker_counts_worker(hw, monkeypatch):
     monkeypatch.setenv("HW_PERMIT_OWN_CGROUP", "1")
     group(service(hw), 28*G, 32*G, 28*G)
     group(service(hw) / "lane")
-    hw.PROC_CGROUP.write_text("0::/system.slice/example-worker.service/lane\n")
+    hw.PROC_CGROUP.write_text(f"0::/system.slice/{WORKER_SERVICE}/lane\n")
     res = hw.resources()
     assert res["parent_head_mb"] == 0
     assert res["mem_ok"] is False
@@ -480,7 +484,7 @@ def test_ci_leaf_under_worker_counts_worker(hw, monkeypatch):
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     group(service(hw), 28*G, 32*G, 28*G)
     group(service(hw) / "lane")
-    hw.PROC_CGROUP.write_text("0::/system.slice/example-worker.service/lane\n")
+    hw.PROC_CGROUP.write_text(f"0::/system.slice/{WORKER_SERVICE}/lane\n")
     res = hw.resources()
     assert res["parent_head_mb"] == 0
     assert res["mem_ok"] is False
@@ -501,7 +505,7 @@ def test_local_wait_reports_worker_cache_without_granting_early(hw, monkeypatch)
     with pytest.raises(hw.PermitTimeout) as error:
         hw.acquire("tests", ["synthetic"], timeout_s=0)
     assert "слот не освободился" not in str(error.value)
-    assert "example-worker.service" in str(error.value)
+    assert WORKER_SERVICE in str(error.value)
     assert "anon=4096 MiB, inactive_file=6144 MiB" in str(error.value)
     (worker / "memory.stat").write_text("anon broken\ninactive_file 0\n")
     with pytest.raises(hw.PermitTimeout) as error:

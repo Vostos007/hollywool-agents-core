@@ -41,7 +41,7 @@ def test_state_root_order(monkeypatch, tmp_path):
     assert paths.state_root() == tmp_path / "new"
     monkeypatch.delenv("HW_STATE_HOME")
     monkeypatch.delenv("LANE_STATE_HOME")
-    assert paths.state_root() == tmp_path / "xdg" / "example-agents"
+    assert paths.state_root() == tmp_path / "xdg" / paths.STATE_DIR_NAME
 
 
 def test_worktree_and_checkout_share_one_project_dir(paths, tmp_path):

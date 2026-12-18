@@ -21,7 +21,7 @@ def strict_hw(hw, monkeypatch):
 
 
 def _pressure(hw):
-    return hw.CGROUP_ROOT / "system.slice/example-worker.service/cpu.pressure"
+    return hw.CGROUP_ROOT / hw.WORKER_UNIT.lstrip("/") / "cpu.pressure"
 
 
 @pytest.mark.parametrize("body", [
@@ -120,7 +120,7 @@ def test_nested_service_path_uses_known_pressure(strict_hw):
         for name, value in (("high", "max"), ("max", "max"), ("current", "0")):
             (group / f"memory.{name}").write_text(value)
     strict_hw.PROC_CGROUP.write_text(
-        "0::/system.slice/example-worker.service/nested/worker\n"
+        f"0::{strict_hw.WORKER_UNIT}/nested/worker\n"
     )
     _pressure(strict_hw).write_text("some avg60=5 total=0\n")
     fd, index = strict_hw.acquire("lane", ["synthetic"], timeout_s=0)

@@ -1,0 +1,3 @@
+#!/bin/sh
+# Local activity projection; reads never create or repair runtime state.
+exec python3 -B "$(dirname "$(readlink -f "$0")")/../tools/hw-board/hw_board.py" "$@"
