@@ -149,7 +149,7 @@ stats: dict = {}  # wait_s и run_s пишет run_result: замер своег
 try:
     rc, not_run = hw_permit.run_result(
         "tests",
-        [sys.executable, "-m", "pytest", *map(str, tests), "-o", "faulthandler_timeout=900", "-q"]
+        [sys.executable, "-m", "pytest", "install/tests", "orchestration/tests", "tests", "tools/tests", "tools/hw-run/tests", "tools/memory/tests", "tools/scanner", "-o", "faulthandler_timeout=900", "-q"]
         + (["-p", PLUGIN] if plugin_set else []),
         timeout_s=3000 if os.environ.get("GITHUB_ACTIONS") == "true" else 600,
         stats=stats,
