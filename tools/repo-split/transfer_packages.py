@@ -40,7 +40,7 @@ def build(records):
         return tree
 
 
-def package(entries, sources):
+def verified_records(entries, sources):
     records = []
     for path, entry in entries.items():
         if (
@@ -54,7 +54,45 @@ def package(entries, sources):
         if oid != entry["blob"]:
             raise ValueError("unverified replacement")
         records.append(f"{entry['mode']} blob {oid}\t{path}\0".encode())
+    return records
+
+
+def package(entries, sources):
+    records = verified_records(entries, sources)
     return build(records), records
+
+
+def atomic_save(path, report):
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as tmp:
+        json.dump(report, tmp, indent=2)
+        tmp.flush()
+        os.fsync(tmp.fileno())
+    os.replace(tmp.name, path)
+    fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def recover(previous, commit, pin, groups, sources):
+    # Reports are hints only. Revalidate each source and the actual Git tree.
+    data = json.loads((previous / "report.json").read_bytes(), object_pairs_hook=unique)
+    if data["commit"] != commit or data["expected"] != pin:
+        raise ValueError("stale progress")
+    for name, receipt in data["packages"].items():
+        oid = receipt["tree"]
+        if not re.fullmatch("[0-9a-f]{40}", oid) or name not in groups:
+            raise ValueError("invalid receipt")
+        records = verified_records(groups[name], sources)
+        try:
+            actual = git("ls-tree", "-rz", "--full-tree", oid).split(b"\0")
+        except subprocess.CalledProcessError:
+            continue  # garbage-collected intermediate object
+        if sorted(actual) != sorted([r[:-1] for r in records] + [b""]):
+            raise ValueError("mismatched receipt")
+        yield name, {"tree": oid, "files": len(records), "recovered": True}, records
+
 
 
 def materialize(entries, output):
@@ -88,7 +126,7 @@ def materialize(entries, output):
         root.rename(output / "snapshot")
 
 
-def transfer(rev, pin, output):
+def transfer(rev, pin, output, resume_from=None):
     if not re.fullmatch("[0-9a-f]{40}", pin):
         raise ValueError("expected full tree id")
     commit = (
@@ -134,9 +172,14 @@ def transfer(rev, pin, output):
     }
 
     def save():
-        (output / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+        atomic_save(output / "report.json", report)
 
-    pending = list(groups)
+    if resume_from is not None:
+        for name, receipt, batch in recover(resume_from, commit, pin, groups, sources):
+            receipts[name] = receipt
+            records.extend(batch)
+    save()
+    pending = [name for name in groups if name not in receipts]
     for attempt in (1, 2):
         retry = []
         for name in pending:
@@ -277,9 +320,10 @@ if __name__ == "__main__":
     parser.add_argument(
         "--check-export", type=Path, help="audit a prepared snapshot repository"
     )
+    parser.add_argument("--resume-from", type=Path)
     args = parser.parse_args()
     try:
-        result = transfer(args.revision, args.expect_tree, args.output)
+        result = transfer(args.revision, args.expect_tree, args.output, args.resume_from)
         if args.check_export:
             audit_export(args.check_export, args.expect_tree, args.output)
     except (

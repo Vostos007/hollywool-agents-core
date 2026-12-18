@@ -7,8 +7,9 @@ the turn directory, and sends {"turn_id", "text", "slot", "mention_author",
 "owner_dm", "summary"} to the listener's local Unix socket (HH_SAY_SOCKET).
 No Slack token exists in this process, no channel or thread id is accepted
 from the command line: the listener resolves the destination from its own
-trusted state for that turn id, and the owner DM goes to the configured
-owner id. --mention-author asks the listener to prepend the mention of the
+trusted state for that turn id; --owner-dm is the wrap-up authority: its
+summary goes to the coordinator inbox (tools/hh/inbox.py), never to a DM
+of the owner. --mention-author asks the listener to prepend the mention of the
 slot's verified author; the id itself never comes from this process.
 Failures exit non-zero with a type-only note on stderr: no token, no Slack
 error text, no traceback.
@@ -31,7 +32,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--slot", type=int, default=None)
     parser.add_argument("--thread", default=None,
                         help="ts треда этого канала (только свой тред хода или прочитанный hh-read)")
-    parser.add_argument("--owner-dm", action="store_true")
+    parser.add_argument("--owner-dm", action="store_true",
+                        help="итог хода в папку координатора (17.12.2026: НЕ личка владельца; "
+                             "только для wrap-up хода)")
     parser.add_argument("--summary", action="store_true")
     parser.add_argument("--mention-author", action="store_true")
     parser.add_argument("--file")

@@ -222,3 +222,97 @@ def test_real_release_uses_committed_rules_and_exact_pin(repo, monkeypatch):
         with pytest.raises(ValueError):
             mod.audit_export(root, tree if failure == "review" else "0" * 40, target)
         assert not (target / "audited-revision").exists()
+
+
+def test_resume_after_chat_exit(repo):
+    mod, tree, out = repo
+    import split_lease as watch
+    facts = dict(current={"gap": 893}, baseline={"gap": 885}, ready=False)
+    assert watch.tick(out, "check", None, facts, 1)
+    token = json.loads((out / "watch.json").read_text())["token"]
+    assert watch.tick(out, "claim", token, None, 2)
+    assert not watch.tick(out, "claim", token, None, 3)
+    assert not watch.tick(out, "check", None, facts, 300)
+    # Lost session with no release, replaced after lease expiry.
+    assert watch.tick(out, "check", None, facts, 903)
+    with pytest.raises(ValueError):
+        watch.tick(out, "heartbeat", token, None, 904)
+
+
+def test_quota_backoff(repo):
+    mod, tree, out = repo
+    import split_lease as watch
+    assert watch.tick(out, "check", None, None, 1)
+    token = json.loads((out / "watch.json").read_text())["token"]
+    assert watch.tick(out, "claim", token, None, 2)
+    assert watch.tick(out, "limited", token, None, 3)
+    assert not watch.tick(out, "check", None, None, 1802)
+    assert watch.tick(out, "check", None, None, 1803)
+
+
+def test_worker_killed_resume(repo):
+    mod, tree, out = repo
+    import signal
+    code = """
+import os, signal, sys
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+import transfer_packages as t
+save=t.atomic_save
+def kill(path, report):
+    save(path,report)
+    if report["packages"]:
+        os.kill(os.getpid(),signal.SIGKILL)
+t.atomic_save=kill
+t.transfer('HEAD',sys.argv[2],Path('out'))
+"""
+    result = subprocess.run([sys.executable, "-c", code, str(Path(mod.__file__).parent), tree])
+    assert result.returncode == -signal.SIGKILL
+    assert not (out / "snapshot").exists()
+    recovered = mod.transfer("HEAD", tree, Path("next"), out)
+    assert recovered["packages"]["a"]["recovered"]
+    assert recovered["packages"]["b"]["attempt"] == 1
+    assert recovered["verified"] == tree
+
+
+def test_false_success_and_stale(repo):
+    mod, tree, out = repo
+    import split_lease as watch
+    result = mod.transfer("HEAD", tree, out)
+    result["packages"]["a"]["tree"] = tree
+    result["meets_target"] = True
+    mod.atomic_save(out / "report.json", result)
+    with pytest.raises(ValueError, match="mismatched receipt"):
+        mod.transfer("HEAD", tree, Path("corrupt"), out)
+    result["commit"] = "0"*40
+    mod.atomic_save(out / "report.json", result)
+    with pytest.raises(ValueError, match="stale progress"):
+        mod.transfer("HEAD", tree, Path("stale"), out)
+    facts = dict(current={"gap": 893}, baseline={"gap": 885}, ready=False)
+    assert watch.tick(out, "check", None, facts, 1)
+    assert watch.tick(out, "check", None, facts, 1801)
+    assert json.loads((out/"watch.json").read_bytes())["reason"] == "change strategy"
+
+
+def test_closed_chat_before_release(repo):
+    mod, tree, out = repo
+    import signal
+    import split_lease as watch
+    # The disposable chat process vanishes immediately after taking ownership.
+    assert watch.tick(out, "check", None, None, 1)
+    token = json.loads((out / "watch.json").read_bytes())["token"]
+    code = """
+import os, signal, sys
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+import split_lease as w
+assert w.tick(Path('out'), 'claim', sys.argv[2], None, 2)
+os.kill(os.getpid(),signal.SIGHUP)
+"""
+    child = subprocess.run([sys.executable, "-c", code, str(Path(mod.__file__).parent), token])
+    assert child.returncode == -signal.SIGHUP
+    assert not watch.tick(out, "check", None, None, 301)
+    assert watch.tick(out, "check", None, None, 902)
+    new = json.loads((out / "watch.json").read_bytes())["token"]
+    assert watch.tick(out, "claim", new, None, 903)
+    assert watch.tick(out, "release", new, None, 904)

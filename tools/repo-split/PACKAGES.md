@@ -56,3 +56,17 @@ Use the normal candidate checks, export audit and independent approval above.
 The exported implement and tdd instructions refer to external code-review
 and codebase-design skills. Supply these separately in the consuming
 environment before use. Exporting text does not install or activate it.
+
+## Recovery after interruption
+
+Use a fresh output directory and pass the interrupted directory with
+`--resume-from`. Each atomic report is a hint. Recheck the revision, pin,
+source content, modes and Git objects. Rebuild missing groups. Always verify
+the final tree and audit the export again. A receipt never grants test credit.
+
+An external scheduler can use split_lease.tick to issue one local invitation.
+Claim the token before working. Renew it within 15 minutes. Release after
+saving evidence, or use limited for a 30-minute cooldown. A stale claimant
+must stop. A blocked group does not block independent groups. After 30 minutes
+without a smaller gap, change strategy. Treat missing evidence as pending.
+Never infer completion from an agent exit or issue status.
