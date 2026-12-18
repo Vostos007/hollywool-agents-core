@@ -29,15 +29,15 @@ def test_audit_refuses_secret_like_values(tmp_path):
     # Then the writer refuses and writes nothing
     with pytest.raises(audit.AuditRefused):
         writer.record("routed", detail=FAKE_BOT)
-    files = list(tmp_path.iterdir())
-    assert files == []
+    # The writer wrote nothing; the conftest's own isolation dirs may exist.
+    assert list(tmp_path.glob("audit-*")) == []
 
 
 def test_audit_refuses_nested_app_token_without_writing(tmp_path):
     writer = audit.Audit(tmp_path, today=lambda: "2026-11-02", stamp=lambda: "s")
     with pytest.raises(audit.AuditRefused):
         writer.record("routed", detail={"nested": [FAKE_APP]})
-    assert list(tmp_path.iterdir()) == []
+    assert list(tmp_path.glob("audit-*")) == []
 
 
 def test_safelog_prints_only_the_exception_type(caplog):

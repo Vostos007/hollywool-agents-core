@@ -4,15 +4,16 @@ A thin client: it reads the text from positional arguments (several
 arguments become paragraphs, joined with a blank line, so the model never
 needs a newline the deny hook would reject), from stdin, or from a file in
 the turn directory, and sends {"turn_id", "text", "slot", "mention_author",
-"owner_dm", "summary"} to the listener's local Unix socket (HH_SAY_SOCKET).
+"owner_dm", "summary", "handoff"} to the listener's local Unix socket
+(HH_SAY_SOCKET).
 No Slack token exists in this process, no channel or thread id is accepted
 from the command line: the listener resolves the destination from its own
 trusted state for that turn id; --owner-dm is the wrap-up authority: its
 summary goes to the coordinator inbox (tools/hh/inbox.py), never to a DM
 of the owner. --mention-author asks the listener to prepend the mention of the
 slot's verified author; the id itself never comes from this process.
-Failures exit non-zero with a type-only note on stderr: no token, no Slack
-error text, no traceback.
+Failures exit non-zero with a type-only note on stderr (plus the listener's
+fixed reason word, if any): no token, no Slack error text, no traceback.
 """
 from __future__ import annotations
 
@@ -37,6 +38,9 @@ def _parser() -> argparse.ArgumentParser:
                              "только для wrap-up хода)")
     parser.add_argument("--summary", action="store_true")
     parser.add_argument("--mention-author", action="store_true")
+    parser.add_argument("--handoff", action="store_true",
+                        help="передать случай в работу координатору (сайт, канал разработки, "
+                             "свой тред); слушатель сам напишет «Записал, передал в работу.»")
     parser.add_argument("--file")
     parser.add_argument("text", nargs="*")
     return parser
@@ -88,6 +92,8 @@ def build_request(argv: list[str], stdin: str, env: dict[str, str]) -> tuple[dic
     }
     if args.thread is not None:
         request["thread"] = args.thread
+    if args.handoff:
+        request["handoff"] = True
     return request, socket_path
 
 
@@ -118,7 +124,12 @@ def run(argv: list[str], *, stdin: str, env: dict[str, str], connect=None) -> in
         print("hh-say: bad listener response: ValueError", file=sys.stderr)
         return 1
     if not (isinstance(verdict, dict) and verdict.get("ok") is True):
-        print("hh-say: listener refused the request", file=sys.stderr)
+        # A fixed reason word from the listener (never Slack error text): the
+        # model must see WHY the post was refused — e.g. handover-without-
+        # handoff — and not mistake a guard refusal for a socket failure.
+        reason = verdict.get("reason") if isinstance(verdict, dict) else None
+        note = f": {reason}" if isinstance(reason, str) and reason else ""
+        print(f"hh-say: listener refused the request{note}", file=sys.stderr)
         return 3
     return 0
 

@@ -134,6 +134,17 @@ def test_refused_request_exits_non_zero(tmp_path):
     server.close()
 
 
+def test_given_refusal_reason_when_run_then_reason_printed_to_stderr(tmp_path, capsys):
+    """The listener's fixed reason word reaches stderr: the model must see
+    why the post was refused (review note 5), not guess between a guard
+    refusal and a socket failure."""
+    server = FakeServer(tmp_path, reply=b'{"ok": false, "reason": "handover-without-handoff"}\n')
+    assert hh_say.run(["--slot", "1", "Передаю разработчикам."], stdin="", env=env_for(server)) == 3
+    err = capsys.readouterr().err
+    assert "listener refused the request: handover-without-handoff" in err
+    server.close()
+
+
 def test_dead_socket_is_a_type_only_failure(tmp_path, capsys):
     # No listener running: connect must fail with a type name, never a trace.
     rc = hh_say.run([], stdin="x", env={"HH_SAY_SOCKET": str(tmp_path / "absent.sock"), "HH_TURN_ID": "T1"})
