@@ -47,8 +47,6 @@ def propose(revision, spec, names):
     plan = json.loads(git("cat-file", "blob", revision + ":config/split/candidate.json"),
                       object_pairs_hook=unique)
     entries = plan["paths"]
-    if any(e.get("source") is not None and e["source"] not in sources for e in entries.values()):
-        raise ValueError("missing prior input")
     if package(entries, sources)[0] != plan["tree"]:
         raise ValueError("prior tree mismatch")
     protected = {e["source"] for dst, e in entries.items() if e["source"] != dst}

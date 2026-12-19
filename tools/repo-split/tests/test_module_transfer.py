@@ -99,3 +99,35 @@ def test_cli_refuses_overwrite(bundle, monkeypatch):
     with pytest.raises(FileExistsError):
         mod.main()
     assert Path("proposal").read_bytes() == before
+
+
+def test_report_all_stale_inputs_without_changing_reviewed_tree(bundle):
+    mod, commit, spec = bundle
+    plan = mod.propose(commit(), spec, ["unit"])
+    path = Path("config/split/candidate.json")
+    path.write_text(json.dumps(plan))
+    before = path.read_bytes()
+    Path("unit/LICENSE").unlink()
+    Path("unit/sub/logic").write_text("new private text")
+    Path("checks/test.py").write_text("also changed")
+    Path("checks/test.py").chmod(0o755)
+    revision = commit()
+    with pytest.raises(ValueError) as error:
+        mod.propose(revision, spec, ["base"])
+    assert str(error.value).splitlines() == [
+        "Prior inputs require review:",
+        "content changed: 'checks/test.py'",
+        "mode changed: 'checks/test.py'",
+        "missing: 'unit/LICENSE'",
+        "content changed: 'unit/sub/logic'",
+    ]
+    assert path.read_bytes() == before
+
+def test_input_report_escapes_control_characters_and_rejects_bad_names(bundle):
+    from transfer_packages import check_prior_inputs
+
+    with pytest.raises(ValueError) as err:
+        check_prior_inputs({"a": {"source": "a\n::warning::b"}}, {})
+    assert len(str(err.value).splitlines()) == 2
+    with pytest.raises(ValueError, match="invalid input name"):
+        check_prior_inputs({"a": {"source": 7}}, {})

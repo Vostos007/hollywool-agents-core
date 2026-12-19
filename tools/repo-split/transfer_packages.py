@@ -40,7 +40,29 @@ def build(records):
         return tree
 
 
+def check_prior_inputs(entries, sources):
+    """Report all changed inputs in this group without updating any decision."""
+    issues = set()
+    for entry in entries.values():
+        name = entry["source"]
+        if name is None:
+            continue
+        if not isinstance(name, str) or not name:
+            raise ValueError("invalid input name")
+        if name not in sources:
+            issues.add((name, "missing"))
+            continue
+        if sources[name][0] != entry["mode"]:
+            issues.add((name, "mode changed"))
+        if sources[name][1] != entry.get("original", entry["blob"]):
+            issues.add((name, "content changed"))
+    if issues:
+        details = "\n".join(f"{kind}: {ascii(name)}" for name, kind in sorted(issues))
+        raise ValueError("Prior inputs require review:\n" + details)
+
+
 def verified_records(entries, sources):
+    check_prior_inputs(entries, sources)
     records = []
     for path, entry in entries.items():
         if (
