@@ -1,0 +1,25 @@
+#!/bin/sh
+# Единственный разрешённый способ обновить pi (npm-пакет @earendil-works/pi-coding-agent).
+# Причина: `npm install -g` заменяет файлы под уже запущенными сессиями, а pi лениво
+# подгружает чанки dist/bundle/chunks/*-<хэш>.js; у новой версии хэши другие, и живые
+# воркеры падают «Cannot find module …/openai-codex-responses-<хэш>.js» (08.10.2026).
+# Здесь каждая версия ставится в свой каталог $PI_OPT_DIR/<версия>, а ссылка pi в PATH
+# переключается атомарно: старые сессии дочитывают старый каталог, новые берут новый.
+# Использование: pi-upgrade [версия]   (по умолчанию — последняя)
+set -eu
+PKG="@earendil-works/pi-coding-agent"
+OPT="${PI_OPT_DIR:-$HOME/.local/opt/pi}"
+LINK="${PI_BIN_LINK:-$HOME/.local/bin/pi}"
+NPM="${PI_NPM:-npm}"
+ver="${1:-$($NPM view "$PKG" version)}"
+dir="$OPT/$ver"
+if [ ! -e "$dir/node_modules/.bin/pi" ]; then
+  mkdir -p "$OPT"
+  tmp="$dir.tmp.$$"
+  trap 'rm -rf "$tmp"' EXIT
+  $NPM install --prefix "$tmp" --no-audit --no-fund "$PKG@$ver"
+  mv -T "$tmp" "$dir"
+fi
+ln -sfn "$dir/node_modules/.bin/pi" "$LINK.new.$$"
+mv -T "$LINK.new.$$" "$LINK"
+echo "pi $ver -> $LINK (запущенные сессии не затронуты; перезапуск: pi --continue)"

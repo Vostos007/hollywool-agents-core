@@ -1,0 +1,21 @@
+#!/bin/sh
+# Лаунчер координатора (наряд tokens-agents-1010, М7/М8).
+#
+# Ставит маркер роли HW_ROLE=coordinator — по нему hooks/coordinator_budget.py
+# считает бюджет инструментов, а hooks/subagent_size_journal.py помечает строки
+# журнала замера. Маркер ставит ЗАПУСК, не признак «не субагент»: другая главная
+# сессия бюджет координатора не получает, у неё этого маркера нет.
+#
+# HW_SESSION_ID — маркер сессии для журнала замера (М8): время UTC + PID
+# панели, переживающий переименования вкладок.
+#
+# Точка запуска: владелец/Orca открывает панель координатора командой
+#   bin/hw-coordinator [аргументы claude]
+# До правки панели владелец координатор поднимал руками `claude
+# --dangerously-skip-permissions` — отдельного лаунчера не было; этот файл
+# и есть найденная/созданная точка запуска.
+set -eu
+HW_ROLE=coordinator
+HW_SESSION_ID="coord-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+export HW_ROLE HW_SESSION_ID
+exec claude --dangerously-skip-permissions "$@"
