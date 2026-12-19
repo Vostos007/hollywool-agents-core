@@ -78,7 +78,7 @@ def test_uncounted_tools_do_not_burn_budget(tmp_path):
                        "tool_name": tool, "tool_input": {}}
             assert run_hook(payload, env).stdout == ""
     plan = {"hook_event_name": "PreToolUse", "session_id": "s1", "tool_name": "Edit",
-            "tool_input": {"file_path": "/example/.claude/plans/humaniser.md",
+            "tool_input": {"file_path": "/home/u/.claude/plans/humaniser.md",
                            "new_string": "x"}}
     for _ in range(20):
         assert run_hook(plan, env).stdout == ""

@@ -175,7 +175,7 @@ def test_git_diff_unbounded_negative():
 
 
 def test_raw_bypass_positive():
-    p = {"tool_name": "Bash", "tool_input": {"command": "EXAMPLE_NOISE_RAW=1 pytest tests/"}}
+    p = {"tool_name": "Bash", "tool_input": {"command": "HOLLYWOOL_NOISE_RAW=1 pytest tests/"}}
     rep = run_hook(p)
     assert rep == {} or "updatedInput" not in rep.get("hookSpecificOutput", {})
 
