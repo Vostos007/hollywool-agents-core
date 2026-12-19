@@ -1,0 +1,60 @@
+[Unit]
+Description=Night shift for Shopware CI (ci-flow 07, observation mode)
+# Нарушение доходит до владельца только через контур оповещения хоста;
+# без этой строки юнит просто падает молча (как у hw-run-night).
+OnFailure=hollywool-hw-work-failure@%N.service
+
+[Service]
+Type=oneshot
+# Общий чекаут сессий стоит не на main и бывает грязным: у ночи своя
+# копия кода, как у Shopware, -- скрипт и модули только из неё.
+WorkingDirectory=%h/Dev/hollywool-agents-night
+# PATH менеджера systemd --user не содержит ~/.local/bin (там hw-permit):
+# исполнитель набора зовёт hw-permit и git по имени.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Смена живёт вне orca-worker (user@.service): hw-permit не меряет запас
+# забитой группы агентов, только свою цепочку и хост; приоритет, CPU и I/O
+# проверяются как у local (ревью Codex 26.11: не ci). Без этого 26.11 смена
+# ждала слот при «cgroup headroom 0 MiB» группы Orca.
+Environment=HW_PERMIT_OWN_CGROUP=1
+# Свой кэш браузеров ночи: и установка, и набор видят только его.
+# Release probes prepend HW_VENV to PATH. Use the same browser build as ExecStartPre.
+Environment=HW_VENV=%h/Dev/shopware-night/.venv
+Environment=PLAYWRIGHT_BROWSERS_PATH=%h/.cache/ms-playwright-night
+# Без --apply: ночные починка, откат и запись в бэклог не исполняются,
+# итог уходит в JSON для утреннего отчёта (morning_report --night).
+# Своя копия Shopware только для ночи: общий чекаут сессий стоит не на
+# main, и проверка там отказала бы. Перед сменой копия встаёт на свежий
+# origin/main; грязная копия даёт отказ и сигнал через OnFailure.
+# Ночь «с нарочно сломанным тестом» гоняется вручную на своей ветке.
+# Чистота обеих копий проверяется после checkout: совместимые локальные
+# правки и лишние файлы checkout сохраняет, такая копия даёт отказ.
+# Сбой самого git status тоже даёт отказ, а не пустой вывод.
+# Копии принадлежат только ночи: после checkout они приводятся к SHA
+# (git clean снимает неотслеживаемое и игнорируемое), иначе след своего же
+# прошлого прогона (артефакты тестов Shopware, кэши) отказывает следующую
+# ночь. В копии Shopware .venv сохраняется: рецепт набора зовёт python3 из
+# $PWD/.venv. Проверка чистоты остаётся строгим сторожем после clean.
+# Флаги индекса assume-unchanged (строчная буква в ls-files -v) и
+# skip-worktree (S) прячут правку от git status: такая копия тоже отказ.
+# Квитанция копии: появится с механизмом резервной копии (отдельная
+# задача); до того шаг копии честно отказывает, итог всё равно пишется.
+ExecStartPre=/usr/bin/git -C %h/Dev/hollywool-agents-night fetch --quiet origin main
+ExecStartPre=/usr/bin/git -C %h/Dev/hollywool-agents-night checkout --quiet --detach origin/main
+ExecStartPre=/usr/bin/git -C %h/Dev/hollywool-agents-night clean -ffdx
+ExecStartPre=/bin/sh -c 'out=$$(/usr/bin/git -C %h/Dev/hollywool-agents-night status --porcelain --untracked-files=all) && flags=$$(/usr/bin/git -C %h/Dev/hollywool-agents-night ls-files -v) && test -z "$$out" && ! echo "$$flags" | grep -q "^[a-zS] "'
+ExecStartPre=/usr/bin/git -C %h/Dev/shopware-night fetch --quiet origin main
+ExecStartPre=/usr/bin/git -C %h/Dev/shopware-night checkout --quiet --detach origin/main
+ExecStartPre=/usr/bin/git -C %h/Dev/shopware-night clean -ffdx -e .venv
+# Без окружения рецепта набор не запустится (pytest из $PWD/.venv): отказ сразу и с причиной.
+ExecStartPre=/bin/sh -c 'test -x %h/Dev/shopware-night/.venv/bin/python3 || { echo "ОТКАЗ: нет %h/Dev/shopware-night/.venv — создать по ci-night-shift-install.sh" >&2; exit 1; }'
+ExecStartPre=/bin/sh -c 'out=$$(/usr/bin/git -C %h/Dev/shopware-night status --porcelain --untracked-files=all) && flags=$$(/usr/bin/git -C %h/Dev/shopware-night ls-files -v) && test -z "$$out" && ! echo "$$flags" | grep -q "^[a-zS] "'
+# Браузер под версию Playwright из .venv, как дневной CI (playwright install
+# chromium): 27.11 после обновления Playwright ночью не было сборки 1255,
+# и 169 UI-тестов упали на запуске браузера. Ставится после проверки чистоты
+# копии, в свой кэш ночи: install чистит в кэше чужие сборки, общий
+# ~/.cache/ms-playwright нужен дневным копиям (ревью Codex 27.11).
+ExecStartPre=%h/Dev/shopware-night/.venv/bin/python3 -m playwright install chromium
+ExecStart=/usr/bin/python3 %h/Dev/hollywool-agents-night/orchestration/night_shift_run.py --repo Vostos007/shopware --workdir %h/Dev/shopware-night --ref origin/main --backup-receipt %h/.local/state/hw-backup/receipt.json --out %h/.local/state/hw-morning/night.json
+TimeoutStartSec=6h
+Nice=10

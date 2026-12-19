@@ -59,9 +59,9 @@
          [--put-cmd CMD]
       то же по каждому R/*/memory с записями. Папки, в пути которых есть
       claude-tmp или scratchpad, и пустые пропускаются (пропуск виден в
-      сводке). Имя проекта — из имени папки: префикс -workspace-projects-
-      снят, ведущие - убраны (-workspace-projects--demo-repository →
-      demo-repository). Итог — одна сводка на все папки; отказ в одной
+      сводке). Имя проекта — из имени папки: префикс -var-lib-orca-Dev-
+      снят, ведущие - убраны (-var-lib-orca-Dev--shopware-repository →
+      shopware-repository). Итог — одна сводка на все папки; отказ в одной
       папке (сорванный снимок, совпадение slug) не мешает остальным, но даёт
       ненулевой итоговый код.
 
@@ -100,7 +100,7 @@ import memclean  # noqa: E402
 
 PUT_TIMEOUT_S = 120   # сек: дочерняя put-команда не должна висеть вечно
 PLAN_EXAMPLES = 5     # примеров на группу в plan
-DEV_PREFIX = "-workspace-projects-"
+DEV_PREFIX = "-var-lib-orca-Dev-"
 
 
 # --------------------------------------------------------------- страница

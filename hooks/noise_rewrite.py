@@ -19,7 +19,7 @@ from tool_payload import format_pretool_rewrite, is_agy_payload, normalize
 ROOT = Path(__file__).resolve().parents[1]
 LOG_FILE = Path.home() / ".claude" / "token-contour.noise.log"
 
-BYPASS_ENV = "EXAMPLE_NOISE_RAW"
+BYPASS_ENV = "HOLLYWOOL_NOISE_RAW"
 CI_MARKERS = (".github/checks", "gate-check", "GATES.md")
 REDACT_SCRIPT = ROOT / "install" / "secrets_redact.py"
 sys.path.insert(0, str(ROOT / "install"))

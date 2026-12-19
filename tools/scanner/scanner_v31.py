@@ -830,7 +830,7 @@ class Monitor:
             if result['gaps']: report['coverage']['complete']=False
         self.notify_pending()
         report['sessions']=summaries
-        report['coverage'].update(metadata_sessions=len(rows),content_allowed=len(content),content_read=sum(r['coverage']=='read' for r in results),content_excluded=len(rows)-len(content),scope='native Orca terminals; non-terminal Codex sessions not yet verified')
+        report['coverage'].update(metadata_sessions=len(rows),content_allowed=len(content),content_read=sum(r['coverage']=='read' for r in results),content_excluded=len(rows)-len(content),scope='HWwork native Orca terminals; non-terminal Codex sessions not yet verified')
         report['coverage']['message_sources']={'terminal_stream':sum(r.get('source')=='stream' for r in results),'screen_snapshot':sum(r.get('source')=='screen' for r in results),'terminal_inbox_read':sum(b['kind']=='terminal' and 'state' in b for r in results for b in r.get('inboxes',[])),'run_inbox_read':sum(b['kind']=='run' and 'state' in b for r in results for b in r.get('inboxes',[])),'run_inbox_configured':len(self.config.get('run_bindings',{})),'run_mailboxes_outside_allowlist':'unverified','all_messages_complete':False}
         if len(content)!=len(rows): report['coverage']['complete']=False
         report['runtime_ms']=round((time.monotonic()-start)*1000,2)

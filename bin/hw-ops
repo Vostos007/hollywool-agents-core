@@ -1,0 +1,3 @@
+#!/bin/sh
+# hw-ops: единый вход в безопасные операции репозитория
+exec python3 -B "$(dirname "$(readlink -f "$0")")/../orchestration/hw_ops.py" "$@"

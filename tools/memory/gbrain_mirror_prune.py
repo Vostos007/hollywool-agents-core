@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Prune older local timestamped mirror backups.
+"""gbrain_mirror_prune — прополка наборов локального зеркала gbrain (#197, из #196).
 
-Each backup creates a timestamped directory. The backup process
-updates the current symlink. Keep the latest KEEP (7) sets and the current set.
-Remove older timestamped backup directories only. These are recreated nightly.
-Never remove links or unrelated entries in the selected directory.
-
+Ночной mirror.sh кладёт набор в /srv/gbrain-mirror/<ГГГГММДДTЧЧММССZ>/ и
+переводит ссылку current. Скрипт оставляет последние KEEP (7) наборов и тот,
+на который указывает current; остальные наборы удаляются (это выгрузки, они
+пересоздаются каждую ночь). Трогаются только каталоги с именем-временем
+верхнего уровня; ссылки и прочие файлы не трогаются.
 
 Отказ без удаления (код 1): каталога нет, current отсутствует или указывает
 не на набор этого каталога. `--dry-run` печатает план и ничего не меняет.
@@ -20,7 +20,7 @@ import shutil
 import sys
 from pathlib import Path
 
-# No deployment-specific path in the portable version.
+DEFAULT_ROOT = "/srv/gbrain-mirror"
 KEEP = 7
 SET_NAME = re.compile(r"\d{8}T\d{6}Z")  # только fullmatch: `$` пропустил бы имя с \n в конце
 
@@ -46,7 +46,7 @@ def plan(root: Path, keep: int) -> tuple[list[Path], list[Path]]:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Оставить последние наборы зеркала gbrain.")
-    parser.add_argument("--root", required=True)
+    parser.add_argument("--root", default=DEFAULT_ROOT)
     parser.add_argument("--keep", type=int, default=KEEP)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)

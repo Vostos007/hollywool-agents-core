@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Шим старого вызова infisical-hw-run: принимает прежнюю форму
+# <project>:<env>:<role> --projectId X --env Y [--recursive] [--path P] -- cmd…
+# и переводит её на hw-secrets run. Карта проектов — projects.yaml, гейт
+# прод-значений прежний: INFISICAL_HW_ALLOW_PROD=1.
+set -euo pipefail
+
+if [ "$#" -lt 1 ]; then
+  echo "usage: infisical-hw-run <project>:<env>:<role> --projectId <id> --env <dev|prod> -- <command>" >&2
+  exit 64
+fi
+
+account="$1"; shift
+project="${account%%:*}"
+rest="${account#*:}"
+env="${rest%%:*}"
+role="${rest#*:}"
+if [ -z "$project" ] || [ -z "$env" ] || [ -z "$role" ] || [ "$role" = "$account" ]; then
+  echo "infisical-hw-run: account must be <project>:<env>:<role>, got: $account" >&2
+  exit 64
+fi
+if [ "$env" = "prod" ] && [ "${INFISICAL_HW_ALLOW_PROD:-}" = "1" ]; then
+  export HW_SECRETS_ALLOW_PROD=1
+fi
+
+recursive=""
+path=""
+args=()
+i=0
+count="$#"
+arg_list=("$@")
+while [ "$i" -lt "$count" ]; do
+  arg="${arg_list[$i]}"
+  i=$((i + 1))
+  case "$arg" in
+    --)
+      while [ "$i" -lt "$count" ]; do
+        args+=("${arg_list[$i]}")
+        i=$((i + 1))
+      done
+      break
+      ;;
+    --projectId=*|--env=*) ;;
+    --projectId|--env) i=$((i + 1)) ;;
+    --recursive) recursive=1 ;;
+    --path=*) path="${arg#--path=}" ;;
+    --path)
+      if [ "$i" -lt "$count" ]; then
+        path="${arg_list[$i]}"
+        i=$((i + 1))
+      fi
+      ;;
+    *)
+      echo "infisical-hw-run: unexpected argument: $arg" >&2
+      exit 64
+      ;;
+  esac
+done
+if [ "${#args[@]}" -eq 0 ]; then
+  echo "infisical-hw-run: missing command separator: -- <command>" >&2
+  exit 64
+fi
+
+if [ -n "${HW_SECRETS_BIN:-}" ]; then
+  runner="$HW_SECRETS_BIN"
+elif command -v hw-secrets >/dev/null 2>&1; then
+  runner="hw-secrets"
+else
+  runner="$(dirname "$(readlink -f "$0")")/../../bin/hw-secrets"
+fi
+
+run_args=(run --project "$project" --env "$env")
+if [ -n "$path" ]; then
+  run_args+=(--path "$path")
+fi
+if [ -z "$recursive" ]; then
+  run_args+=(--no-recursive)
+fi
+
+echo "infisical-hw-run is a shim; call hw-secrets run" >&2
+exec "$runner" "${run_args[@]}" -- "${args[@]}"

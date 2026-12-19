@@ -1,0 +1,14 @@
+[Unit]
+Description=Run night shift for Shopware CI at 23:30 Paris time
+
+[Timer]
+# Ночное окно 23:00-07:00 (PRD ci-flow): смена стартует в 23:30, чтобы
+# не столкнуться с чем-то, стартующим ровно в 23:00.
+OnCalendar=*-*-* 23:30:00 Europe/Paris
+# Пропущенная ночь не догоняется днём: полный набор в дневной очереди
+# мешает магазину и агентам, пропусков не навёрстываем.
+Persistent=false
+Unit=ci-night-shift.service
+
+[Install]
+WantedBy=timers.target

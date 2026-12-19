@@ -1,7 +1,7 @@
-"""Offline quota calculations with synthetic test inputs.
+"""Read Orca's local account snapshot, retaining quota numbers, never credentials.
 
-No account daemon or external quota writer is available here.
-No account selection is performed.
+The CLI uses accounts.list(refreshUsage=false). Unknown/stale quotas do not grant
+capacity and do not block the legacy launcher. No account selection is performed.
 """
 from __future__ import annotations
 
@@ -20,14 +20,15 @@ import time
 
 from hw_process import process_alive
 
-SOURCE = 'offline fixture'
+SOURCE = 'orca account list --json / accounts.list(refreshUsage=false)'
 PROVIDERS = ('claude', 'codex', 'cursor', 'antigravity', 'zcode', 'gemini', 'opencodeGo', 'kimi', 'minimax', 'grok', 'deepseek')
 # Accounts that exist but are absent from Orca's snapshot: always `unknown`, never `unmetered`
-# Unknown scopes are distinct from an unmetered provider.
+# and never a block. codex-pi: pi's openai-codex login, a different account from the codex
+# program that Orca reports as `codex` (owner 13.11.2026).
 UNTRACKED = ('codex-pi',)
 # One subscription split into named buckets. Only these fixed words are kept, never
 # Orca's label. A bucket with any other name still stops every route of its provider.
-# Named account scopes may have distinct usage windows.
+# Cursor (owner 15.11.2026): «Cursor Models» and «Other Models»; its provider-wide
 # windows apply to every bucket. Antigravity matches the part of the name before
 # « · »: «gemini models» and «claude and gpt models». When every Antigravity bucket
 # name is one of those, session/weekly are aggregates and do not stop a scoped route.
@@ -45,6 +46,7 @@ SCOPED = {
     'antigravity-claude-gpt': ('antigravity', 'claude-gpt'),
 }
 # Never stopped by the snapshot; a refusal at launch still counts as a limit (classify).
+# cursor-auto: owner 15.11.2026 «auto работает без стопов» — not verified.
 UNMETERED = ('none', 'cursor-auto')
 UNMETERED_PROVIDER = {'cursor-auto': 'cursor'}
 QUOTA_KEYS = (*PROVIDERS, *UNTRACKED, *SCOPED, *UNMETERED)
@@ -182,7 +184,15 @@ def normalize(payload, *, now=None):
 
 
 def _read_orca():
-    raise ValueError('Offline example')
+    env = dict(os.environ)
+    # This component reads the local daemon only, never a paired remote runtime.
+    for key in ('ORCA_PAIRING_CODE', 'ORCA_ENVIRONMENT'):
+        env.pop(key, None)
+    result = subprocess.run(['orca', 'account', 'list', '--json'], env=env,
+                            capture_output=True, text=True, timeout=10, check=False)
+    if result.returncode or len(result.stdout) > MAX_BYTES:
+        raise ValueError('unavailable')
+    return json.loads(result.stdout)
 
 
 def cache_path():
@@ -416,7 +426,13 @@ def mark_result(result, agent, provider, data, home):
                  if dt.datetime.fromisoformat(w['resets_at']).timestamp() > now), default=None)
     if until is None:
         return False
-    return False  # No external quota writer in this offline build.
+    root = Path(__file__).resolve().parents[2]
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from orchestration import model_limits
+    # Замок и атомарная запись — внутри, единый путь для всех писателей.
+    model_limits.mark(home, agent, until)
+    return True
 
 
 # Префиксы токенов собираются из кусков: сканер секретов репозитория не видит литерала.

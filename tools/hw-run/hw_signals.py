@@ -26,12 +26,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from statistics import median
 
-PROJECT_SLUG = "example/project"
+PROJECT_SLUG = "Vostos007/hollywool-agents"
 WEEK = 7 * 86400
 SPARSE = 10
 PR_LIMIT = 300
 REVERT_LOOKUPS = 20  # вызовов git на разбор «This reverts commit X» не больше этого
-RECEIPTS = Path.home() / ".local" / "state" / "hw-review" / "project"
+RECEIPTS = Path.home() / ".local" / "state" / "hw-review" / "hollywool-agents"
 SHA = re.compile(r"[0-9a-f]{40}")
 PR_REF = re.compile(r"\(#([1-9][0-9]{0,8})\)")
 REVERTS = re.compile(r"This reverts commit ([0-9a-f]{7,40})")
@@ -47,11 +47,11 @@ def _ts(value):
 
 
 def _run(argv, cwd=None, timeout=None):
-    if argv:
-        return 1, "", "External commands disabled in offline evaluation"
-    else:
-        return 1, "", "Missing command"
-
+    try:
+        proc = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 1, "", str(exc)
+    return proc.returncode, proc.stdout, proc.stderr
 
 
 def merged_prs(run, since):

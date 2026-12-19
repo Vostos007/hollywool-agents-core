@@ -2,7 +2,7 @@
   "name": "hw-run-tools",
   "description": "Инструменты hw-run для Claude Code: запуск заданий, статус и безопасный итог, журнал исходов и защита папки от двух писателей.",
   "owner": {
-    "name": "hw-run contributors"
+    "name": "Vostos007"
   },
   "plugins": [
     {

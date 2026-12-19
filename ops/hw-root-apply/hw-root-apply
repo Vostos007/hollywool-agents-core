@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# hw-root-apply — узкий sudo-вход root для координатора (наряд l59-hw-root-apply, 25.09.2026).
+#
+# Граница: от root выполняются только байты из root-клона origin/main
+# (/var/lib/hw-root-apply/repo, владелец root, 0700) после свежего fetch и reset.
+# Каждый запуск пишется в журнал /var/log/hw-root-apply.log (root 0600).
+# Скрипт, который трогает сам канал или права, отклоняется до запуска (код 5).
+# Честная граница: превенции нет, цель проверки — поймать честную ошибку, а не злоумышленника.
+#
+# Вход: sudo /usr/local/sbin/hw-root-apply <имя> [--apply]
+# Коды выхода: 1 не root/нет SUDO_USER · 2 плохие аргументы · 3 fetch/reset/сеть ·
+#              4 скрипта нет · 5 запрет-шаблон · 6 другой запуск уже идёт
+# Откат канала: rm /etc/sudoers.d/hw-root-apply /usr/local/sbin/hw-root-apply
+set -euo pipefail
+umask 077
+PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH
+
+# Подменные тестовые переменные (HW_ROOT_APPLY_TEST_*) действуют только пока файл
+# программы лежит вне /usr/local/sbin; в рабочем положении они игнорируются (гейт G5).
+HW_GUARD_PREFIX="/usr/local/sbin"
+
+# BEGIN HW PATHS — тест перезаписывает только этот блок
+HW_ROOT_DIR="/var/lib/hw-root-apply"
+HW_LOCK_FILE="${HW_ROOT_DIR}/lock"
+HW_REPO_DIR="${HW_ROOT_DIR}/repo"
+HW_DEPLOY_KEY="${HW_ROOT_DIR}/deploy_key"
+HW_KNOWN_HOSTS="${HW_ROOT_DIR}/known_hosts"
+HW_LOG_FILE="/var/log/hw-root-apply.log"
+HW_OUT_DIR="/var/log/hw-root-apply.d"
+HW_SCRIPTS_DIRNAME="root-scripts"
+# END HW PATHS
+
+self_path="$(readlink -f -- "$0" 2>/dev/null || printf '%s' "$0")"
+test_vars_active=1
+case "${self_path}" in
+  "${HW_GUARD_PREFIX}"/*) test_vars_active=0 ;;
+esac
+
+run_euid="${EUID}"
+run_sudo_user="${SUDO_USER:-}"
+if [ "${test_vars_active}" -eq 1 ]; then
+  if [ -n "${HW_ROOT_APPLY_TEST_EUID:-}" ]; then run_euid="${HW_ROOT_APPLY_TEST_EUID}"; fi
+  if [ -n "${HW_ROOT_APPLY_TEST_SUDO_USER:-}" ]; then run_sudo_user="${HW_ROOT_APPLY_TEST_SUDO_USER}"; fi
+fi
+if [ "${run_euid}" != "0" ] || [ -z "${run_sudo_user}" ]; then
+  printf 'hw-root-apply: запуск только из-под sudo от root (нужны EUID=0 и SUDO_USER)\n' >&2
+  exit 1
+fi
+
+usage() { printf 'usage: hw-root-apply <имя> [--apply]\n' >&2; }
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
+  usage
+  exit 2
+fi
+name="${1}"
+mode="dry"
+if [ "$#" -eq 2 ]; then
+  if [ "${2}" != "--apply" ]; then
+    usage
+    exit 2
+  fi
+  mode="apply"
+fi
+if ! [[ "${name}" =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]]; then
+  printf 'hw-root-apply: плохое имя скрипта: %q\n' "${name}" >&2
+  exit 2
+fi
+
+if [ ! -d "${HW_ROOT_DIR}" ]; then
+  printf 'hw-root-apply: нет каталога %s — сначала install.sh\n' "${HW_ROOT_DIR}" >&2
+  exit 1
+fi
+exec 9>"${HW_LOCK_FILE}"
+if ! flock -n 9; then
+  printf 'hw-root-apply: другой запуск уже идёт\n' >&2
+  exit 6
+fi
+
+git_bin="git"
+if [ "${test_vars_active}" -eq 1 ] && [ -n "${HW_ROOT_APPLY_TEST_GIT:-}" ]; then
+  git_bin="${HW_ROOT_APPLY_TEST_GIT}"
+fi
+
+# -F /dev/null: свой ключ канала, конфиг root (~/.ssh/config) не читается.
+GIT_SSH_COMMAND="ssh -F /dev/null -i ${HW_DEPLOY_KEY} -o IdentitiesOnly=yes -o UserKnownHostsFile=${HW_KNOWN_HOSTS} -o StrictHostKeyChecking=yes"
+export GIT_SSH_COMMAND
+
+jp() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" >> "${HW_LOG_FILE}"; }
+git_fail() {
+  jp "fail user=${run_sudo_user} name=${name} mode=${mode} phase=$1 rc=3"
+  printf 'hw-root-apply: %s не прошёл — старые байты не запускаются\n' "$1" >&2
+  exit 3
+}
+
+# Нет сети или битый клон — отказ (код 3), старую копию не запускать.
+"${git_bin}" -C "${HW_REPO_DIR}" fetch --quiet origin main || git_fail fetch
+"${git_bin}" -C "${HW_REPO_DIR}" reset --hard origin/main >/dev/null || git_fail reset
+head_sha="$("${git_bin}" -C "${HW_REPO_DIR}" rev-parse HEAD)" || git_fail rev-parse
+origin_sha="$("${git_bin}" -C "${HW_REPO_DIR}" rev-parse origin/main)" || git_fail rev-parse
+if [ "${head_sha}" != "${origin_sha}" ]; then
+  git_fail mismatch
+fi
+status_out=""
+if ! status_out="$("${git_bin}" -C "${HW_REPO_DIR}" status --porcelain)"; then
+  git_fail status
+fi
+if [ -n "${status_out}" ]; then
+  git_fail dirty
+fi
+
+scripts_dir="${HW_REPO_DIR}/${HW_SCRIPTS_DIRNAME}"
+if [ -L "${HW_REPO_DIR}" ] || [ ! -d "${scripts_dir}" ] || [ -L "${scripts_dir}" ]; then
+  printf 'hw-root-apply: путь к скриптам повреждён (симлинк) — байты вне root-клона не запускаются\n' >&2
+  exit 4
+fi
+script_file="${scripts_dir}/${name}.sh"
+if [ ! -f "${script_file}" ] || [ -L "${script_file}" ]; then
+  printf 'hw-root-apply: скрипт не найден или не обычный файл: %s\n' "${name}" >&2
+  exit 4
+fi
+
+# Запрет-шаблоны: скрипт, трогающий сам канал или права, отклоняется до запуска.
+if grep -Eq 'sudoers|visudo|passwd|useradd|usermod|authorized_keys|/etc/hw-root-apply|/usr/local/sbin/hw-root-apply|chmod[[:space:]][^;|&]*(\+s)' "${script_file}"; then
+  printf 'hw-root-apply: скрипт трогает канал или права — отклонён: %s\n' "${name}" >&2
+  exit 5
+fi
+
+script_sha="$(sha256sum -- "${script_file}" | awk '{print $1}')"
+stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+out_file="${HW_OUT_DIR}/${stamp}-${name}.out"
+mkdir -p "${HW_OUT_DIR}"
+
+jp "start user=${run_sudo_user} name=${name} commit=${head_sha} sha256=${script_sha} mode=${mode}"
+set +e
+if [ "${mode}" = "apply" ]; then
+  bash -- "${script_file}" --apply 2>&1 | tee "${out_file}"
+else
+  bash -- "${script_file}" 2>&1 | tee "${out_file}"
+fi
+run_rc="${PIPESTATUS[0]}"
+set -e
+jp "end user=${run_sudo_user} name=${name} commit=${head_sha} sha256=${script_sha} mode=${mode} rc=${run_rc}"
+exit "${run_rc}"

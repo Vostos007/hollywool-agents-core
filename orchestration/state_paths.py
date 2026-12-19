@@ -2,7 +2,7 @@
 """Пути durable state агентов: один каталог на проект вне репозиториев.
 
 Корень: `$HW_STATE_HOME` (или прежнее `$LANE_STATE_HOME`), затем
-`${XDG_STATE_HOME:-~/.local/state}/example-agents/`. Внутри — по каталогу на
+`${XDG_STATE_HOME:-~/.local/state}/hollywool-agents/`. Внутри — по каталогу на
 проект: `<root>/<project_id>/decisions/*.json` (решения допуска Jev),
 `<root>/<project_id>/…` (прочее состояние Jev и хуков).
 
@@ -10,7 +10,7 @@
 каталога. Репозиторий и все его деревья разрешаются в один каталог состояния.
 
 Только stdlib: модуль грузится по пути файла из чужих репозиториев
-(storefront: scripts/model_choice.py).
+(Shopware: scripts/model_choice.py).
 """
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
-STATE_DIR_NAME = "example-agents"
+STATE_DIR_NAME = "hollywool-agents"
 LOCK_NAME = "project.lock"
 LEGACY_ADMISSIONS_RELATIVE = Path("state/admissions")
 

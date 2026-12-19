@@ -1,0 +1,13 @@
+[Unit]
+# Срез заданий hw-run, запущенных из плагина (hw_run_view.py, start): ядро задания
+# живёт в собственном scope этого среза, а не в cgroup сессии Orca/Claude Code,
+# и переживает её перезапуск. Пределы — на все задания вместе, отдельно от
+# orca-worker.service (у него 12G/10G): владелец 27.11 «всё должно дышать».
+# Общий предел машины держит hw-permit (MemAvailable хоста).
+Description=hw-run: задания, запущенные из плагина
+Before=slices.target
+
+[Slice]
+MemoryMax=12G
+MemoryHigh=10G
+CPUQuota=800%

@@ -1,0 +1,27 @@
+#!/bin/sh
+# Шим старого вызова hw-infisical: projects|check|run …|secrets …
+# переводится на hw-secrets check|run|names; secrets становится names и
+# значение секрета напечатать не может.
+set -eu
+
+if [ "$#" -lt 1 ]; then
+  echo "usage: hw-infisical <projects|check|run|secrets> [--project <alias>] [--env <dev|prod>] [--path <folder>] [-- <command>]" >&2
+  exit 64
+fi
+
+sub="$1"; shift
+
+if [ -n "${HW_SECRETS_BIN:-}" ]; then
+  runner="$HW_SECRETS_BIN"
+elif command -v hw-secrets >/dev/null 2>&1; then
+  runner="hw-secrets"
+else
+  runner="$(dirname "$(readlink -f "$0")")/../../bin/hw-secrets"
+fi
+
+case "$sub" in
+  projects|check) exec "$runner" check ;;
+  run)            exec "$runner" run "$@" ;;
+  secrets)        exec "$runner" names "$@" ;;
+  *) echo "hw-infisical: unknown subcommand: $sub" >&2; exit 64 ;;
+esac

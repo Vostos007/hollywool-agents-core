@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run safe maintenance using a caller-supplied command.
+"""gbrain_maintain — недельная встроенная уборка gbrain как дело реестра (#197).
 
 Запускает в контейнере gbrain безопасную уборку (`gbrain maintain --safe --json`:
 без удалений страниц и без вызовов моделей, платные «сны» (dream) не включаются),
@@ -14,8 +14,8 @@ prev.json. Других файлов нет, полный ответ (~1 МБ) �
   чем до (ни одной страницы не удалено);
 - ни одно действие не отчиталось статусом с «fail»/«error».
 
-Pass the command prefix explicitly via --cmd and optionally specify
-a deadline with --timeout-s. The following arguments are always appended:
+На успех печатается одна строка итога в stdout. Префикс команды подменяется
+флагом --cmd (тестовая подстановка), таймаут — флагом --timeout-s; к префиксу
 всегда добавляются аргументы `maintain --safe --json`. Только stdlib.
 """
 
@@ -30,7 +30,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-# No implicit deployment command in this portable tool.
+DEFAULT_CMD = "sudo -n docker exec gbrain /app/bin/gbrain"
 MAINTAIN_ARGS = ("maintain", "--safe", "--json")
 DEFAULT_TIMEOUT_S = 1500.0
 FAIL_MARKERS = ("fail", "error")
@@ -157,8 +157,8 @@ def write_report(report: dict) -> Path:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         description="Недельная безопасная уборка gbrain: проверка ответа и краткий отчёт.")
-    parser.add_argument("--cmd", required=True,
-                        help="Explicit command prefix. "
+    parser.add_argument("--cmd", default=DEFAULT_CMD,
+                        help="префикс команды (по умолчанию «sudo -n docker exec gbrain /app/bin/gbrain»); "
                              "к нему добавляются «maintain --safe --json»")
     parser.add_argument("--timeout-s", type=float, default=DEFAULT_TIMEOUT_S,
                         help=f"таймаут команды в секундах (по умолчанию {DEFAULT_TIMEOUT_S:g})")

@@ -1,7 +1,7 @@
 {
   "name": "hw-run-tools",
   "interface": {
-    "displayName": "hw-run Tools"
+    "displayName": "Hollywool hw-run Tools"
   },
   "plugins": [
     {
