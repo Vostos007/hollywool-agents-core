@@ -1,0 +1,8 @@
+#!/usr/bin/env sh
+# GLM-5.3 через zcode (Z.AI Coding Plan), режим без подтверждений.
+# Изолированный ZCODE_DATA_BASE_DIR с явной моделью GLM-5.3 и AGENTS.md из ~/.zcode.
+set -e
+BASE="${ZCODE_GLM_HOME:-$HOME/.zcode-glm}"
+. "$(CDPATH= cd -- "$(dirname "$0")" && pwd)/_zcode_worker_data.sh"
+zcode_worker_prepare "$BASE" "GLM-5.3"
+ZCODE_DATA_BASE_DIR="$BASE" exec zcode --mode yolo "$@"
