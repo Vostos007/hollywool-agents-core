@@ -1,0 +1,17 @@
+test_auth_snapshot_must_match_actual_export (test_build.BuildTests.test_auth_snapshot_must_match_actual_export) ... ok
+test_auth_status_postimage_failure_removes_only_new_export (test_build.BuildTests.test_auth_status_postimage_failure_removes_only_new_export) ... ok
+test_auth_status_tampering_precedes_export (test_build.BuildTests.test_auth_status_tampering_precedes_export) ... ok
+test_containment_postimage_failure_removes_only_new_export (test_build.BuildTests.test_containment_postimage_failure_removes_only_new_export) ... ok
+test_containment_tampering_precedes_export (test_build.BuildTests.test_containment_tampering_precedes_export) ... ok
+test_dependency_and_patch_tampering_precede_export (test_build.BuildTests.test_dependency_and_patch_tampering_precede_export) ... ok
+test_existing_and_source_destinations_are_preserved (test_build.BuildTests.test_existing_and_source_destinations_are_preserved) ... ok
+test_fixture_preimage_failure_removes_only_new_export (test_build.BuildTests.test_fixture_preimage_failure_removes_only_new_export) ... ok
+test_postimage_failure_removes_only_new_export (test_build.BuildTests.test_postimage_failure_removes_only_new_export) ... ok
+test_release_hold_postimage_failure_removes_only_new_export (test_build.BuildTests.test_release_hold_postimage_failure_removes_only_new_export) ... ok
+test_release_hold_tampering_precedes_export (test_build.BuildTests.test_release_hold_tampering_precedes_export) ... ok
+test_whole_export_oracle_and_unchanged_source (test_build.BuildTests.test_whole_export_oracle_and_unchanged_source) ... ok
+
+----------------------------------------------------------------------
+Ran 12 tests in 0.905s
+
+OK

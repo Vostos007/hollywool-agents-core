@@ -1,0 +1,54 @@
+# Черновик списка папок по классам правок для Hollywool-BITRIX.
+# Формат читает orchestration/ci_decision.py (hollywool-agents).
+# Всё не перечисленное (включая файлы в корне) считается рискованным.
+# Каталог целиком ordinary допустим, только если ни один файл в нём не читается
+# кодом, который пишет в магазин, и не задаёт проверки CI или защитные хуки.
+
+# Обычное: документация (без читаемых реестров), тесты, артефакты,
+# безопасные подкаталоги конфигов агентов (сами hooks.json и settings.json
+# остаются рискованными как неперечисленные).
+ordinary .agent/
+ordinary .agents/
+ordinary .claude/agents/
+ordinary .claude/skills/
+ordinary .codex/agents/
+ordinary .codex/skills/
+ordinary .cursor/rules/
+ordinary .cursor/skills/
+ordinary .serena/
+ordinary autoresearch/
+ordinary docs/
+ordinary graphify-out/
+ordinary tests/
+
+# Рискованное: деньги, остатки, клиенты, витрина лояльности, миграции, деплой, CI.
+risky .github/
+risky alembic/
+risky bitrix_adapter/
+risky deploy/
+risky fixtures/
+risky scripts/
+risky src/
+
+# Исключения внутри docs/: проверки, гейты и данные, которые читает код.
+# docs/codex — двадцать validate_*.py, контракты гейтов (PROJECT_GATE_CONTRACT
+# читает test_context_stack_contract), ранбук CI-раннера; docs/engineering —
+# TESTING.md; docs/agents — AGENT_BOOTSTRAP и др. читает тест контрактов;
+# docs/project — project-card проверяется context_smoke; docs/kb — паритетный
+# контракт денежной модели (ledger_invariant_check) и проверки doctor.sh;
+# docs/plans — рискован целиком: deploy/build_activation_manifest.py
+# принимает аргументом --table любой файл, формирует из него campaign_ids
+# манифеста, по которому import_bonusplus_promos включает акции в базе;
+# таблица под другим именем в docs/plans тоже станет входом сборщика,
+# поэтому точечные записи-файлы не закрывают риск; ещё чек-лист дня
+# раскроя читает тест порядка отката; docs/agent-learning — README
+# читает test_pre_action_retrieval; docs/architecture — живое состояние
+# лояльности и продакшн-леджеры, на которые ссылаются чекеры и деплой.
+risky docs/agent-learning/
+risky docs/agents/
+risky docs/architecture/
+risky docs/codex/
+risky docs/engineering/
+risky docs/kb/
+risky docs/plans/
+risky docs/project/

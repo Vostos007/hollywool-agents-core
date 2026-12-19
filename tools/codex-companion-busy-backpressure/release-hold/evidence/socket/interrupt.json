@@ -1,0 +1,229 @@
+{
+  "name": "interrupt",
+  "root": "/tmp/companion-upstream-fixture-4ax9hl9o/tmp/companion-busy-LYUmRd",
+  "broker": {
+    "pid": 5702,
+    "start_ticks": "1378251"
+  },
+  "servers_started": [
+    {
+      "event": "server-start",
+      "pid": 5716,
+      "ppid": 5702,
+      "start_ticks": "1378260",
+      "monotonic_ns": "13782706769820"
+    }
+  ],
+  "servers_exited": [
+    {
+      "event": "server-exit",
+      "pid": 5716,
+      "ppid": 5702,
+      "start_ticks": "1378260",
+      "monotonic_ns": "13783246912533",
+      "code": 0
+    }
+  ],
+  "worker_results": [
+    {
+      "pid": 5725,
+      "ticks": "1378273",
+      "code": 0,
+      "signal": null,
+      "stdout": "{\"result\":{\"status\":1,\"threadId\":\"thr_5716_1\",\"turnId\":\"turn_thr_5716_1\",\"finalMessage\":\"\",\"reasoningSummary\":[],\"turn\":{\"id\":\"turn_thr_5716_1\",\"status\":\"interrupted\",\"items\":[]},\"error\":null,\"stderr\":\"\",\"fileChanges\":[],\"touchedFiles\":[],\"commandExecutions\":[]}}\n",
+      "stderr": ""
+    },
+    {
+      "pid": 5747,
+      "ticks": "1378299",
+      "code": 0,
+      "signal": null,
+      "stdout": "{\"result\":{\"attempted\":true,\"interrupted\":true,\"transport\":\"broker\",\"detail\":\"Interrupted turn_thr_5716_1 on thr_5716_1.\"}}\n",
+      "stderr": ""
+    }
+  ],
+  "owned_identities": [
+    {
+      "role": "broker",
+      "pid": 5702,
+      "start_ticks": "1378251"
+    },
+    {
+      "role": "witness",
+      "pid": 5703,
+      "start_ticks": "1378251"
+    },
+    {
+      "role": "worker",
+      "pid": 5725,
+      "start_ticks": "1378273"
+    },
+    {
+      "role": "worker",
+      "pid": 5747,
+      "start_ticks": "1378299"
+    },
+    {
+      "role": "fake-app-server",
+      "pid": 5716,
+      "start_ticks": "1378260"
+    }
+  ],
+  "witness_preserved_across_broker_teardown": true,
+  "owned_live_after_cleanup": [],
+  "journal": [
+    {
+      "event": "server-start",
+      "pid": 5716,
+      "ppid": 5702,
+      "start_ticks": "1378260",
+      "monotonic_ns": "13782706769820"
+    },
+    {
+      "event": "rpc-request",
+      "pid": 5716,
+      "ppid": 5702,
+      "start_ticks": "1378260",
+      "monotonic_ns": "13782712364469",
+      "request_id": 1,
+      "method": "initialize",
+      "params": {
+        "clientInfo": {
+          "title": "Codex Plugin",
+          "name": "Claude Code",
+          "version": "1.0.6"
+        },
+        "capabilities": {
+          "experimentalApi": false,
+          "requestAttestation": false,
+          "optOutNotificationMethods": [
+            "item/agentMessage/delta",
+            "item/reasoning/summaryTextDelta",
+            "item/reasoning/summaryPartAdded",
+            "item/reasoning/textDelta"
+          ]
+        }
+      }
+    },
+    {
+      "event": "rpc-request",
+      "pid": 5716,
+      "ppid": 5702,
+      "start_ticks": "1378260",
+      "monotonic_ns": "13782981466042",
+      "request_id": 2,
+      "method": "thread/start",
+      "params": {
+        "cwd": "/tmp/companion-upstream-fixture-4ax9hl9o/tmp/companion-busy-LYUmRd/work",
+        "model": null,
+        "approvalPolicy": "never",
+        "sandbox": "read-only",
+        "serviceName": "claude_code_codex_plugin",
+        "ephemeral": false
+      }
+    },
+    {
+      "event": "thread-start",
+      "pid": 5716,
+      "ppid": 5702,
+      "start_ticks": "1378260",
+      "monotonic_ns": "13782981565246",
+      "thread_id": "thr_5716_1"
+    },
+    {
+      "event": "rpc-request",
+      "pid": 5716,
+      "ppid": 5702,
+      "start_ticks": "1378260",
+      "monotonic_ns": "13782983031341",
+      "request_id": 3,
+      "method": "thread/name/set",
+      "params": {
+        "threadId": "thr_5716_1",
+        "name": "Codex Companion Task held"
+      }
+    },
+    {
+      "event": "rpc-request",
+      "pid": 5716,
+      "ppid": 5702,
+      "start_ticks": "1378260",
+      "monotonic_ns": "13782985508552",
+      "request_id": 4,
+      "method": "turn/start",
+      "params": {
+        "threadId": "thr_5716_1",
+        "input": [
+          {
+            "type": "text",
+            "text": "bounded task",
+            "text_elements": []
+          }
+        ],
+        "model": null,
+        "effort": null,
+        "outputSchema": null
+      }
+    },
+    {
+      "event": "turn-start",
+      "pid": 5716,
+      "ppid": 5702,
+      "start_ticks": "1378260",
+      "monotonic_ns": "13782985990362",
+      "thread_id": "thr_5716_1",
+      "turn_id": "turn_thr_5716_1"
+    },
+    {
+      "event": "rpc-request",
+      "pid": 5716,
+      "ppid": 5702,
+      "start_ticks": "1378260",
+      "monotonic_ns": "13783234535914",
+      "request_id": 5,
+      "method": "turn/interrupt",
+      "params": {
+        "threadId": "thr_5716_1",
+        "turnId": "turn_thr_5716_1"
+      }
+    },
+    {
+      "event": "turn-completed",
+      "pid": 5716,
+      "ppid": 5702,
+      "start_ticks": "1378260",
+      "monotonic_ns": "13783234794684",
+      "thread_id": "thr_5716_1",
+      "turn_id": "turn_thr_5716_1",
+      "status": "interrupted"
+    },
+    {
+      "event": "rpc-request",
+      "pid": 5716,
+      "ppid": 5702,
+      "start_ticks": "1378260",
+      "monotonic_ns": "13783237754100",
+      "request_id": 6,
+      "method": "thread/unsubscribe",
+      "params": {
+        "threadId": "thr_5716_1"
+      }
+    },
+    {
+      "event": "unsubscribe",
+      "pid": 5716,
+      "ppid": 5702,
+      "start_ticks": "1378260",
+      "monotonic_ns": "13783237847591",
+      "thread_id": "thr_5716_1"
+    },
+    {
+      "event": "server-exit",
+      "pid": 5716,
+      "ppid": 5702,
+      "start_ticks": "1378260",
+      "monotonic_ns": "13783246912533",
+      "code": 0
+    }
+  ]
+}

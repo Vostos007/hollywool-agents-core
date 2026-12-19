@@ -1,0 +1,11 @@
+test_disappeared_group_is_not_replaced_or_retargeted (test_runner.RunnerTests.test_disappeared_group_is_not_replaced_or_retargeted) ... ok
+test_success_never_signals_or_waits_for_cleanup (test_runner.RunnerTests.test_success_never_signals_or_waits_for_cleanup) ... ok
+test_test_failure_is_preserved_without_signals (test_runner.RunnerTests.test_test_failure_is_preserved_without_signals) ... ok
+test_timeout_kills_remaining_children_before_reaping_leader (test_runner.RunnerTests.test_timeout_kills_remaining_children_before_reaping_leader) ... ok
+test_unconfirmed_cleanup_stays_failure_with_bounded_wait (test_runner.RunnerTests.test_unconfirmed_cleanup_stays_failure_with_bounded_wait) ... ok
+test_unsupported_platform_does_not_spawn (test_runner.RunnerTests.test_unsupported_platform_does_not_spawn) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.006s
+
+OK

@@ -1,0 +1,184 @@
+✖ hung release rejects independent admissions on repeated cycles before upstream (16.801985ms)
+✖ readback, interrupt and explicit cleanup remain usable during release hold (4.411261ms)
+✖ only the final confirmed release reopens admission (2.80301ms)
+✖ exhausted retries retain hold and never grow subscriptions (2804.351524ms)
+✖ malformed acknowledgement cannot reopen admissions (4.905376ms)
+✖ same socket owned continuation and other shared owner survive unrelated debt (4.522027ms)
+✖ an active foreign stream keeps notifications and completion during a cleanup hold (2.805666ms)
+✔ successful repeated release cycles admit subsequent work without debt (3.279945ms)
+✖ debt arising after initial admission is checked again before forwarding (3.108428ms)
+✔ close during explicit release is idempotent and acknowledgement reopens admission (3.212541ms)
+✖ explicit failed unsubscribe restores owner but retains debt until confirmed retry (4.11787ms)
+✖ latest queued generation retains debt after an earlier valid acknowledgement (2.214012ms)
+✖ latest failed queued generation retains debt after an older valid response (2.199147ms)
+✖ request disconnected during admission yield is never forwarded (2.099719ms)
+ℹ tests 14
+ℹ suites 0
+ℹ pass 2
+ℹ fail 12
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2964.021077
+
+✖ failing tests:
+
+test at release-hold.test.mjs:32:1
+✖ hung release rejects independent admissions on repeated cycles before upstream (16.801985ms)
+  AssertionError [ERR_ASSERTION]: Missing expected rejection.
+      at async TestContext.<anonymous> (file:///workspace/companion-release-hold/release-hold.test.mjs:32:348)
+      at async Test.run (node:internal/test_runner/test:1389:7)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: undefined,
+    operator: 'rejects',
+    diff: 'simple'
+  }
+
+test at release-hold.test.mjs:33:1
+✖ readback, interrupt and explicit cleanup remain usable during release hold (4.411261ms)
+  AssertionError [ERR_ASSERTION]: Missing expected rejection.
+      at async TestContext.<anonymous> (file:///workspace/companion-release-hold/release-hold.test.mjs:33:495)
+      at async Test.run (node:internal/test_runner/test:1389:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:960:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: undefined,
+    operator: 'rejects',
+    diff: 'simple'
+  }
+
+test at release-hold.test.mjs:34:1
+✖ only the final confirmed release reopens admission (2.80301ms)
+  AssertionError [ERR_ASSERTION]: Missing expected rejection.
+      at async TestContext.<anonymous> (file:///workspace/companion-release-hold/release-hold.test.mjs:34:255)
+      at async Test.run (node:internal/test_runner/test:1389:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:960:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: undefined,
+    operator: 'rejects',
+    diff: 'simple'
+  }
+
+test at release-hold.test.mjs:35:1
+✖ exhausted retries retain hold and never grow subscriptions (2804.351524ms)
+  AssertionError [ERR_ASSERTION]: Missing expected rejection.
+      at async TestContext.<anonymous> (file:///workspace/companion-release-hold/release-hold.test.mjs:35:217)
+      at async Test.run (node:internal/test_runner/test:1389:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:960:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: undefined,
+    operator: 'rejects',
+    diff: 'simple'
+  }
+
+test at release-hold.test.mjs:36:1
+✖ malformed acknowledgement cannot reopen admissions (4.905376ms)
+  AssertionError [ERR_ASSERTION]: Missing expected rejection.
+      at async TestContext.<anonymous> (file:///workspace/companion-release-hold/release-hold.test.mjs:36:155)
+      at async Test.run (node:internal/test_runner/test:1389:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:960:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: undefined,
+    operator: 'rejects',
+    diff: 'simple'
+  }
+
+test at release-hold.test.mjs:37:1
+✖ same socket owned continuation and other shared owner survive unrelated debt (4.522027ms)
+  AssertionError [ERR_ASSERTION]: Missing expected rejection.
+      at async TestContext.<anonymous> (file:///workspace/companion-release-hold/release-hold.test.mjs:37:350)
+      at async Test.run (node:internal/test_runner/test:1389:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:960:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: undefined,
+    operator: 'rejects',
+    diff: 'simple'
+  }
+
+test at release-hold.test.mjs:38:1
+✖ an active foreign stream keeps notifications and completion during a cleanup hold (2.805666ms)
+  AssertionError [ERR_ASSERTION]: Missing expected rejection.
+      at async TestContext.<anonymous> (file:///workspace/companion-release-hold/release-hold.test.mjs:38:352)
+      at async Test.run (node:internal/test_runner/test:1389:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:960:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: undefined,
+    operator: 'rejects',
+    diff: 'simple'
+  }
+
+test at release-hold.test.mjs:40:1
+✖ debt arising after initial admission is checked again before forwarding (3.108428ms)
+  AssertionError [ERR_ASSERTION]: Missing expected rejection.
+      at async TestContext.<anonymous> (file:///workspace/companion-release-hold/release-hold.test.mjs:40:268)
+      at async Test.run (node:internal/test_runner/test:1389:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:960:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: undefined,
+    operator: 'rejects',
+    diff: 'simple'
+  }
+
+test at release-hold.test.mjs:42:1
+✖ explicit failed unsubscribe restores owner but retains debt until confirmed retry (4.11787ms)
+  AssertionError [ERR_ASSERTION]: Missing expected rejection.
+      at async TestContext.<anonymous> (file:///workspace/companion-release-hold/release-hold.test.mjs:42:372)
+      at async Test.run (node:internal/test_runner/test:1389:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:960:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: undefined,
+    operator: 'rejects',
+    diff: 'simple'
+  }
+
+test at release-hold.test.mjs:43:1
+✖ latest queued generation retains debt after an earlier valid acknowledgement (2.214012ms)
+  AssertionError [ERR_ASSERTION]: Missing expected rejection.
+      at async TestContext.<anonymous> (file:///workspace/companion-release-hold/release-hold.test.mjs:43:245)
+      at async Test.run (node:internal/test_runner/test:1389:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:960:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: undefined,
+    operator: 'rejects',
+    diff: 'simple'
+  }
+
+test at release-hold.test.mjs:44:1
+✖ latest failed queued generation retains debt after an older valid response (2.199147ms)
+  AssertionError [ERR_ASSERTION]: Missing expected rejection.
+      at async TestContext.<anonymous> (file:///workspace/companion-release-hold/release-hold.test.mjs:44:291)
+      at async Test.run (node:internal/test_runner/test:1389:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:960:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: undefined,
+    operator: 'rejects',
+    diff: 'simple'
+  }
+
+test at release-hold.test.mjs:45:1
+✖ request disconnected during admission yield is never forwarded (2.099719ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  
+  true !== false
+  
+      at TestContext.<anonymous> (file:///workspace/companion-release-hold/release-hold.test.mjs:45:217)
+      at async Test.run (node:internal/test_runner/test:1389:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:960:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: true,
+    expected: false,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }

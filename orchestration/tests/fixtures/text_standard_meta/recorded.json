@@ -1,0 +1,1452 @@
+{
+ "receipt": {
+  "cost_usd": 0.001292,
+  "input_tokens": 30760,
+  "requests": 30,
+  "skipped_cards": [],
+  "kind": "catalog_text_standard_meta_v1",
+  "questions_sha256": "112ce044155e46980b94ae1852a834268510efcc800b1ca11cc6d2bf5c10cb98"
+ },
+ "records": [
+  {
+   "qid": "111-0018764-000000#meta",
+   "card": "111-0018764-000000",
+   "answer": {
+    "meta_fit": {
+     "type": "score",
+     "score": 2.57,
+     "confidence": 0.57,
+     "legend": {
+      "0": "0 - contradicts: a fact or number in the meta description conflicts with the product card text",
+      "1": "1 - off: the meta description describes a different product, use, or audience than the card text",
+      "2": "2 - vague fit: nothing contradicts and the product matches, but the meta description is generic or boilerplate and omits the card's key facts and numbers",
+      "3": "3 - exact fit: every fact and number stated in the meta description matches the card text"
+     },
+     "probabilities": {
+      "0": 0.0,
+      "1": 0.0,
+      "2": 0.41,
+      "3": 0.59
+     }
+    },
+    "title_fit": {
+     "type": "score",
+     "score": 2.6,
+     "confidence": 0.6,
+     "legend": {
+      "0": "0 - contradicts: the title states a fact or number that conflicts with the product card text",
+      "1": "1 - off: the title names a different product, type, or brand than the card text",
+      "2": "2 - vague fit: no contradiction and the product matches, but the title omits or blurs key facts of the card text",
+      "3": "3 - exact fit: every fact and number in the title matches the card text"
+     },
+     "probabilities": {
+      "0": 0.02,
+      "1": 0.02,
+      "2": 0.3,
+      "3": 0.66
+     }
+    },
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.82
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 1132
+   }
+  },
+  {
+   "qid": "111-0019373-000000#meta",
+   "card": "111-0019373-000000",
+   "answer": {
+    "meta_fit": {
+     "type": "score",
+     "score": 2.88,
+     "confidence": 0.88,
+     "legend": {
+      "0": "0 - contradicts: a fact or number in the meta description conflicts with the product card text",
+      "1": "1 - off: the meta description describes a different product, use, or audience than the card text",
+      "2": "2 - vague fit: nothing contradicts and the product matches, but the meta description is generic or boilerplate and omits the card's key facts and numbers",
+      "3": "3 - exact fit: every fact and number stated in the meta description matches the card text"
+     },
+     "probabilities": {
+      "0": 0.0,
+      "1": 0.0,
+      "2": 0.11,
+      "3": 0.89
+     }
+    },
+    "title_fit": {
+     "type": "score",
+     "score": 2.72,
+     "confidence": 0.72,
+     "legend": {
+      "0": "0 - contradicts: the title states a fact or number that conflicts with the product card text",
+      "1": "1 - off: the title names a different product, type, or brand than the card text",
+      "2": "2 - vague fit: no contradiction and the product matches, but the title omits or blurs key facts of the card text",
+      "3": "3 - exact fit: every fact and number in the title matches the card text"
+     },
+     "probabilities": {
+      "0": 0.0,
+      "1": 0.01,
+      "2": 0.25,
+      "3": 0.74
+     }
+    },
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.51
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 907
+   }
+  },
+  {
+   "qid": "166-0593373-000000#meta",
+   "card": "166-0593373-000000",
+   "answer": {
+    "meta_fit": {
+     "type": "score",
+     "score": 2.56,
+     "confidence": 0.56,
+     "legend": {
+      "0": "0 - contradicts: a fact or number in the meta description conflicts with the product card text",
+      "1": "1 - off: the meta description describes a different product, use, or audience than the card text",
+      "2": "2 - vague fit: nothing contradicts and the product matches, but the meta description is generic or boilerplate and omits the card's key facts and numbers",
+      "3": "3 - exact fit: every fact and number stated in the meta description matches the card text"
+     },
+     "probabilities": {
+      "0": 0.0,
+      "1": 0.01,
+      "2": 0.42,
+      "3": 0.57
+     }
+    },
+    "title_fit": {
+     "type": "score",
+     "score": 2.64,
+     "confidence": 0.64,
+     "legend": {
+      "0": "0 - contradicts: the title states a fact or number that conflicts with the product card text",
+      "1": "1 - off: the title names a different product, type, or brand than the card text",
+      "2": "2 - vague fit: no contradiction and the product matches, but the title omits or blurs key facts of the card text",
+      "3": "3 - exact fit: every fact and number in the title matches the card text"
+     },
+     "probabilities": {
+      "0": 0.01,
+      "1": 0.02,
+      "2": 0.31,
+      "3": 0.66
+     }
+    },
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.73
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 1019
+   }
+  },
+  {
+   "qid": "166-0593483-000000#meta",
+   "card": "166-0593483-000000",
+   "answer": {
+    "meta_fit": {
+     "type": "score",
+     "score": 2.57,
+     "confidence": 0.57,
+     "legend": {
+      "0": "0 - contradicts: a fact or number in the meta description conflicts with the product card text",
+      "1": "1 - off: the meta description describes a different product, use, or audience than the card text",
+      "2": "2 - vague fit: nothing contradicts and the product matches, but the meta description is generic or boilerplate and omits the card's key facts and numbers",
+      "3": "3 - exact fit: every fact and number stated in the meta description matches the card text"
+     },
+     "probabilities": {
+      "0": 0.0,
+      "1": 0.01,
+      "2": 0.41,
+      "3": 0.58
+     }
+    },
+    "title_fit": {
+     "type": "score",
+     "score": 2.4,
+     "confidence": 0.4,
+     "legend": {
+      "0": "0 - contradicts: the title states a fact or number that conflicts with the product card text",
+      "1": "1 - off: the title names a different product, type, or brand than the card text",
+      "2": "2 - vague fit: no contradiction and the product matches, but the title omits or blurs key facts of the card text",
+      "3": "3 - exact fit: every fact and number in the title matches the card text"
+     },
+     "probabilities": {
+      "0": 0.02,
+      "1": 0.1,
+      "2": 0.36,
+      "3": 0.52
+     }
+    },
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.74
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 922
+   }
+  },
+  {
+   "qid": "166-0593638-000000#meta",
+   "card": "166-0593638-000000",
+   "answer": {
+    "meta_fit": {
+     "type": "score",
+     "score": 2.68,
+     "confidence": 0.68,
+     "legend": {
+      "0": "0 - contradicts: a fact or number in the meta description conflicts with the product card text",
+      "1": "1 - off: the meta description describes a different product, use, or audience than the card text",
+      "2": "2 - vague fit: nothing contradicts and the product matches, but the meta description is generic or boilerplate and omits the card's key facts and numbers",
+      "3": "3 - exact fit: every fact and number stated in the meta description matches the card text"
+     },
+     "probabilities": {
+      "0": 0.01,
+      "1": 0.02,
+      "2": 0.27,
+      "3": 0.7
+     }
+    },
+    "title_fit": {
+     "type": "score",
+     "score": 1.97,
+     "confidence": 0.51,
+     "legend": {
+      "0": "0 - contradicts: the title states a fact or number that conflicts with the product card text",
+      "1": "1 - off: the title names a different product, type, or brand than the card text",
+      "2": "2 - vague fit: no contradiction and the product matches, but the title omits or blurs key facts of the card text",
+      "3": "3 - exact fit: every fact and number in the title matches the card text"
+     },
+     "probabilities": {
+      "0": 0.11,
+      "1": 0.04,
+      "2": 0.62,
+      "3": 0.23
+     }
+    },
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.83
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 1035
+   }
+  },
+  {
+   "qid": "191-0001176-002650#meta",
+   "card": "191-0001176-002650",
+   "answer": {
+    "meta_fit": {
+     "type": "score",
+     "score": 2.91,
+     "confidence": 0.91,
+     "legend": {
+      "0": "0 - contradicts: a fact or number in the meta description conflicts with the product card text",
+      "1": "1 - off: the meta description describes a different product, use, or audience than the card text",
+      "2": "2 - vague fit: nothing contradicts and the product matches, but the meta description is generic or boilerplate and omits the card's key facts and numbers",
+      "3": "3 - exact fit: every fact and number stated in the meta description matches the card text"
+     },
+     "probabilities": {
+      "0": 0.01,
+      "1": 0.01,
+      "2": 0.05,
+      "3": 0.9299999999999999
+     }
+    },
+    "title_fit": {
+     "type": "score",
+     "score": 2.84,
+     "confidence": 0.84,
+     "legend": {
+      "0": "0 - contradicts: the title states a fact or number that conflicts with the product card text",
+      "1": "1 - off: the title names a different product, type, or brand than the card text",
+      "2": "2 - vague fit: no contradiction and the product matches, but the title omits or blurs key facts of the card text",
+      "3": "3 - exact fit: every fact and number in the title matches the card text"
+     },
+     "probabilities": {
+      "0": 0.01,
+      "1": 0.01,
+      "2": 0.11,
+      "3": 0.87
+     }
+    },
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.75
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 1106
+   }
+  },
+  {
+   "qid": "199-0100001-000023#meta",
+   "card": "199-0100001-000023",
+   "answer": {
+    "meta_fit": {
+     "type": "score",
+     "score": 2.91,
+     "confidence": 0.91,
+     "legend": {
+      "0": "0 - contradicts: a fact or number in the meta description conflicts with the product card text",
+      "1": "1 - off: the meta description describes a different product, use, or audience than the card text",
+      "2": "2 - vague fit: nothing contradicts and the product matches, but the meta description is generic or boilerplate and omits the card's key facts and numbers",
+      "3": "3 - exact fit: every fact and number stated in the meta description matches the card text"
+     },
+     "probabilities": {
+      "0": 0.01,
+      "1": 0.01,
+      "2": 0.05,
+      "3": 0.9299999999999999
+     }
+    },
+    "title_fit": {
+     "type": "score",
+     "score": 2.85,
+     "confidence": 0.85,
+     "legend": {
+      "0": "0 - contradicts: the title states a fact or number that conflicts with the product card text",
+      "1": "1 - off: the title names a different product, type, or brand than the card text",
+      "2": "2 - vague fit: no contradiction and the product matches, but the title omits or blurs key facts of the card text",
+      "3": "3 - exact fit: every fact and number in the title matches the card text"
+     },
+     "probabilities": {
+      "0": 0.01,
+      "1": 0.02,
+      "2": 0.09,
+      "3": 0.88
+     }
+    },
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.8
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 1089
+   }
+  },
+  {
+   "qid": "HW-ADDI-09777B-gs2307#meta",
+   "card": "HW-ADDI-09777B-gs2307",
+   "answer": {
+    "meta_fit": {
+     "type": "score",
+     "score": 2.95,
+     "confidence": 0.95,
+     "legend": {
+      "0": "0 - contradicts: a fact or number in the meta description conflicts with the product card text",
+      "1": "1 - off: the meta description describes a different product, use, or audience than the card text",
+      "2": "2 - vague fit: nothing contradicts and the product matches, but the meta description is generic or boilerplate and omits the card's key facts and numbers",
+      "3": "3 - exact fit: every fact and number stated in the meta description matches the card text"
+     },
+     "probabilities": {
+      "0": 0.01,
+      "1": 0.01,
+      "2": 0.02,
+      "3": 0.96
+     }
+    },
+    "title_fit": {
+     "type": "score",
+     "score": 2.14,
+     "confidence": 0.8,
+     "legend": {
+      "0": "0 - contradicts: the title states a fact or number that conflicts with the product card text",
+      "1": "1 - off: the title names a different product, type, or brand than the card text",
+      "2": "2 - vague fit: no contradiction and the product matches, but the title omits or blurs key facts of the card text",
+      "3": "3 - exact fit: every fact and number in the title matches the card text"
+     },
+     "probabilities": {
+      "0": 0.0,
+      "1": 0.02,
+      "2": 0.81,
+      "3": 0.17
+     }
+    },
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.92
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 1003
+   }
+  },
+  {
+   "qid": "HW-ADDI-09777B-gs2657#meta",
+   "card": "HW-ADDI-09777B-gs2657",
+   "answer": {
+    "meta_fit": {
+     "type": "score",
+     "score": 2.46,
+     "confidence": 0.51,
+     "legend": {
+      "0": "0 - contradicts: a fact or number in the meta description conflicts with the product card text",
+      "1": "1 - off: the meta description describes a different product, use, or audience than the card text",
+      "2": "2 - vague fit: nothing contradicts and the product matches, but the meta description is generic or boilerplate and omits the card's key facts and numbers",
+      "3": "3 - exact fit: every fact and number stated in the meta description matches the card text"
+     },
+     "probabilities": {
+      "0": 0.0,
+      "1": 0.01,
+      "2": 0.51,
+      "3": 0.48
+     }
+    },
+    "title_fit": {
+     "type": "score",
+     "score": 2.8,
+     "confidence": 0.8,
+     "legend": {
+      "0": "0 - contradicts: the title states a fact or number that conflicts with the product card text",
+      "1": "1 - off: the title names a different product, type, or brand than the card text",
+      "2": "2 - vague fit: no contradiction and the product matches, but the title omits or blurs key facts of the card text",
+      "3": "3 - exact fit: every fact and number in the title matches the card text"
+     },
+     "probabilities": {
+      "0": 0.01,
+      "1": 0.01,
+      "2": 0.16,
+      "3": 0.82
+     }
+    },
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.88
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 1116
+   }
+  },
+  {
+   "qid": "HW-ADDI-C365D9-101-0089600-000000#meta",
+   "card": "HW-ADDI-C365D9-101-0089600-000000",
+   "answer": {
+    "meta_fit": {
+     "type": "score",
+     "score": 2.51,
+     "confidence": 0.51,
+     "legend": {
+      "0": "0 - contradicts: a fact or number in the meta description conflicts with the product card text",
+      "1": "1 - off: the meta description describes a different product, use, or audience than the card text",
+      "2": "2 - vague fit: nothing contradicts and the product matches, but the meta description is generic or boilerplate and omits the card's key facts and numbers",
+      "3": "3 - exact fit: every fact and number stated in the meta description matches the card text"
+     },
+     "probabilities": {
+      "0": 0.0,
+      "1": 0.01,
+      "2": 0.47,
+      "3": 0.52
+     }
+    },
+    "title_fit": {
+     "type": "score",
+     "score": 2.79,
+     "confidence": 0.79,
+     "legend": {
+      "0": "0 - contradicts: the title states a fact or number that conflicts with the product card text",
+      "1": "1 - off: the title names a different product, type, or brand than the card text",
+      "2": "2 - vague fit: no contradiction and the product matches, but the title omits or blurs key facts of the card text",
+      "3": "3 - exact fit: every fact and number in the title matches the card text"
+     },
+     "probabilities": {
+      "0": 0.01,
+      "1": 0.01,
+      "2": 0.15,
+      "3": 0.83
+     }
+    },
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.78
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 1012
+   }
+  },
+  {
+   "qid": "HW-ADDI-gs560202#meta",
+   "card": "HW-ADDI-gs560202",
+   "answer": {
+    "meta_fit": {
+     "type": "score",
+     "score": 2.91,
+     "confidence": 0.91,
+     "legend": {
+      "0": "0 - contradicts: a fact or number in the meta description conflicts with the product card text",
+      "1": "1 - off: the meta description describes a different product, use, or audience than the card text",
+      "2": "2 - vague fit: nothing contradicts and the product matches, but the meta description is generic or boilerplate and omits the card's key facts and numbers",
+      "3": "3 - exact fit: every fact and number stated in the meta description matches the card text"
+     },
+     "probabilities": {
+      "0": 0.01,
+      "1": 0.01,
+      "2": 0.06,
+      "3": 0.92
+     }
+    },
+    "title_fit": {
+     "type": "score",
+     "score": 2.19,
+     "confidence": 0.75,
+     "legend": {
+      "0": "0 - contradicts: the title states a fact or number that conflicts with the product card text",
+      "1": "1 - off: the title names a different product, type, or brand than the card text",
+      "2": "2 - vague fit: no contradiction and the product matches, but the title omits or blurs key facts of the card text",
+      "3": "3 - exact fit: every fact and number in the title matches the card text"
+     },
+     "probabilities": {
+      "0": 0.01,
+      "1": 0.02,
+      "2": 0.75,
+      "3": 0.22
+     }
+    },
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.71
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 1191
+   }
+  },
+  {
+   "qid": "HW-ADDI-gs560202-long#meta",
+   "card": "HW-ADDI-gs560202-long",
+   "answer": {
+    "meta_fit": {
+     "type": "score",
+     "score": 2.84,
+     "confidence": 0.84,
+     "legend": {
+      "0": "0 - contradicts: a fact or number in the meta description conflicts with the product card text",
+      "1": "1 - off: the meta description describes a different product, use, or audience than the card text",
+      "2": "2 - vague fit: nothing contradicts and the product matches, but the meta description is generic or boilerplate and omits the card's key facts and numbers",
+      "3": "3 - exact fit: every fact and number stated in the meta description matches the card text"
+     },
+     "probabilities": {
+      "0": 0.0,
+      "1": 0.01,
+      "2": 0.14,
+      "3": 0.85
+     }
+    },
+    "title_fit": {
+     "type": "score",
+     "score": 2.33,
+     "confidence": 0.61,
+     "legend": {
+      "0": "0 - contradicts: the title states a fact or number that conflicts with the product card text",
+      "1": "1 - off: the title names a different product, type, or brand than the card text",
+      "2": "2 - vague fit: no contradiction and the product matches, but the title omits or blurs key facts of the card text",
+      "3": "3 - exact fit: every fact and number in the title matches the card text"
+     },
+     "probabilities": {
+      "0": 0.01,
+      "1": 0.02,
+      "2": 0.61,
+      "3": 0.36
+     }
+    },
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.75
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 1227
+   }
+  },
+  {
+   "qid": "HW-AMANO-warmi-journeys-alpakawolle#meta",
+   "card": "HW-AMANO-warmi-journeys-alpakawolle",
+   "answer": {
+    "meta_fit": {
+     "type": "score",
+     "score": 2.95,
+     "confidence": 0.95,
+     "legend": {
+      "0": "0 - contradicts: a fact or number in the meta description conflicts with the product card text",
+      "1": "1 - off: the meta description describes a different product, use, or audience than the card text",
+      "2": "2 - vague fit: nothing contradicts and the product matches, but the meta description is generic or boilerplate and omits the card's key facts and numbers",
+      "3": "3 - exact fit: every fact and number stated in the meta description matches the card text"
+     },
+     "probabilities": {
+      "0": 0.0,
+      "1": 0.01,
+      "2": 0.03,
+      "3": 0.96
+     }
+    },
+    "title_fit": {
+     "type": "score",
+     "score": 2.14,
+     "confidence": 0.8,
+     "legend": {
+      "0": "0 - contradicts: the title states a fact or number that conflicts with the product card text",
+      "1": "1 - off: the title names a different product, type, or brand than the card text",
+      "2": "2 - vague fit: no contradiction and the product matches, but the title omits or blurs key facts of the card text",
+      "3": "3 - exact fit: every fact and number in the title matches the card text"
+     },
+     "probabilities": {
+      "0": 0.01,
+      "1": 0.01,
+      "2": 0.81,
+      "3": 0.17
+     }
+    },
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.83
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 944
+   }
+  },
+  {
+   "qid": "HW-AUTOCRAFTSHUBPRYM-136-0612730-000000#meta",
+   "card": "HW-AUTOCRAFTSHUBPRYM-136-0612730-000000",
+   "answer": {
+    "meta_fit": {
+     "type": "score",
+     "score": 2.93,
+     "confidence": 0.93,
+     "legend": {
+      "0": "0 - contradicts: a fact or number in the meta description conflicts with the product card text",
+      "1": "1 - off: the meta description describes a different product, use, or audience than the card text",
+      "2": "2 - vague fit: nothing contradicts and the product matches, but the meta description is generic or boilerplate and omits the card's key facts and numbers",
+      "3": "3 - exact fit: every fact and number stated in the meta description matches the card text"
+     },
+     "probabilities": {
+      "0": 0.0,
+      "1": 0.0,
+      "2": 0.05,
+      "3": 0.95
+     }
+    },
+    "title_fit": {
+     "type": "score",
+     "score": 2.73,
+     "confidence": 0.73,
+     "legend": {
+      "0": "0 - contradicts: the title states a fact or number that conflicts with the product card text",
+      "1": "1 - off: the title names a different product, type, or brand than the card text",
+      "2": "2 - vague fit: no contradiction and the product matches, but the title omits or blurs key facts of the card text",
+      "3": "3 - exact fit: every fact and number in the title matches the card text"
+     },
+     "probabilities": {
+      "0": 0.0,
+      "1": 0.01,
+      "2": 0.24,
+      "3": 0.75
+     }
+    },
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.77
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 980
+   }
+  },
+  {
+   "qid": "HW-AUTOCRAFTSHUBPRYM-rundstricknadelmappe-ww#meta",
+   "card": "HW-AUTOCRAFTSHUBPRYM-rundstricknadelmappe-ww",
+   "answer": {
+    "meta_fit": {
+     "type": "score",
+     "score": 2.58,
+     "confidence": 0.58,
+     "legend": {
+      "0": "0 - contradicts: a fact or number in the meta description conflicts with the product card text",
+      "1": "1 - off: the meta description describes a different product, use, or audience than the card text",
+      "2": "2 - vague fit: nothing contradicts and the product matches, but the meta description is generic or boilerplate and omits the card's key facts and numbers",
+      "3": "3 - exact fit: every fact and number stated in the meta description matches the card text"
+     },
+     "probabilities": {
+      "0": 0.12,
+      "1": 0.01,
+      "2": 0.05,
+      "3": 0.82
+     }
+    },
+    "title_fit": {
+     "type": "score",
+     "score": 1.87,
+     "confidence": 0.44,
+     "legend": {
+      "0": "0 - contradicts: the title states a fact or number that conflicts with the product card text",
+      "1": "1 - off: the title names a different product, type, or brand than the card text",
+      "2": "2 - vague fit: no contradiction and the product matches, but the title omits or blurs key facts of the card text",
+      "3": "3 - exact fit: every fact and number in the title matches the card text"
+     },
+     "probabilities": {
+      "0": 0.16,
+      "1": 0.02,
+      "2": 0.6,
+      "3": 0.22
+     }
+    },
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.55
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 1041
+   }
+  },
+  {
+   "qid": "HW-AUTOCRAFTSHUBPRYM-ww610714#meta",
+   "card": "HW-AUTOCRAFTSHUBPRYM-ww610714",
+   "answer": {
+    "meta_fit": {
+     "type": "score",
+     "score": 2.91,
+     "confidence": 0.91,
+     "legend": {
+      "0": "0 - contradicts: a fact or number in the meta description conflicts with the product card text",
+      "1": "1 - off: the meta description describes a different product, use, or audience than the card text",
+      "2": "2 - vague fit: nothing contradicts and the product matches, but the meta description is generic or boilerplate and omits the card's key facts and numbers",
+      "3": "3 - exact fit: every fact and number stated in the meta description matches the card text"
+     },
+     "probabilities": {
+      "0": 0.0,
+      "1": 0.0,
+      "2": 0.08,
+      "3": 0.92
+     }
+    },
+    "title_fit": {
+     "type": "score",
+     "score": 2.89,
+     "confidence": 0.89,
+     "legend": {
+      "0": "0 - contradicts: the title states a fact or number that conflicts with the product card text",
+      "1": "1 - off: the title names a different product, type, or brand than the card text",
+      "2": "2 - vague fit: no contradiction and the product matches, but the title omits or blurs key facts of the card text",
+      "3": "3 - exact fit: every fact and number in the title matches the card text"
+     },
+     "probabilities": {
+      "0": 0.0,
+      "1": 0.01,
+      "2": 0.08,
+      "3": 0.91
+     }
+    },
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.79
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 965
+   }
+  },
+  {
+   "qid": "HW-AUTOCRAFTSHUBPRYM-ww61513#meta",
+   "card": "HW-AUTOCRAFTSHUBPRYM-ww61513",
+   "answer": {
+    "meta_fit": {
+     "type": "score",
+     "score": 2.91,
+     "confidence": 0.91,
+     "legend": {
+      "0": "0 - contradicts: a fact or number in the meta description conflicts with the product card text",
+      "1": "1 - off: the meta description describes a different product, use, or audience than the card text",
+      "2": "2 - vague fit: nothing contradicts and the product matches, but the meta description is generic or boilerplate and omits the card's key facts and numbers",
+      "3": "3 - exact fit: every fact and number stated in the meta description matches the card text"
+     },
+     "probabilities": {
+      "0": 0.0,
+      "1": 0.01,
+      "2": 0.06,
+      "3": 0.93
+     }
+    },
+    "title_fit": {
+     "type": "score",
+     "score": 2.14,
+     "confidence": 0.82,
+     "legend": {
+      "0": "0 - contradicts: the title states a fact or number that conflicts with the product card text",
+      "1": "1 - off: the title names a different product, type, or brand than the card text",
+      "2": "2 - vague fit: no contradiction and the product matches, but the title omits or blurs key facts of the card text",
+      "3": "3 - exact fit: every fact and number in the title matches the card text"
+     },
+     "probabilities": {
+      "0": 0.0,
+      "1": 0.01,
+      "2": 0.83,
+      "3": 0.16
+     }
+    },
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.88
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 1001
+   }
+  },
+  {
+   "qid": "HW-AUTOHABERDASHERYNOTIONSKLEIBER-116-0021003-000000#meta",
+   "card": "HW-AUTOHABERDASHERYNOTIONSKLEIBER-116-0021003-000000",
+   "answer": {
+    "meta_fit": {
+     "type": "score",
+     "score": 2.91,
+     "confidence": 0.91,
+     "legend": {
+      "0": "0 - contradicts: a fact or number in the meta description conflicts with the product card text",
+      "1": "1 - off: the meta description describes a different product, use, or audience than the card text",
+      "2": "2 - vague fit: nothing contradicts and the product matches, but the meta description is generic or boilerplate and omits the card's key facts and numbers",
+      "3": "3 - exact fit: every fact and number stated in the meta description matches the card text"
+     },
+     "probabilities": {
+      "0": 0.0,
+      "1": 0.0,
+      "2": 0.08,
+      "3": 0.92
+     }
+    },
+    "title_fit": {
+     "type": "score",
+     "score": 2.09,
+     "confidence": 0.86,
+     "legend": {
+      "0": "0 - contradicts: the title states a fact or number that conflicts with the product card text",
+      "1": "1 - off: the title names a different product, type, or brand than the card text",
+      "2": "2 - vague fit: no contradiction and the product matches, but the title omits or blurs key facts of the card text",
+      "3": "3 - exact fit: every fact and number in the title matches the card text"
+     },
+     "probabilities": {
+      "0": 0.0,
+      "1": 0.01,
+      "2": 0.88,
+      "3": 0.11
+     }
+    },
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.86
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 940
+   }
+  },
+  {
+   "qid": "HW-AUTOHABERDASHERYNOTIONSKLEIBER-116-0092015-000000#meta",
+   "card": "HW-AUTOHABERDASHERYNOTIONSKLEIBER-116-0092015-000000",
+   "answer": {
+    "meta_fit": {
+     "type": "score",
+     "score": 2.6,
+     "confidence": 0.6,
+     "legend": {
+      "0": "0 - contradicts: a fact or number in the meta description conflicts with the product card text",
+      "1": "1 - off: the meta description describes a different product, use, or audience than the card text",
+      "2": "2 - vague fit: nothing contradicts and the product matches, but the meta description is generic or boilerplate and omits the card's key facts and numbers",
+      "3": "3 - exact fit: every fact and number stated in the meta description matches the card text"
+     },
+     "probabilities": {
+      "0": 0.0,
+      "1": 0.02,
+      "2": 0.36,
+      "3": 0.62
+     }
+    },
+    "title_fit": {
+     "type": "score",
+     "score": 2.77,
+     "confidence": 0.77,
+     "legend": {
+      "0": "0 - contradicts: the title states a fact or number that conflicts with the product card text",
+      "1": "1 - off: the title names a different product, type, or brand than the card text",
+      "2": "2 - vague fit: no contradiction and the product matches, but the title omits or blurs key facts of the card text",
+      "3": "3 - exact fit: every fact and number in the title matches the card text"
+     },
+     "probabilities": {
+      "0": 0.0,
+      "1": 0.01,
+      "2": 0.21,
+      "3": 0.78
+     }
+    },
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.89
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 1007
+   }
+  },
+  {
+   "qid": "HW-AUTOHABERDASHERYNOTIONSKLEIBER-haekel-litze-kl#meta",
+   "card": "HW-AUTOHABERDASHERYNOTIONSKLEIBER-haekel-litze-kl",
+   "answer": {
+    "meta_fit": {
+     "type": "score",
+     "score": 2.94,
+     "confidence": 0.94,
+     "legend": {
+      "0": "0 - contradicts: a fact or number in the meta description conflicts with the product card text",
+      "1": "1 - off: the meta description describes a different product, use, or audience than the card text",
+      "2": "2 - vague fit: nothing contradicts and the product matches, but the meta description is generic or boilerplate and omits the card's key facts and numbers",
+      "3": "3 - exact fit: every fact and number stated in the meta description matches the card text"
+     },
+     "probabilities": {
+      "0": 0.01,
+      "1": 0.01,
+      "2": 0.02,
+      "3": 0.96
+     }
+    },
+    "title_fit": {
+     "type": "score",
+     "score": 2.17,
+     "confidence": 0.79,
+     "legend": {
+      "0": "0 - contradicts: the title states a fact or number that conflicts with the product card text",
+      "1": "1 - off: the title names a different product, type, or brand than the card text",
+      "2": "2 - vague fit: no contradiction and the product matches, but the title omits or blurs key facts of the card text",
+      "3": "3 - exact fit: every fact and number in the title matches the card text"
+     },
+     "probabilities": {
+      "0": 0.0,
+      "1": 0.02,
+      "2": 0.79,
+      "3": 0.19
+     }
+    },
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.77
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 1033
+   }
+  },
+  {
+   "qid": "HW-AUTOHABERDASHERYNOTIONSKLEIBER-kl877#meta",
+   "card": "HW-AUTOHABERDASHERYNOTIONSKLEIBER-kl877",
+   "answer": {
+    "meta_fit": {
+     "type": "score",
+     "score": 2.76,
+     "confidence": 0.76,
+     "legend": {
+      "0": "0 - contradicts: a fact or number in the meta description conflicts with the product card text",
+      "1": "1 - off: the meta description describes a different product, use, or audience than the card text",
+      "2": "2 - vague fit: nothing contradicts and the product matches, but the meta description is generic or boilerplate and omits the card's key facts and numbers",
+      "3": "3 - exact fit: every fact and number stated in the meta description matches the card text"
+     },
+     "probabilities": {
+      "0": 0.02,
+      "1": 0.01,
+      "2": 0.16,
+      "3": 0.81
+     }
+    },
+    "title_fit": {
+     "type": "score",
+     "score": 2.31,
+     "confidence": 0.6,
+     "legend": {
+      "0": "0 - contradicts: the title states a fact or number that conflicts with the product card text",
+      "1": "1 - off: the title names a different product, type, or brand than the card text",
+      "2": "2 - vague fit: no contradiction and the product matches, but the title omits or blurs key facts of the card text",
+      "3": "3 - exact fit: every fact and number in the title matches the card text"
+     },
+     "probabilities": {
+      "0": 0.01,
+      "1": 0.02,
+      "2": 0.61,
+      "3": 0.36
+     }
+    },
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.89
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 1116
+   }
+  },
+  {
+   "qid": "HW-AUTOHABERDASHERYNOTIONSKLEIBER-saughaken-kl#meta",
+   "card": "HW-AUTOHABERDASHERYNOTIONSKLEIBER-saughaken-kl",
+   "answer": {
+    "meta_fit": {
+     "type": "score",
+     "score": 2.96,
+     "confidence": 0.96,
+     "legend": {
+      "0": "0 - contradicts: a fact or number in the meta description conflicts with the product card text",
+      "1": "1 - off: the meta description describes a different product, use, or audience than the card text",
+      "2": "2 - vague fit: nothing contradicts and the product matches, but the meta description is generic or boilerplate and omits the card's key facts and numbers",
+      "3": "3 - exact fit: every fact and number stated in the meta description matches the card text"
+     },
+     "probabilities": {
+      "0": 0.0,
+      "1": 0.0,
+      "2": 0.02,
+      "3": 0.98
+     }
+    },
+    "title_fit": {
+     "type": "score",
+     "score": 2.11,
+     "confidence": 0.86,
+     "legend": {
+      "0": "0 - contradicts: the title states a fact or number that conflicts with the product card text",
+      "1": "1 - off: the title names a different product, type, or brand than the card text",
+      "2": "2 - vague fit: no contradiction and the product matches, but the title omits or blurs key facts of the card text",
+      "3": "3 - exact fit: every fact and number in the title matches the card text"
+     },
+     "probabilities": {
+      "0": 0.0,
+      "1": 0.01,
+      "2": 0.86,
+      "3": 0.13
+     }
+    },
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.9
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 992
+   }
+  },
+  {
+   "qid": "HW-AUTOHABERDASHERYNOTIONSKLEIBER-wandhaken-kl#meta",
+   "card": "HW-AUTOHABERDASHERYNOTIONSKLEIBER-wandhaken-kl",
+   "answer": {
+    "meta_fit": {
+     "type": "score",
+     "score": 2.94,
+     "confidence": 0.94,
+     "legend": {
+      "0": "0 - contradicts: a fact or number in the meta description conflicts with the product card text",
+      "1": "1 - off: the meta description describes a different product, use, or audience than the card text",
+      "2": "2 - vague fit: nothing contradicts and the product matches, but the meta description is generic or boilerplate and omits the card's key facts and numbers",
+      "3": "3 - exact fit: every fact and number stated in the meta description matches the card text"
+     },
+     "probabilities": {
+      "0": 0.01,
+      "1": 0.01,
+      "2": 0.02,
+      "3": 0.96
+     }
+    },
+    "title_fit": {
+     "type": "score",
+     "score": 2.2,
+     "confidence": 0.76,
+     "legend": {
+      "0": "0 - contradicts: the title states a fact or number that conflicts with the product card text",
+      "1": "1 - off: the title names a different product, type, or brand than the card text",
+      "2": "2 - vague fit: no contradiction and the product matches, but the title omits or blurs key facts of the card text",
+      "3": "3 - exact fit: every fact and number in the title matches the card text"
+     },
+     "probabilities": {
+      "0": 0.0,
+      "1": 0.01,
+      "2": 0.77,
+      "3": 0.22
+     }
+    },
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.92
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 1067
+   }
+  },
+  {
+   "qid": "HW-AUTOHABERDASHERYNOTIONSOPTI-ma1793515#meta",
+   "card": "HW-AUTOHABERDASHERYNOTIONSOPTI-ma1793515",
+   "answer": {
+    "meta_fit": {
+     "type": "score",
+     "score": 2.93,
+     "confidence": 0.93,
+     "legend": {
+      "0": "0 - contradicts: a fact or number in the meta description conflicts with the product card text",
+      "1": "1 - off: the meta description describes a different product, use, or audience than the card text",
+      "2": "2 - vague fit: nothing contradicts and the product matches, but the meta description is generic or boilerplate and omits the card's key facts and numbers",
+      "3": "3 - exact fit: every fact and number stated in the meta description matches the card text"
+     },
+     "probabilities": {
+      "0": 0.01,
+      "1": 0.01,
+      "2": 0.04,
+      "3": 0.94
+     }
+    },
+    "title_fit": {
+     "type": "score",
+     "score": 2.47,
+     "confidence": 0.49,
+     "legend": {
+      "0": "0 - contradicts: the title states a fact or number that conflicts with the product card text",
+      "1": "1 - off: the title names a different product, type, or brand than the card text",
+      "2": "2 - vague fit: no contradiction and the product matches, but the title omits or blurs key facts of the card text",
+      "3": "3 - exact fit: every fact and number in the title matches the card text"
+     },
+     "probabilities": {
+      "0": 0.01,
+      "1": 0.01,
+      "2": 0.49,
+      "3": 0.49
+     }
+    },
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.86
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 1052
+   }
+  },
+  {
+   "qid": "HW-AUTOHABERDASHERYNOTIONSPRYM-136-0265811-013000#meta",
+   "card": "HW-AUTOHABERDASHERYNOTIONSPRYM-136-0265811-013000",
+   "answer": {
+    "meta_fit": {
+     "type": "score",
+     "score": 2.87,
+     "confidence": 0.87,
+     "legend": {
+      "0": "0 - contradicts: a fact or number in the meta description conflicts with the product card text",
+      "1": "1 - off: the meta description describes a different product, use, or audience than the card text",
+      "2": "2 - vague fit: nothing contradicts and the product matches, but the meta description is generic or boilerplate and omits the card's key facts and numbers",
+      "3": "3 - exact fit: every fact and number stated in the meta description matches the card text"
+     },
+     "probabilities": {
+      "0": 0.03,
+      "1": 0.01,
+      "2": 0.04,
+      "3": 0.92
+     }
+    },
+    "title_fit": {
+     "type": "score",
+     "score": 2.28,
+     "confidence": 0.67,
+     "legend": {
+      "0": "0 - contradicts: the title states a fact or number that conflicts with the product card text",
+      "1": "1 - off: the title names a different product, type, or brand than the card text",
+      "2": "2 - vague fit: no contradiction and the product matches, but the title omits or blurs key facts of the card text",
+      "3": "3 - exact fit: every fact and number in the title matches the card text"
+     },
+     "probabilities": {
+      "0": 0.01,
+      "1": 0.01,
+      "2": 0.68,
+      "3": 0.3
+     }
+    },
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.89
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 1019
+   }
+  },
+  {
+   "qid": "HW-AUTOHABERDASHERYNOTIONSPRYM-136-0611246-000000#meta",
+   "card": "HW-AUTOHABERDASHERYNOTIONSPRYM-136-0611246-000000",
+   "answer": {
+    "meta_fit": {
+     "type": "score",
+     "score": 2.93,
+     "confidence": 0.93,
+     "legend": {
+      "0": "0 - contradicts: a fact or number in the meta description conflicts with the product card text",
+      "1": "1 - off: the meta description describes a different product, use, or audience than the card text",
+      "2": "2 - vague fit: nothing contradicts and the product matches, but the meta description is generic or boilerplate and omits the card's key facts and numbers",
+      "3": "3 - exact fit: every fact and number stated in the meta description matches the card text"
+     },
+     "probabilities": {
+      "0": 0.0,
+      "1": 0.01,
+      "2": 0.04,
+      "3": 0.95
+     }
+    },
+    "title_fit": {
+     "type": "score",
+     "score": 2.11,
+     "confidence": 0.82,
+     "legend": {
+      "0": "0 - contradicts: the title states a fact or number that conflicts with the product card text",
+      "1": "1 - off: the title names a different product, type, or brand than the card text",
+      "2": "2 - vague fit: no contradiction and the product matches, but the title omits or blurs key facts of the card text",
+      "3": "3 - exact fit: every fact and number in the title matches the card text"
+     },
+     "probabilities": {
+      "0": 0.01,
+      "1": 0.02,
+      "2": 0.82,
+      "3": 0.15
+     }
+    },
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.88
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 910
+   }
+  },
+  {
+   "qid": "HW-AUTOHABERDASHERYNOTIONSPRYM-136-0611494-000000#meta",
+   "card": "HW-AUTOHABERDASHERYNOTIONSPRYM-136-0611494-000000",
+   "answer": {
+    "meta_fit": {
+     "type": "score",
+     "score": 2.94,
+     "confidence": 0.94,
+     "legend": {
+      "0": "0 - contradicts: a fact or number in the meta description conflicts with the product card text",
+      "1": "1 - off: the meta description describes a different product, use, or audience than the card text",
+      "2": "2 - vague fit: nothing contradicts and the product matches, but the meta description is generic or boilerplate and omits the card's key facts and numbers",
+      "3": "3 - exact fit: every fact and number stated in the meta description matches the card text"
+     },
+     "probabilities": {
+      "0": 0.0,
+      "1": 0.0,
+      "2": 0.05,
+      "3": 0.95
+     }
+    },
+    "title_fit": {
+     "type": "score",
+     "score": 2.51,
+     "confidence": 0.51,
+     "legend": {
+      "0": "0 - contradicts: the title states a fact or number that conflicts with the product card text",
+      "1": "1 - off: the title names a different product, type, or brand than the card text",
+      "2": "2 - vague fit: no contradiction and the product matches, but the title omits or blurs key facts of the card text",
+      "3": "3 - exact fit: every fact and number in the title matches the card text"
+     },
+     "probabilities": {
+      "0": 0.01,
+      "1": 0.03,
+      "2": 0.4,
+      "3": 0.56
+     }
+    },
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.82
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 1006
+   }
+  },
+  {
+   "qid": "HW-AUTOHABERDASHERYNOTIONSPRYM-136-0611742-000000#meta",
+   "card": "HW-AUTOHABERDASHERYNOTIONSPRYM-136-0611742-000000",
+   "answer": {
+    "meta_fit": {
+     "type": "score",
+     "score": 2.44,
+     "confidence": 0.54,
+     "legend": {
+      "0": "0 - contradicts: a fact or number in the meta description conflicts with the product card text",
+      "1": "1 - off: the meta description describes a different product, use, or audience than the card text",
+      "2": "2 - vague fit: nothing contradicts and the product matches, but the meta description is generic or boilerplate and omits the card's key facts and numbers",
+      "3": "3 - exact fit: every fact and number stated in the meta description matches the card text"
+     },
+     "probabilities": {
+      "0": 0.0,
+      "1": 0.01,
+      "2": 0.54,
+      "3": 0.45
+     }
+    },
+    "title_fit": {
+     "type": "score",
+     "score": 2.81,
+     "confidence": 0.81,
+     "legend": {
+      "0": "0 - contradicts: the title states a fact or number that conflicts with the product card text",
+      "1": "1 - off: the title names a different product, type, or brand than the card text",
+      "2": "2 - vague fit: no contradiction and the product matches, but the title omits or blurs key facts of the card text",
+      "3": "3 - exact fit: every fact and number in the title matches the card text"
+     },
+     "probabilities": {
+      "0": 0.0,
+      "1": 0.01,
+      "2": 0.17,
+      "3": 0.82
+     }
+    },
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.91
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 1011
+   }
+  },
+  {
+   "qid": "HW-AUTOHABERDASHERYNOTIONSPRYM-136-0611910-000000#meta",
+   "card": "HW-AUTOHABERDASHERYNOTIONSPRYM-136-0611910-000000",
+   "answer": {
+    "meta_fit": {
+     "type": "score",
+     "score": 2.78,
+     "confidence": 0.78,
+     "legend": {
+      "0": "0 - contradicts: a fact or number in the meta description conflicts with the product card text",
+      "1": "1 - off: the meta description describes a different product, use, or audience than the card text",
+      "2": "2 - vague fit: nothing contradicts and the product matches, but the meta description is generic or boilerplate and omits the card's key facts and numbers",
+      "3": "3 - exact fit: every fact and number stated in the meta description matches the card text"
+     },
+     "probabilities": {
+      "0": 0.0,
+      "1": 0.01,
+      "2": 0.2,
+      "3": 0.79
+     }
+    },
+    "title_fit": {
+     "type": "score",
+     "score": 2.31,
+     "confidence": 0.45,
+     "legend": {
+      "0": "0 - contradicts: the title states a fact or number that conflicts with the product card text",
+      "1": "1 - off: the title names a different product, type, or brand than the card text",
+      "2": "2 - vague fit: no contradiction and the product matches, but the title omits or blurs key facts of the card text",
+      "3": "3 - exact fit: every fact and number in the title matches the card text"
+     },
+     "probabilities": {
+      "0": 0.03,
+      "1": 0.06,
+      "2": 0.48,
+      "3": 0.43
+     }
+    },
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.82
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 1000
+   }
+  },
+  {
+   "qid": "HW-AUTOHABERDASHERYNOTIONSPRYM-136-0929190-000000#meta",
+   "card": "HW-AUTOHABERDASHERYNOTIONSPRYM-136-0929190-000000",
+   "answer": {
+    "meta_fit": {
+     "type": "score",
+     "score": 2.88,
+     "confidence": 0.88,
+     "legend": {
+      "0": "0 - contradicts: a fact or number in the meta description conflicts with the product card text",
+      "1": "1 - off: the meta description describes a different product, use, or audience than the card text",
+      "2": "2 - vague fit: nothing contradicts and the product matches, but the meta description is generic or boilerplate and omits the card's key facts and numbers",
+      "3": "3 - exact fit: every fact and number stated in the meta description matches the card text"
+     },
+     "probabilities": {
+      "0": 0.0,
+      "1": 0.0,
+      "2": 0.11,
+      "3": 0.89
+     }
+    },
+    "title_fit": {
+     "type": "score",
+     "score": 2.46,
+     "confidence": 0.5,
+     "legend": {
+      "0": "0 - contradicts: the title states a fact or number that conflicts with the product card text",
+      "1": "1 - off: the title names a different product, type, or brand than the card text",
+      "2": "2 - vague fit: no contradiction and the product matches, but the title omits or blurs key facts of the card text",
+      "3": "3 - exact fit: every fact and number in the title matches the card text"
+     },
+     "probabilities": {
+      "0": 0.0,
+      "1": 0.01,
+      "2": 0.51,
+      "3": 0.48
+     }
+    },
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.85
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 917
+   }
+  }
+ ]
+}

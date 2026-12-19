@@ -1,0 +1,184 @@
+TAP version 13
+# Subtest: fresh workspace obtains actual chatgpt fixture status through one lifecycle start
+ok 1 - fresh workspace obtains actual chatgpt fixture status through one lifecycle start
+  ---
+  duration_ms: 61.263724
+  type: 'test'
+  ...
+# Subtest: fresh workspace obtains actual apiKey fixture status through one lifecycle start
+ok 2 - fresh workspace obtains actual apiKey fixture status through one lifecycle start
+  ---
+  duration_ms: 36.152053
+  type: 'test'
+  ...
+# Subtest: fresh workspace obtains actual noAuth fixture status through one lifecycle start
+ok 3 - fresh workspace obtains actual noAuth fixture status through one lifecycle start
+  ---
+  duration_ms: 23.560074
+  type: 'test'
+  ...
+# Subtest: fresh workspace preserves a positively reported logged-out state
+ok 4 - fresh workspace preserves a positively reported logged-out state
+  ---
+  duration_ms: 26.881772
+  type: 'test'
+  ...
+# Subtest: verified existing broker is reused without expansion
+ok 5 - verified existing broker is reused without expansion
+  ---
+  duration_ms: 19.663018
+  type: 'test'
+  ...
+# Subtest: legacy state remains held and auth remains unknown
+ok 6 - legacy state remains held and auth remains unknown
+  ---
+  duration_ms: 27.495228
+  type: 'test'
+  ...
+# Subtest: mismatch state remains held and auth remains unknown
+ok 7 - mismatch state remains held and auth remains unknown
+  ---
+  duration_ms: 11.960954
+  type: 'test'
+  ...
+# Subtest: unavailable state remains held and auth remains unknown
+ok 8 - unavailable state remains held and auth remains unknown
+  ---
+  duration_ms: 158.259187
+  type: 'test'
+  ...
+# Subtest: corrupt state is preserved without replacement or false logout
+ok 9 - corrupt state is preserved without replacement or false logout
+  ---
+  duration_ms: 7.278517
+  type: 'test'
+  ...
+# Subtest: verified explicit endpoint route options-env performs no startup
+ok 10 - verified explicit endpoint route options-env performs no startup
+  ---
+  duration_ms: 12.716918
+  type: 'test'
+  ...
+# Subtest: verified explicit endpoint route ambient-env performs no startup
+ok 11 - verified explicit endpoint route ambient-env performs no startup
+  ---
+  duration_ms: 16.92567
+  type: 'test'
+  ...
+# Subtest: unknown explicit endpoint never becomes an authorized fresh start
+ok 12 - unknown explicit endpoint never becomes an authorized fresh start
+  ---
+  duration_ms: 6.007642
+  type: 'test'
+  ...
+# Subtest: RPC error at account/read is unknown and never replayed
+ok 13 - RPC error at account/read is unknown and never replayed
+  ---
+  duration_ms: 19.329686
+  type: 'test'
+  ...
+# Subtest: RPC error at config/read is unknown and never replayed
+ok 14 - RPC error at config/read is unknown and never replayed
+  ---
+  duration_ms: 10.496914
+  type: 'test'
+  ...
+# Subtest: RPC error at initialize is unknown and never replayed
+ok 15 - RPC error at initialize is unknown and never replayed
+  ---
+  duration_ms: 13.333664
+  type: 'test'
+  ...
+# Subtest: transport ENOENT after entering auth read has no retry
+ok 16 - transport ENOENT after entering auth read has no retry
+  ---
+  duration_ms: 7.750056
+  type: 'test'
+  ...
+# Subtest: transport ECONNREFUSED after entering auth read has no retry
+ok 17 - transport ECONNREFUSED after entering auth read has no retry
+  ---
+  duration_ms: 21.697988
+  type: 'test'
+  ...
+# Subtest: uncertain startup identity remains recorded across a later probe
+ok 18 - uncertain startup identity remains recorded across a later probe
+  ---
+  duration_ms: 160.788696
+  type: 'test'
+  ...
+# Subtest: parallel probes serialize startup; busy replies remain unknown without direct fallback
+ok 19 - parallel probes serialize startup; busy replies remain unknown without direct fallback
+  ---
+  duration_ms: 199.968211
+  type: 'test'
+  ...
+# Subtest: missing CLI is not a claim about account login
+ok 20 - missing CLI is not a claim about account login
+  ---
+  duration_ms: 5.842524
+  type: 'test'
+  ...
+# Subtest: setup readiness stays boolean false while auth is unknown
+ok 21 - setup readiness stays boolean false while auth is unknown
+  ---
+  duration_ms: 4.711013
+  type: 'test'
+  ...
+# Subtest: setup consumer preserves known chatgpt status
+ok 22 - setup consumer preserves known chatgpt status
+  ---
+  duration_ms: 13.993532
+  type: 'test'
+  ...
+# Subtest: setup consumer preserves known apiKey status
+ok 23 - setup consumer preserves known apiKey status
+  ---
+  duration_ms: 12.860366
+  type: 'test'
+  ...
+# Subtest: setup consumer preserves known noAuth status
+ok 24 - setup consumer preserves known noAuth status
+  ---
+  duration_ms: 13.960194
+  type: 'test'
+  ...
+# Subtest: setup consumer preserves known loggedOut status
+ok 25 - setup consumer preserves known loggedOut status
+  ---
+  duration_ms: 11.173726
+  type: 'test'
+  ...
+# Subtest: setup consumer never prescribes login after failed account/read
+ok 26 - setup consumer never prescribes login after failed account/read
+  ---
+  duration_ms: 13.703189
+  type: 'test'
+  ...
+# Subtest: setup consumer never prescribes login after failed config/read
+ok 27 - setup consumer never prescribes login after failed config/read
+  ---
+  duration_ms: 9.401069
+  type: 'test'
+  ...
+# Subtest: mismatched explicit endpoint stays unknown without expansion: ambient=false
+ok 28 - mismatched explicit endpoint stays unknown without expansion: ambient=false
+  ---
+  duration_ms: 4.599878
+  type: 'test'
+  ...
+# Subtest: mismatched explicit endpoint stays unknown without expansion: ambient=true
+ok 29 - mismatched explicit endpoint stays unknown without expansion: ambient=true
+  ---
+  duration_ms: 5.535962
+  type: 'test'
+  ...
+1..29
+# tests 29
+# suites 0
+# pass 29
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 1138.123216

@@ -1,0 +1,18 @@
+{
+  "version": 2,
+  "note": "База инструментов кода для агентов hw-run. Секретов нет, ${HOME} подставляет установщик (домашний каталог пользователя): токен gbrain читает мост сам. Ставит install/install_mcp_base.py родными командами клиентов (mcp add/list/remove), только эти три сервера.",
+  "servers": {
+    "serena": {
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/oraios/serena@7b65d82efc3be3cbef8dfeee0609e4eb3167c1d1", "serena", "start-mcp-server", "--project-from-cwd", "--open-web-dashboard", "false"]
+    },
+    "graphify": {
+      "command": "graphify-mcp",
+      "args": []
+    },
+    "gbrain": {
+      "command": "${HOME}/.local/bin/gbrain-mcp-remote",
+      "args": []
+    }
+  }
+}

@@ -1,0 +1,75 @@
+{
+  "status": "LOCAL_DRAFT_NOT_DEPLOYED_ACCEPTANCE_BLOCKED",
+  "runtime_base": "PR465 e13671a payload over PR464 package",
+  "files": {
+    "plugins/codex/scripts/lib/codex.mjs": {
+      "before_sha256": "d1963d47c81799e7d28f63530bbe8d0bff0773906c299cf6edbe8a1d080225f8",
+      "after_sha256": "c48cd01da18645764f2f9f9c5d69db3fe792c25fe94e300e54aac06d30053508"
+    },
+    "plugins/codex/scripts/lib/broker-lifecycle.mjs": {
+      "before_sha256": "de1aec1b0699036aee0ffd5cf4cff4907c6677746c7fd1209ba064125985fa07",
+      "after_sha256": "6bf9e6db8fb4de37713df8dfb3b59c4007cddc9daf48ecd3f27531e139d1f4d6"
+    },
+    "plugins/codex/scripts/lib/app-server.mjs": {
+      "before_sha256": "6a2449d61f480483898369d437680951a62789fc0ad5893573ce93265b904d0e",
+      "after_sha256": "13016bcf790d2cc580015d4919075dd66d2cd9bcd4d121aedc648ad3b980e42e"
+    },
+    "plugins/codex/scripts/session-lifecycle-hook.mjs": {
+      "before_sha256": "cb8781e6a12bddcde94776e82c743f79e5e11c81bd4e4e9571dbb7002108292a",
+      "after_sha256": "f188bca370385b25867edcae87b089e7c6f9e8df0eb87a05341f418d3a0cd8ab"
+    }
+  },
+  "patch_sha256": "01d2d6c21ff1b1ca8a359c1eb96a32050e4e1ece84292ebe624b4c73ea54c1e4",
+  "tests": {
+    "green_containment": {
+      "pass": 56,
+      "fail": 0,
+      "scope": "actual extracted source, real private filesystem and fake transports/process backend; no sockets/provider/HW"
+    },
+    "red_containment_before_new_guards": {
+      "pass": 24,
+      "fail": 7,
+      "total": 31
+    },
+    "previous_adversarial_assertions": "28 PASS includes proofs of limitations, not correctness",
+    "green_init_liveness": {
+      "pass": 65,
+      "fail": 0,
+      "scope": "actual extracted source, fake transports and process backend; real private filesystem; no sockets/provider/HW"
+    },
+    "red_init_liveness_before_fix": {
+      "pass": 2,
+      "fail": 7,
+      "total": 9
+    },
+    "green_close_liveness": {
+      "pass": 70,
+      "fail": 0,
+      "scope": "actual extracted source+wrapper, fake transports/backend, real private filesystem; no sockets/provider/HW"
+    },
+    "red_close_liveness_before_fix": {
+      "pass": 1,
+      "fail": 4,
+      "total": 5
+    }
+  },
+  "acceptance_blockers": [
+    "same-path loaded bytes not attested; requires immutable export and fresh owned launch",
+    "old callers ignore new startup lock; mixed versions forbidden on same state",
+    "no Linux real MCP cleanup/last-owner unload acceptance",
+    "legacy unknown scriptPath or endpoint requires explicit reconciliation; no automatic replacement"
+  ],
+  "preserved_previous_draft": "/workspace/shared/companion-local-fixes-before-containment-20261030T1850",
+  "artifacts": {
+    "regression.test.mjs": "2f67c3b6d72d8dec8bd35ff62d619fbd3246c7a02db51117efeac99ca6bb81cb",
+    "process-worker.mjs": "5d514042df73f8d6b6c564e8dd800bc5deabaa796493d204ccdac2dd2600cce5",
+    "green-containment.tap": "7bb2c1aa4398cfd9cd9827e1546de58f1cb8259da9579e8692871a2d59b4cb4e",
+    "red-containment.tap": "dfa6c43b8560f2dda43400fd841c2e86ebe95e65d478c61d0944f9616e0b0d88",
+    "green-init-liveness.tap": "0dc4300c31e3c925fcf36ac646d7cad70f9a4a76a466d91ec7d027ee13a02df0",
+    "red-init-liveness.tap": "d43ff977a69a4eff788efd7b1be0ddd333563388a8eeca809d38553be658cff6",
+    "green-close-liveness.tap": "688365fdfbc90638cb64e4df62269d576b6e0240a72ad39a983a25508d407895",
+    "red-close-liveness.tap": "bf0034764c48dbcc7d07d62d87aff72db8bb77aaa4985d5729059830748d23d0"
+  },
+  "preserved_56_test_draft": "/workspace/shared/companion-local-fixes-before-init-liveness-20261030T1905",
+  "preserved_65_test_draft": "/workspace/shared/companion-local-fixes-before-close-liveness-20261030T1909"
+}

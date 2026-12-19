@@ -1,0 +1,5 @@
+{
+  "agy": {"orca_agent": "antigravity", "model": "gemini-4-neon-high", "effort": null, "family": "gemini-4-neon", "cli": "agy", "board_kind": "agy-session"},
+  "codex": {"orca_agent": "codex", "model": "gpt-6.2-sol", "effort": "medium", "family": "gpt-6.2-sol", "cli": "codex", "board_kind": "codex-session"},
+  "claude": {"orca_agent": "claude", "model": "claude-opus-5-5", "effort": null, "family": "claude-opus", "cli": "claude", "board_kind": "claude-session"}
+}

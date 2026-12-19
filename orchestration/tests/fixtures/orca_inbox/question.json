@@ -1,0 +1,16 @@
+{
+  "ok": true,
+  "result": {
+    "count": 1,
+    "messages": [
+      {
+        "id": "msg_fixture_question",
+        "type": "question",
+        "run_id": "run_fixture",
+        "thread_id": "msg_fixture_question",
+        "from_handle": "dispatch:ctx_fixture",
+        "payload": "{\"taskId\":\"task_fixture\",\"dispatchId\":\"ctx_fixture\",\"question\":\"How should this task proceed?\",\"options\":[\"Proceed\",\"Wait\"]}"
+      }
+    ]
+  }
+}

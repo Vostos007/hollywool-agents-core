@@ -1,0 +1,360 @@
+{
+  "cases": [
+    {
+      "case": "cleanup",
+      "starts": [
+        {
+          "event": "server-start",
+          "pid": 11652,
+          "ppid": 11610,
+          "start_ticks": "1390238",
+          "monotonic_ns": "13902460129011"
+        }
+      ],
+      "exits": [
+        {
+          "event": "server-exit",
+          "pid": 11652,
+          "ppid": 11610,
+          "start_ticks": "1390238",
+          "monotonic_ns": "13902722813822",
+          "code": 0
+        }
+      ],
+      "owned_states_now": [
+        {
+          "role": "broker",
+          "pid": 11610,
+          "start_ticks": "1390229",
+          "current_status": "absent"
+        },
+        {
+          "role": "witness",
+          "pid": 11611,
+          "start_ticks": "1390229",
+          "current_status": "absent"
+        },
+        {
+          "role": "worker",
+          "pid": 11676,
+          "start_ticks": "1390249",
+          "current_status": "absent"
+        },
+        {
+          "role": "fake-app-server",
+          "pid": 11652,
+          "start_ticks": "1390238",
+          "current_status": "absent"
+        }
+      ],
+      "witness_preserved": true
+    },
+    {
+      "case": "idle-notice",
+      "starts": [
+        {
+          "event": "server-start",
+          "pid": 11230,
+          "ppid": 11212,
+          "start_ticks": "1390052",
+          "monotonic_ns": "13900595697096"
+        }
+      ],
+      "exits": [
+        {
+          "event": "server-exit",
+          "pid": 11230,
+          "ppid": 11212,
+          "start_ticks": "1390052",
+          "monotonic_ns": "13900668884972",
+          "code": 0
+        }
+      ],
+      "owned_states_now": [
+        {
+          "role": "broker",
+          "pid": 11212,
+          "start_ticks": "1390044",
+          "current_status": "absent"
+        },
+        {
+          "role": "witness",
+          "pid": 11213,
+          "start_ticks": "1390044",
+          "current_status": "absent"
+        },
+        {
+          "role": "fake-app-server",
+          "pid": 11230,
+          "start_ticks": "1390052",
+          "current_status": "absent"
+        }
+      ],
+      "witness_preserved": true
+    },
+    {
+      "case": "interrupt",
+      "starts": [
+        {
+          "event": "server-start",
+          "pid": 11475,
+          "ppid": 11457,
+          "start_ticks": "1390180",
+          "monotonic_ns": "13901847471340"
+        }
+      ],
+      "exits": [
+        {
+          "event": "server-exit",
+          "pid": 11475,
+          "ppid": 11457,
+          "start_ticks": "1390180",
+          "monotonic_ns": "13902276222625",
+          "code": 0
+        }
+      ],
+      "owned_states_now": [
+        {
+          "role": "broker",
+          "pid": 11457,
+          "start_ticks": "1390173",
+          "current_status": "absent"
+        },
+        {
+          "role": "witness",
+          "pid": 11458,
+          "start_ticks": "1390173",
+          "current_status": "absent"
+        },
+        {
+          "role": "worker",
+          "pid": 11498,
+          "start_ticks": "1390187",
+          "current_status": "absent"
+        },
+        {
+          "role": "worker",
+          "pid": 11541,
+          "start_ticks": "1390205",
+          "current_status": "absent"
+        },
+        {
+          "role": "fake-app-server",
+          "pid": 11475,
+          "start_ticks": "1390180",
+          "current_status": "absent"
+        }
+      ],
+      "witness_preserved": true
+    },
+    {
+      "case": "overlap",
+      "starts": [
+        {
+          "event": "server-start",
+          "pid": 10835,
+          "ppid": 10814,
+          "start_ticks": "1389802",
+          "monotonic_ns": "13898068620676"
+        }
+      ],
+      "exits": [
+        {
+          "event": "server-exit",
+          "pid": 10835,
+          "ppid": 10814,
+          "start_ticks": "1389802",
+          "monotonic_ns": "13899239228587",
+          "code": 0
+        }
+      ],
+      "owned_states_now": [
+        {
+          "role": "broker",
+          "pid": 10814,
+          "start_ticks": "1389793",
+          "current_status": "absent"
+        },
+        {
+          "role": "witness",
+          "pid": 10815,
+          "start_ticks": "1389793",
+          "current_status": "absent"
+        },
+        {
+          "role": "worker",
+          "pid": 10858,
+          "start_ticks": "1389810",
+          "current_status": "absent"
+        },
+        {
+          "role": "worker",
+          "pid": 10923,
+          "start_ticks": "1389844",
+          "current_status": "absent"
+        },
+        {
+          "role": "worker",
+          "pid": 10998,
+          "start_ticks": "1389882",
+          "current_status": "absent"
+        },
+        {
+          "role": "fake-app-server",
+          "pid": 10835,
+          "start_ticks": "1389802",
+          "current_status": "absent"
+        }
+      ],
+      "witness_preserved": true
+    },
+    {
+      "case": "readback",
+      "starts": [
+        {
+          "event": "server-start",
+          "pid": 11073,
+          "ppid": 11051,
+          "start_ticks": "1389946",
+          "monotonic_ns": "13899629446686"
+        }
+      ],
+      "exits": [
+        {
+          "event": "server-exit",
+          "pid": 11073,
+          "ppid": 11051,
+          "start_ticks": "1389946",
+          "monotonic_ns": "13900423177233",
+          "code": 0
+        }
+      ],
+      "owned_states_now": [
+        {
+          "role": "broker",
+          "pid": 11051,
+          "start_ticks": "1389927",
+          "current_status": "absent"
+        },
+        {
+          "role": "witness",
+          "pid": 11052,
+          "start_ticks": "1389927",
+          "current_status": "absent"
+        },
+        {
+          "role": "worker",
+          "pid": 11096,
+          "start_ticks": "1389970",
+          "current_status": "absent"
+        },
+        {
+          "role": "worker",
+          "pid": 11133,
+          "start_ticks": "1390009",
+          "current_status": "absent"
+        },
+        {
+          "role": "fake-app-server",
+          "pid": 11073,
+          "start_ticks": "1389946",
+          "current_status": "absent"
+        }
+      ],
+      "witness_preserved": true
+    },
+    {
+      "case": "reordered-ids",
+      "starts": [
+        {
+          "event": "server-start",
+          "pid": 11320,
+          "ppid": 11297,
+          "start_ticks": "1390103",
+          "monotonic_ns": "13901105458654"
+        }
+      ],
+      "exits": [
+        {
+          "event": "server-exit",
+          "pid": 11320,
+          "ppid": 11297,
+          "start_ticks": "1390103",
+          "monotonic_ns": "13901718903902",
+          "code": 0
+        }
+      ],
+      "owned_states_now": [
+        {
+          "role": "broker",
+          "pid": 11297,
+          "start_ticks": "1390096",
+          "current_status": "absent"
+        },
+        {
+          "role": "witness",
+          "pid": 11298,
+          "start_ticks": "1390096",
+          "current_status": "absent"
+        },
+        {
+          "role": "worker",
+          "pid": 11341,
+          "start_ticks": "1390114",
+          "current_status": "absent"
+        },
+        {
+          "role": "fake-app-server",
+          "pid": 11320,
+          "start_ticks": "1390103",
+          "current_status": "absent"
+        }
+      ],
+      "witness_preserved": true
+    },
+    {
+      "case": "unsafe-reads",
+      "starts": [
+        {
+          "event": "server-start",
+          "pid": 11266,
+          "ppid": 11241,
+          "start_ticks": "1390078",
+          "monotonic_ns": "13900894505844"
+        }
+      ],
+      "exits": [
+        {
+          "event": "server-exit",
+          "pid": 11266,
+          "ppid": 11241,
+          "start_ticks": "1390078",
+          "monotonic_ns": "13900950357849",
+          "code": 0
+        }
+      ],
+      "owned_states_now": [
+        {
+          "role": "broker",
+          "pid": 11241,
+          "start_ticks": "1390069",
+          "current_status": "absent"
+        },
+        {
+          "role": "witness",
+          "pid": 11243,
+          "start_ticks": "1390069",
+          "current_status": "absent"
+        },
+        {
+          "role": "fake-app-server",
+          "pid": 11266,
+          "start_ticks": "1390078",
+          "current_status": "absent"
+        }
+      ],
+      "witness_preserved": true
+    }
+  ],
+  "runtime_patch_applies_to_exact_patched_bytes": true
+}

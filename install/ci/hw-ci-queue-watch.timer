@@ -1,0 +1,14 @@
+[Unit]
+Description=Run hw-ci queue watch every 5 minutes
+
+[Timer]
+OnBootSec=5min
+# Каждые 5 минут, на кратные пяти минутам метки.
+OnCalendar=*-*-* *:0/5
+# Пропущенный запуск (машина была выключена) не догоняем: решение сторожа
+# имеет смысл только по свежим замерам.
+Persistent=false
+Unit=hw-ci-queue-watch.service
+
+[Install]
+WantedBy=timers.target

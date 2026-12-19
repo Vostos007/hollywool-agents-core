@@ -1,0 +1,22 @@
+✔ hung release rejects independent admissions on repeated cycles before upstream (28.995208ms)
+✔ readback, interrupt and explicit cleanup remain usable during release hold (4.012057ms)
+✔ only the final confirmed release reopens admission (2.359313ms)
+✔ exhausted retries retain hold and never grow subscriptions (2905.112726ms)
+✔ malformed acknowledgement cannot reopen admissions (20.556109ms)
+✔ same socket owned continuation and other shared owner survive unrelated debt (17.320305ms)
+✔ an active foreign stream keeps notifications and completion during a cleanup hold (14.403057ms)
+✔ successful repeated release cycles admit subsequent work without debt (10.160601ms)
+✔ debt arising after initial admission is checked again before forwarding (11.549479ms)
+✔ close during explicit release is idempotent and acknowledgement reopens admission (12.168914ms)
+✔ explicit failed unsubscribe restores owner but retains debt until confirmed retry (5.826687ms)
+✔ latest queued generation retains debt after an earlier valid acknowledgement (7.928382ms)
+✔ latest failed queued generation retains debt after an older valid response (9.244254ms)
+✔ request disconnected during admission yield is never forwarded (10.561363ms)
+ℹ tests 14
+ℹ suites 0
+ℹ pass 14
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 3197.156555

@@ -1,0 +1,152 @@
+{
+  "name": "idle-notice",
+  "root": "/tmp/companion-upstream-fixture-u52vzjcj/tmp/companion-busy-YG9cWb",
+  "broker": {
+    "pid": 6441,
+    "start_ticks": "1384349"
+  },
+  "servers_started": [
+    {
+      "event": "server-start",
+      "pid": 6455,
+      "ppid": 6441,
+      "start_ticks": "1384358",
+      "monotonic_ns": "13843636401610"
+    }
+  ],
+  "servers_exited": [
+    {
+      "event": "server-exit",
+      "pid": 6455,
+      "ppid": 6441,
+      "start_ticks": "1384358",
+      "monotonic_ns": "13843662285784",
+      "code": 0
+    }
+  ],
+  "worker_results": [],
+  "owned_identities": [
+    {
+      "role": "broker",
+      "pid": 6441,
+      "start_ticks": "1384349"
+    },
+    {
+      "role": "witness",
+      "pid": 6442,
+      "start_ticks": "1384349"
+    },
+    {
+      "role": "fake-app-server",
+      "pid": 6455,
+      "start_ticks": "1384358"
+    }
+  ],
+  "witness_preserved_across_broker_teardown": true,
+  "owned_live_after_cleanup": [],
+  "journal": [
+    {
+      "event": "server-start",
+      "pid": 6455,
+      "ppid": 6441,
+      "start_ticks": "1384358",
+      "monotonic_ns": "13843636401610"
+    },
+    {
+      "event": "rpc-request",
+      "pid": 6455,
+      "ppid": 6441,
+      "start_ticks": "1384358",
+      "monotonic_ns": "13843642095994",
+      "request_id": 1,
+      "method": "initialize",
+      "params": {
+        "clientInfo": {
+          "title": "Codex Plugin",
+          "name": "Claude Code",
+          "version": "1.0.6"
+        },
+        "capabilities": {
+          "experimentalApi": false,
+          "requestAttestation": false,
+          "optOutNotificationMethods": [
+            "item/agentMessage/delta",
+            "item/reasoning/summaryTextDelta",
+            "item/reasoning/summaryPartAdded",
+            "item/reasoning/textDelta"
+          ]
+        }
+      }
+    },
+    {
+      "event": "rpc-request",
+      "pid": 6455,
+      "ppid": 6441,
+      "start_ticks": "1384358",
+      "monotonic_ns": "13843656995724",
+      "request_id": 2,
+      "method": "thread/start",
+      "params": {
+        "ephemeral": true
+      }
+    },
+    {
+      "event": "thread-start",
+      "pid": 6455,
+      "ppid": 6441,
+      "start_ticks": "1384358",
+      "monotonic_ns": "13843657127604",
+      "thread_id": "thr_6455_1"
+    },
+    {
+      "event": "rpc-request",
+      "pid": 6455,
+      "ppid": 6441,
+      "start_ticks": "1384358",
+      "monotonic_ns": "13843657961843",
+      "request_id": 3,
+      "method": "thread/read",
+      "params": {
+        "threadId": "thr_6455_1",
+        "includeTurns": true
+      }
+    },
+    {
+      "event": "read-reply",
+      "pid": 6455,
+      "ppid": 6441,
+      "start_ticks": "1384358",
+      "monotonic_ns": "13843658122382",
+      "request_id": 3,
+      "thread_id": "thr_6455_1"
+    },
+    {
+      "event": "rpc-request",
+      "pid": 6455,
+      "ppid": 6441,
+      "start_ticks": "1384358",
+      "monotonic_ns": "13843660921546",
+      "request_id": 4,
+      "method": "thread/unsubscribe",
+      "params": {
+        "threadId": "thr_6455_1"
+      }
+    },
+    {
+      "event": "unsubscribe",
+      "pid": 6455,
+      "ppid": 6441,
+      "start_ticks": "1384358",
+      "monotonic_ns": "13843660965121",
+      "thread_id": "thr_6455_1"
+    },
+    {
+      "event": "server-exit",
+      "pid": 6455,
+      "ppid": 6441,
+      "start_ticks": "1384358",
+      "monotonic_ns": "13843662285784",
+      "code": 0
+    }
+  ]
+}

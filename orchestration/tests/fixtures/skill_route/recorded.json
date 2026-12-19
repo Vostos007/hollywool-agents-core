@@ -1,0 +1,477 @@
+[
+ {
+  "prompt_sha256": "f27c3d445a93818ff3cf7f12b792c5602cda714311c1762d9472947d2f2790cf",
+  "top": [
+   [
+    "advise-project-approach",
+    0.64
+   ],
+   [
+    "cursor-setup-pstack",
+    0.27
+   ],
+   [
+    "cursor-why",
+    0.04
+   ]
+  ],
+  "degraded": false,
+  "reason": ""
+ },
+ {
+  "prompt_sha256": "5c5a399b6afea97db7bf3071d173988d0f8a9baa5629148b9f4a15b5898c7e49",
+  "top": [
+   [
+    "cursor-workflow-from-chats",
+    0.17
+   ],
+   [
+    "orca-cli",
+    0.14
+   ],
+   [
+    "cursor-automate-me",
+    0.12
+   ]
+  ],
+  "degraded": false,
+  "reason": ""
+ },
+ {
+  "prompt_sha256": "c7c868985fd00100c6c37b7b38cf3853396161aecbdac20b8d3014c7874e912e",
+  "top": [
+   [
+    "cursor-control-ui",
+    0.35000000000000003
+   ],
+   [
+    "cursor-principle-fix-root-causes",
+    0.2
+   ],
+   [
+    "bb-cli",
+    0.060000000000000005
+   ]
+  ],
+  "degraded": false,
+  "reason": ""
+ },
+ {
+  "prompt_sha256": "ab4e685353667dec9047b84441469066e61f91b7b1fa3ff896ff77e1c83244b0",
+  "top": [
+   [
+    "to-prd",
+    0.24000000000000002
+   ],
+   [
+    "cursor-google-docs",
+    0.14
+   ],
+   [
+    "ctx",
+    0.12
+   ]
+  ],
+  "degraded": false,
+  "reason": ""
+ },
+ {
+  "prompt_sha256": "a4a1595ca8a2762c990e361d8f9771091bbbe52f69734b45b744d6a20caf5188",
+  "top": [
+   [
+    "cursor-principle-never-block-on-the-human",
+    0.67
+   ],
+   [
+    "cursor-principle-encode-lessons-in-structure",
+    0.09999999999999999
+   ],
+   [
+    "cursor-automate-me",
+    0.060000000000000005
+   ]
+  ],
+  "degraded": false,
+  "reason": ""
+ },
+ {
+  "prompt_sha256": "660e729b541e910227071dcf3a386f35c35888f7e2c3f540cb631939eca4c89b",
+  "top": [
+   [
+    "cursor-principle-encode-lessons-in-structure",
+    0.22
+   ],
+   [
+    "cursor-deslop",
+    0.21000000000000002
+   ],
+   [
+    "cursor-principle-subtract-before-you-add",
+    0.13
+   ]
+  ],
+  "degraded": false,
+  "reason": ""
+ },
+ {
+  "prompt_sha256": "a2ac2bbfd8a2332bbeb6be7365ad097dd47d1f83ba78832411ffea8b43357653",
+  "top": [
+   [
+    "cursor-control-ui",
+    0.46
+   ],
+   [
+    "cursor-how",
+    0.06999999999999999
+   ],
+   [
+    "bezalel-computer",
+    0.05
+   ]
+  ],
+  "degraded": false,
+  "reason": ""
+ },
+ {
+  "prompt_sha256": "557a1c4b87e1d0e27e5e08388219c1bf9db0f524fcfeed7fde3b6c9e2807a14f",
+  "top": [
+   [
+    "cursor-swarm",
+    0.11
+   ],
+   [
+    "orchestration",
+    0.09999999999999999
+   ],
+   [
+    "cursor-orchestrate",
+    0.06999999999999999
+   ]
+  ],
+  "degraded": false,
+  "reason": ""
+ },
+ {
+  "prompt_sha256": "f469e7bb205905baddd543bea04ea2fbfa0dae5fe1115deeb17725e8db07d99f",
+  "top": [
+   [
+    "cursor-setup-pstack",
+    0.79
+   ],
+   [
+    "advise-project-approach",
+    0.09
+   ],
+   [
+    "cursor-automate-me",
+    0.04
+   ]
+  ],
+  "degraded": false,
+  "reason": ""
+ },
+ {
+  "prompt_sha256": "94ff440bc3e753ba5a70e9b179a2bbf202682eab5fca25236a2f003f786ce347",
+  "top": [
+   [
+    "cursor-loop-on-ci",
+    0.42
+   ],
+   [
+    "verify-scripts",
+    0.16
+   ],
+   [
+    "edonadei-evaluate-skill",
+    0.09999999999999999
+   ]
+  ],
+  "degraded": false,
+  "reason": ""
+ },
+ {
+  "prompt_sha256": "55e77fa87fc0b36ab9d65f69ec8b3d4085c72022021cf6e6812543f8d9b5049c",
+  "top": [
+   [
+    "cursor-setup-pstack",
+    0.22
+   ],
+   [
+    "cursor-loop-on-ci",
+    0.09
+   ],
+   [
+    "cursor-automate-me",
+    0.06999999999999999
+   ]
+  ],
+  "degraded": false,
+  "reason": ""
+ },
+ {
+  "prompt_sha256": "ddab2dda58ad5d3223a9169e641153a28d90b56d2e3be2c0fabc0797a90c0a29",
+  "top": [
+   [
+    "cursor-setup-pstack",
+    0.28
+   ],
+   [
+    "cursor-principle-build-the-lever",
+    0.11
+   ],
+   [
+    "cursor-ralph-loop",
+    0.06999999999999999
+   ]
+  ],
+  "degraded": false,
+  "reason": ""
+ },
+ {
+  "prompt_sha256": "1430793b702beb96afbd5939ca9198b8063363c70e6e50d0a7ba0cc43e76510d",
+  "top": [
+   [
+    "cursor-show-me-your-work",
+    0.3
+   ],
+   [
+    "cursor-review-and-ship",
+    0.12
+   ],
+   [
+    "anti-sleep",
+    0.09999999999999999
+   ]
+  ],
+  "degraded": false,
+  "reason": ""
+ },
+ {
+  "prompt_sha256": "5f3f45a7ea17a23b5c07fcd3e320a8e56e1136700d54813f13767337f8db2c75",
+  "top": [
+   [
+    "cursor-loop-on-ci",
+    0.5
+   ],
+   [
+    "cursor-maintain-verification-skill",
+    0.13
+   ],
+   [
+    "bezalel-computer",
+    0.06999999999999999
+   ]
+  ],
+  "degraded": false,
+  "reason": ""
+ },
+ {
+  "prompt_sha256": "c6d84f72d9561ffc69c88141bd87fffaca6977ac1bd8708ba80a494cc0b536b4",
+  "top": [
+   [
+    "cursor-what-did-i-get-done",
+    0.5700000000000001
+   ],
+   [
+    "cursor-recall",
+    0.17
+   ],
+   [
+    "i-have-adhd",
+    0.060000000000000005
+   ]
+  ],
+  "degraded": false,
+  "reason": ""
+ },
+ {
+  "prompt_sha256": "bf749901e797b0dce516ce911f4faa777b0e2d9529bad2395dd020ca798c3797",
+  "top": [
+   [
+    "cursor-technical-writing",
+    0.18000000000000002
+   ],
+   [
+    "cursor-setup-pstack",
+    0.13
+   ],
+   [
+    "ctx",
+    0.12
+   ]
+  ],
+  "degraded": false,
+  "reason": ""
+ },
+ {
+  "prompt_sha256": "6f4d04f26d348ec06484bf436172acf852bd81c60fedebefec0e175fb06e0ccb",
+  "top": [
+   [
+    "cursor-teach",
+    0.31
+   ],
+   [
+    "cursor-bro",
+    0.13
+   ],
+   [
+    "cursor-show-me-your-work",
+    0.13
+   ]
+  ],
+  "degraded": false,
+  "reason": ""
+ },
+ {
+  "prompt_sha256": "c88d822eb911714a943d6352c0644e3b4144efc0f5313e3b3f560a255f9de424",
+  "top": [
+   [
+    "cursor-why",
+    0.7
+   ],
+   [
+    "anti-sleep",
+    0.16
+   ],
+   [
+    "cursor-principle-fix-root-causes",
+    0.04
+   ]
+  ],
+  "degraded": false,
+  "reason": ""
+ },
+ {
+  "prompt_sha256": "1ef46e52319fe9dec82683fd2f455862c2fa20db671f97689d3b78e39a08a266",
+  "top": [
+   [
+    "cursor-principle-make-operations-idempotent",
+    0.4
+   ],
+   [
+    "bezalel-computer",
+    0.14
+   ],
+   [
+    "orchestration",
+    0.09
+   ]
+  ],
+  "degraded": false,
+  "reason": ""
+ },
+ {
+  "prompt_sha256": "d657e3164a5341eff4726bce69d3d4f200069530f5f5c30968f961bdb054de8a",
+  "top": [
+   [
+    "cursor-setup-pstack",
+    0.2
+   ],
+   [
+    "cursor-create-verification-skill",
+    0.12
+   ],
+   [
+    "cursor-maintain-verification-skill",
+    0.06999999999999999
+   ]
+  ],
+  "degraded": false,
+  "reason": ""
+ },
+ {
+  "prompt_sha256": "00d130fac3205f08b276815aafcc2298e6566d3356606186f59ec245c4ca5ac3",
+  "top": [
+   [
+    "cursor-verify-this",
+    0.35000000000000003
+   ],
+   [
+    "cursor-how",
+    0.16
+   ],
+   [
+    "cursor-why",
+    0.11
+   ]
+  ],
+  "degraded": false,
+  "reason": ""
+ },
+ {
+  "prompt_sha256": "c2cc99dff5c49e3dc21ffc6373e8cf3f32383e1f235d14a9fc9c73b9c6f9b385",
+  "top": [
+   [
+    "cursor-maintain-verification-skill",
+    0.26
+   ],
+   [
+    "cursor-create-verification-skill",
+    0.25
+   ],
+   [
+    "cursor-setup-pstack",
+    0.14
+   ]
+  ],
+  "degraded": false,
+  "reason": ""
+ },
+ {
+  "prompt_sha256": "1847673ab4c7a1adfef4c4f43d4718794b81d7837139b1a36b7d13a1f3ea9843",
+  "top": [
+   [
+    "cursor-thermo-nuclear-review",
+    0.58
+   ],
+   [
+    "security-hardening",
+    0.39
+   ],
+   [
+    "codex-review",
+    0.02
+   ]
+  ],
+  "degraded": false,
+  "reason": ""
+ },
+ {
+  "prompt_sha256": "d119233a85859769cfba20befa248c4c77b0afa260f4044a536e26da3c3a6d33",
+  "top": [
+   [
+    "cursor-recall",
+    0.39
+   ],
+   [
+    "cursor-what-did-i-get-done",
+    0.15000000000000002
+   ],
+   [
+    "unlazy",
+    0.13
+   ]
+  ],
+  "degraded": false,
+  "reason": ""
+ },
+ {
+  "prompt_sha256": "334bf6446c1e3bf7aa35515cda9167b9214a09becb82b99070e534eff1d187f9",
+  "top": [
+   [
+    "cursor-recall",
+    0.29000000000000004
+   ],
+   [
+    "bb-cli",
+    0.27
+   ],
+   [
+    "cursor-verify-this",
+    0.16
+   ]
+  ],
+  "degraded": false,
+  "reason": ""
+ }
+]

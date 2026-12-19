@@ -1,0 +1,13 @@
+[Unit]
+Description=Hollywool paid CI runner audit (ci-paid-audit)
+# Нарушение доходит до владельца только через контур оповещения хоста:
+# без этой строки юнит просто падает молча.
+OnFailure=hollywool-hw-work-failure@%N.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/Dev/hollywool-agents
+ExecStart=/usr/bin/python3 %h/Dev/hollywool-agents/orchestration/ci_paid_runner_audit.py --host-check
+# Нарушения и «не проверен <repo>» уходят в журнал юнита
+# (journalctl --user -u ci-paid-audit); отправка владельцу — только через
+# контур оповещения хоста, своего канала у сторожа нет.

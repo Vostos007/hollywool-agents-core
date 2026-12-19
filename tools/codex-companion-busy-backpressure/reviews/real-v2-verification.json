@@ -1,0 +1,186 @@
+{
+  "review_utc": "2026-10-29T22:22:33.686260+00:00",
+  "manifest_all_matched": true,
+  "manifest_files": 25,
+  "release": {
+    "event": "before_final_owner_release",
+    "monotonic_ns": 14216433371302,
+    "sentinel_pid": 45981,
+    "start_ticks": "1421528",
+    "utc": "2026-10-29T22:20:06.712572+00:00"
+  },
+  "sentinel_exit": {
+    "event": "process-exit",
+    "pid": 45981,
+    "start_ticks": "1421528",
+    "monotonic_ns": 14276459342949
+  },
+  "observed_exit": {
+    "after_release_seconds": 60.049605676,
+    "event": "natural_mcp_exit_observed",
+    "identity": null,
+    "monotonic_ns": 14276484201381,
+    "pid": 45981,
+    "start_ticks": "1421528",
+    "utc": "2026-10-29T22:21:06.763276+00:00"
+  },
+  "probe": {
+    "client": "post-natural-exit-probe",
+    "event": "rpc_request",
+    "id": 2,
+    "method": "thread/unsubscribe",
+    "monotonic_ns": 14276496354018,
+    "params": {
+      "threadId": "01a189bf-b823-73a2-9f7d-0f707ebe2428"
+    },
+    "utc": "2026-10-29T22:21:06.775561+00:00"
+  },
+  "cleanup": {
+    "event": "cleanup_start",
+    "monotonic_ns": 14276502695948,
+    "utc": "2026-10-29T22:21:06.781902+00:00"
+  },
+  "backend_after_shutdown": {
+    "event": "backend_exit_observed_after_shutdown",
+    "identity": {
+      "pid": 45926,
+      "start_ticks": "1421474",
+      "status": "absent"
+    },
+    "monotonic_ns": 14276591812494,
+    "utc": "2026-10-29T22:21:06.871010+00:00"
+  },
+  "specific_read_request_id": 4,
+  "specific_notice_before_reply": {
+    "client": "metadata-and-owner",
+    "event": "rpc_incoming",
+    "message": {
+      "emittedAtMs": 1793312406660,
+      "method": "deprecationNotice",
+      "params": {
+        "details": null,
+        "summary": "Full-history hydration is deprecated for paginated threads; omit `includeTurns` or set it to `false`, then page with `thread/turns/list` and `thread/items/list`."
+      }
+    },
+    "monotonic_ns": 14216382257225,
+    "utc": "2026-10-29T22:20:06.661457+00:00"
+  },
+  "unique_response_ids": [
+    "hw-response-1",
+    "hw-response-2"
+  ],
+  "unique_message_ids": [
+    "hw-message-1",
+    "hw-message-2"
+  ],
+  "local_model_requests": [
+    {
+      "authorization_present": false,
+      "client_address": "127.0.0.1",
+      "event": "loopback_model_request",
+      "index": 1,
+      "monotonic_ns": 14215754806401,
+      "path": "/v1/responses",
+      "utc": "2026-10-29T22:20:06.034002+00:00"
+    },
+    {
+      "authorization_present": false,
+      "client_address": "127.0.0.1",
+      "event": "loopback_model_request",
+      "index": 2,
+      "monotonic_ns": 14216317802803,
+      "path": "/v1/responses",
+      "utc": "2026-10-29T22:20:06.597002+00:00"
+    }
+  ],
+  "owned_identities_now": [
+    {
+      "pid": 45918,
+      "start_ticks": "1421460",
+      "status": "absent",
+      "review_current": {
+        "status": "absent"
+      }
+    },
+    {
+      "pid": 45926,
+      "start_ticks": "1421474",
+      "status": "absent",
+      "review_current": {
+        "status": "absent"
+      }
+    },
+    {
+      "pid": 45944,
+      "start_ticks": "1421492",
+      "status": "absent",
+      "review_current": {
+        "status": "absent"
+      }
+    },
+    {
+      "pid": 45956,
+      "start_ticks": "1421501",
+      "status": "absent",
+      "review_current": {
+        "status": "absent"
+      }
+    },
+    {
+      "pid": 45975,
+      "start_ticks": "1421526",
+      "status": "absent",
+      "review_current": {
+        "status": "absent"
+      }
+    },
+    {
+      "pid": 45981,
+      "start_ticks": "1421528",
+      "status": "absent",
+      "review_current": {
+        "status": "absent"
+      }
+    },
+    {
+      "pid": 46007,
+      "start_ticks": "1421577",
+      "status": "absent",
+      "review_current": {
+        "status": "absent"
+      }
+    },
+    {
+      "pid": 46014,
+      "start_ticks": "1421583",
+      "status": "absent",
+      "review_current": {
+        "status": "absent"
+      }
+    },
+    {
+      "pid": 46027,
+      "start_ticks": "1421610",
+      "status": "absent",
+      "review_current": {
+        "status": "absent"
+      }
+    },
+    {
+      "pid": 46040,
+      "start_ticks": "1421620",
+      "status": "absent",
+      "review_current": {
+        "status": "absent"
+      }
+    }
+  ],
+  "old_attempt1_zombie": {
+    "pid": 45412,
+    "ticks": "1366379",
+    "state": "Z",
+    "ppid": "1"
+  },
+  "observed_git_commands": [],
+  "no_total_network_claim": true
+}

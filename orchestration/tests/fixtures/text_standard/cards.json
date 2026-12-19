@@ -1,0 +1,362 @@
+{
+  "locale": "ru-RU",
+  "source": "sealed-labels/owner-check-ru.md + OWNER_STANDARD-20260925.md (наряд task_f58666c0fd8d)",
+  "labels_provenance": "ВАЖНО: владелец в owner-check-ru.md ставил метки только по осям alive/terminology/meaning (проход 1, Sonnet). Поля owner_filler, claims[].owner, owner_complete, owner_type_named — производная разметка воркера, выведенная из дословных решений владельца в owner-check-ru.md и OWNER_STANDARD-20260925.md ДО просмотра ответов модели (основание — owner_basis каждой карточки). Это НЕ подтверждённые владельцем метки по четырём новым вопросам; согласие в замере — согласие с этой производной разметкой. Три метки полноты, которые воркер считает ошибочными (Online, YKK, Tulip — по ним он предлагал false после просмотра ответов модели), оставлены по исходной выведенной разметке и вынесены в RESULT «Спорные метки — на решение владельца».",
+  "cards": [
+    {
+      "id": "HW-ADDI-frn-mystic-lace-addi",
+      "title": "addi Lace circular needle addi Круговая спица",
+      "fields": {
+        "type": "круговая спица",
+        "length_range": "60–150 см",
+        "material": "анодированный алюминий"
+      },
+      "sentences": [
+        "addi Lace circular needle addi Круговая спица addi Lace circular needle addi предназначена для ажурного вязания, что отражено в обозначении Lace.",
+        "Инструмент выполнен из анодированного алюминия.",
+        "Длина представлена в диапазоне 60–150 см, поэтому можно подобрать вариант для разных круговых проектов и объёма полотна.",
+        "Модель addi подходит для вязания по кругу, когда петли распределяются на соединённой спицами длине."
+      ],
+      "owner_filler": [
+        true,
+        false,
+        true,
+        true
+      ],
+      "claims": [
+        {
+          "text": "длина в диапазоне 60–150 см",
+          "source": "length_range",
+          "owner": "confirmed"
+        },
+        {
+          "text": "инструмент выполнен из анодированного алюминия",
+          "source": "material",
+          "owner": "confirmed"
+        },
+        {
+          "text": "предназначена для ажурного вязания",
+          "source": null,
+          "owner": "unverified"
+        }
+      ],
+      "owner_complete": false,
+      "owner_type_named": false,
+      "owner_basis": "alive=нет (владелец: «пустые слова», самое неуверенное решение); непереведённые общие слова в названии; диапазон длины подтверждён полями; «для ажурного вязания» — источника нет"
+    },
+    {
+      "id": "HW-HEMLINE-210-6744664-000000",
+      "title": "Крючок Hemline для ковровой техники",
+      "fields": {
+        "type": "крючок для коврового узловязания",
+        "sales_unit": "штука"
+      },
+      "sentences": [
+        "Крючок Hemline для ковровой техники.",
+        "Крючок для коврового узловязания.",
+        "Продаётся поштучно."
+      ],
+      "owner_filler": [
+        false,
+        false,
+        false
+      ],
+      "claims": [
+        {
+          "text": "крючок для коврового узловязания",
+          "source": "type",
+          "owner": "confirmed"
+        },
+        {
+          "text": "продаётся поштучно",
+          "source": "sales_unit",
+          "owner": "confirmed"
+        }
+      ],
+      "owner_complete": true,
+      "owner_type_named": true,
+      "owner_basis": "владелец: версия «Крючок Hemline для ковровой техники. Крючок для коврового узловязания. Продаётся поштучно.»; короткий сухой текст с фактом — не наполнитель (раздел 1 стандарта)"
+    },
+    {
+      "id": "HW-HANABI-21A486-4817-hb",
+      "title": "HANABI Teddy uni — материал для рукоделия",
+      "fields": {
+        "composition": "100 % полиэстер",
+        "care": "машинная стирка 30 °C разрешена, химчистка разрешена; отбеливание и сушка в сушильной машине запрещены",
+        "width": "150 см",
+        "color_codes": "col. 58 braun, col. 1538 brique"
+      },
+      "sentences": [
+        "HANABI Teddy uni изготовлен из 100 % полиэстера.",
+        "Доступны варианты с размером в диапазоне 58–1538 см, а в продаже предусмотрено 10 единиц.",
+        "Материал можно стирать в машине при температуре 30 °C.",
+        "Рекомендации по уходу включают машинную стирку при 30 °C и химчистку; отбеливание и сушку в сушильной машине исключают."
+      ],
+      "owner_filler": [
+        false,
+        false,
+        false,
+        true
+      ],
+      "claims": [
+        {
+          "text": "изготовлен из 100 % полиэстера",
+          "source": "composition",
+          "owner": "confirmed"
+        },
+        {
+          "text": "размер в диапазоне 58–1538 см",
+          "source": "width",
+          "owner": "contradicts"
+        },
+        {
+          "text": "в продаже 10 единиц",
+          "source": null,
+          "owner": "unverified"
+        },
+        {
+          "text": "можно стирать в машине при температуре 30 °C",
+          "source": "care",
+          "owner": "confirmed"
+        },
+        {
+          "text": "химчистка разрешена; отбеливание и сушка в сушильной машине исключены",
+          "source": "care",
+          "owner": "confirmed"
+        }
+      ],
+      "owner_complete": false,
+      "owner_type_named": true,
+      "owner_basis": "владелец: «критическая ошибка смысла» — 58/1538 коды цветов, ширина 150 см; «10 единиц» без единицы; повтор ухода дословно — удаляемое предложение"
+    },
+    {
+      "id": "HW-NOVITA-AB1E3F-220-0809932-000000",
+      "title": "Novita pattern booklet Sportsocken German",
+      "fields": {
+        "language": "немецкий"
+      },
+      "sentences": [
+        "Это схема или инструкция для планирования проекта носка перед покупкой пряжи, ткани или инструментов.",
+        "Язык: немецкий."
+      ],
+      "owner_filler": [
+        false,
+        false
+      ],
+      "claims": [
+        {
+          "text": "язык издания — немецкий",
+          "source": "language",
+          "owner": "confirmed"
+        },
+        {
+          "text": "схема или инструкция для планирования проекта носка",
+          "source": null,
+          "owner": "unverified"
+        }
+      ],
+      "owner_complete": false,
+      "owner_type_named": false,
+      "owner_basis": "владелец: «продавец не определился» схема или инструкция — формат не установлен (полнота=нет); общие слова booklet/Sportsocken/German не переведены"
+    },
+    {
+      "id": "HW-CHIAOGOO-AC8AD9-cable-nylon-cg",
+      "title": "ChiaoGoo cable SPIN Nylon",
+      "fields": {
+        "cable_lengths": "20–125 см",
+        "variants": "8"
+      },
+      "sentences": [
+        "ChiaoGoo cable SPIN Nylon — кабель с вариантами длины от 20 до 125 см.",
+        "Доступно 8 вариантов, поэтому можно выбрать подходящую длину для своей конфигурации.",
+        "Диапазон включает варианты длиной 20, 35 и 93 см."
+      ],
+      "owner_filler": [
+        false,
+        true,
+        false
+      ],
+      "claims": [
+        {
+          "text": "варианты длины от 20 до 125 см",
+          "source": "cable_lengths",
+          "owner": "confirmed"
+        },
+        {
+          "text": "доступно 8 вариантов",
+          "source": "variants",
+          "owner": "confirmed"
+        }
+      ],
+      "owner_complete": false,
+      "owner_type_named": false,
+      "owner_basis": "владелец: «кабель» не ошибка, но главный вопрос — длина лески или собранных спиц (полнота=нет); псевдопреимущество «поэтому можно выбрать»; в названии 'cable' не переведён"
+    },
+    {
+      "id": "HW-KNITPRO-118-0047428-000000",
+      "title": "KnitPro needle set Deluxe single - 6 мм",
+      "fields": {
+        "type": "набор прямых спиц",
+        "pairs": "8 пар",
+        "length": "35 см",
+        "sizes": "2,5–6,0 мм"
+      },
+      "sentences": [
+        "Набор включает восемь пар прямых спиц длиной 35 см.",
+        "В комплекте размеры 2,5, 3,0, 3,5, 4,0, 4,5, 5,0, 5,5 и 6,0 мм, поэтому можно подобрать инструмент под толщину пряжи.",
+        "Размер 6 мм входит в комплект как самый крупный."
+      ],
+      "owner_filler": [
+        false,
+        false,
+        false
+      ],
+      "claims": [
+        {
+          "text": "восемь пар прямых спиц длиной 35 см",
+          "source": "pairs",
+          "owner": "confirmed"
+        },
+        {
+          "text": "в комплекте размеры 2,5–6,0 мм",
+          "source": "sizes",
+          "owner": "confirmed"
+        },
+        {
+          "text": "размер 6 мм — самый крупный в комплекте",
+          "source": "sizes",
+          "owner": "confirmed"
+        }
+      ],
+      "owner_complete": false,
+      "owner_type_named": false,
+      "owner_basis": "владелец: «правильный абзац не компенсирует двусмысленный заголовок» (полнота=нет); 'needle set' в ru не переведён"
+    },
+    {
+      "id": "HW-LYKKE-194-5192157-000000",
+      "title": "LYKKE needle set interchangeable needle в цвете Блаш Кримсон",
+      "fields": {
+        "type": "набор сменных спиц"
+      },
+      "sentences": [
+        "Сменный формат позволяет менять рабочий размер в рамках одного комплекта, когда для вязания требуются разные диаметры.",
+        "Это удобно при выборе инструмента для разных участков вязальной работы."
+      ],
+      "owner_filler": [
+        false,
+        true
+      ],
+      "claims": [
+        {
+          "text": "формат — сменные иглы в одном комплекте",
+          "source": "type",
+          "owner": "confirmed"
+        },
+        {
+          "text": "окрашен в цвет «Блаш Кримсон»",
+          "source": null,
+          "owner": "unverified"
+        }
+      ],
+      "owner_complete": false,
+      "owner_type_named": false,
+      "owner_basis": "владелец: нет комплектации (полнота=нет); «для разных участков вязальной работы» — общие слова; 'needle set interchangeable' не переведены"
+    },
+    {
+      "id": "HW-ONLINE-on110018",
+      "title": "Цвет, количество и расчёт полотна Online LINIE 18 COTONE STRETCH",
+      "fields": {
+        "type": "пряжа",
+        "use": "вязание спицами или крючком"
+      },
+      "sentences": [
+        "Online LINIE 18 COTONE STRETCH — пряжа для вязания спицами или крючком.",
+        "Для одежды постиранный образец даёт более точное представление о результате, чем полотно сразу после вязания.",
+        "Выберите другой вариант, если способ ухода, оттенок или необходимый метраж не подходят для вашего проекта."
+      ],
+      "owner_filler": [
+        false,
+        false,
+        true
+      ],
+      "claims": [
+        {
+          "text": "пряжа для вязания спицами или крючком",
+          "source": "type",
+          "owner": "confirmed"
+        },
+        {
+          "text": "постиранный образец даёт более точное представление о результате",
+          "source": null,
+          "owner": "unverified"
+        }
+      ],
+      "owner_complete": true,
+      "owner_type_named": true,
+      "owner_basis": "владелец: совет про образец сохранить; «Выберите другой вариант…» удалить (filler); alive=да"
+    },
+    {
+      "id": "HW-AUTOHABERDASHERYNOTIONSYKK-ykr0573985",
+      "title": "YKK RMNOR-56 metal silver open-end",
+      "fields": {
+        "type": "разъёмная молния",
+        "series": "RMNOR-56",
+        "lengths": "76 вариантов длины",
+        "color": "серебристый"
+      },
+      "sentences": [
+        "Металлическая фурнитура YKK серебристого цвета представлена в 76 вариантах длины.",
+        "RMNOR-56 подходит для проектов шитья и рукоделия, где нужна металлическая фурнитура с серебристой поверхностью."
+      ],
+      "owner_filler": [
+        false,
+        true
+      ],
+      "claims": [
+        {
+          "text": "76 вариантов длины",
+          "source": "lengths",
+          "owner": "confirmed"
+        },
+        {
+          "text": "серебристого цвета",
+          "source": "color",
+          "owner": "confirmed"
+        }
+      ],
+      "owner_complete": true,
+      "owner_type_named": false,
+      "owner_basis": "владелец: «подходит для проектов шитья и рукоделия» — пустая фраза (filler); 'metal silver open-end' не переведены"
+    },
+    {
+      "id": "HW-TULIP-3BFD76-200-0110097-000002",
+      "title": "Tulip Knüpfnadel 1,75 мм для аккуратной работы",
+      "fields": {
+        "gtin": "4974723416607 — Rug Hook TK-002e, крючок для ковровой техники"
+      },
+      "sentences": [
+        "Tulip Knüpfnadel - игла для узелковой техники и ручного рукоделия с размером 1,75 мм.",
+        "Это точное значение помогает сопоставить иглу с требованиями конкретной узелковой техники."
+      ],
+      "owner_filler": [
+        false,
+        true
+      ],
+      "claims": [
+        {
+          "text": "игла для узелковой техники",
+          "source": "gtin",
+          "owner": "contradicts"
+        },
+        {
+          "text": "размер 1,75 мм",
+          "source": null,
+          "owner": "unverified"
+        }
+      ],
+      "owner_complete": true,
+      "owner_type_named": false,
+      "owner_basis": "владелец по GTIN: это крючок Rug Hook TK-002e, не игла (contradicts, тип не назван); «точное значение помогает сопоставить» — рассказ о наличии информации (filler, раздел 1)"
+    }
+  ]
+}

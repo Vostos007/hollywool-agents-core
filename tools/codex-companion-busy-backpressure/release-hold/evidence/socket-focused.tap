@@ -1,0 +1,54 @@
+✔ busy broker rejects overlapping expansion without a second app-server (980.409347ms)
+✔ readback during active work uses the existing backend and preserves output (683.4213ms)
+✔ idle full-history read keeps deprecationNotice on its requesting socket (181.108728ms)
+✔ concurrent bypass excludes full history, auth, config and unknown read options (231.738636ms)
+✔ delayed reordered reads isolate identical downstream IDs and preserve active output (771.764062ms)
+✔ interrupt does not acquire a new expansion slot (751.096902ms)
+✔ socket final-owner cleanup runs while another turn is active (535.281338ms)
+✔ broker unsubscribes a completed task thread when its client closes (216.363428ms)
+✔ broker keeps a resumed thread subscribed until its final client closes (461.0839ms)
+✔ broker holds a resume until an in-flight unsubscribe is confirmed (557.991959ms)
+✔ broker holds a reacquire until its failed release retry is acknowledged (3336.531704ms)
+✔ broker unsubscribes source and detached review threads (231.95461ms)
+✔ broker unsubscribes a forked thread when its client closes (201.286206ms)
+✔ broker unsubscribes when a client disconnects during an active turn (270.687207ms)
+✔ broker unsubscribes auto-subscribed subagent threads (206.962771ms)
+✔ broker tracks subagent subscriptions from collaboration items (199.282965ms)
+✔ broker unsubscribes a child thread created after its client disconnects (302.484039ms)
+✔ broker does not assign a delayed child thread to an unrelated active client (280.712904ms)
+✔ broker serializes subscription requests from one downstream client (566.742312ms)
+✔ broker replies to a failed resume even when the upstream unsubscribe hangs (220.780358ms)
+✔ broker keeps shared upstream subscriptions when one client explicitly unsubscribes (233.990198ms)
+✔ broker does not reclaim ownership from notifications during explicit unsubscribe (430.335093ms)
+✔ broker logs upstream unsubscribe failures (3329.775642ms)
+✔ broker retries a transient upstream unsubscribe failure (323.289931ms)
+✔ broker fails a resume when an in-flight unsubscribe outlives the bounded wait (202.368696ms)
+✔ broker keeps rejecting claims until a hung unsubscribe settles (181.623763ms)
+✔ broker rejects an explicit unsubscribe that would queue behind a hung cleanup (5210.150372ms)
+✔ broker rolls back child threads inherited through a failed provisional claim (486.637054ms)
+✔ broker retries cleanup when a client disconnects during a failing explicit unsubscribe (584.711233ms)
+✔ broker preserves an existing child when another client resumes its shared parent (401.528475ms)
+✔ broker releases a root returned after its downstream disconnects (370.499185ms)
+✔ broker releases a resume whose downstream disconnects during the unsubscribe gate (483.459595ms)
+✔ broker rolls back existing descendants acquired by a failed parent resume (173.3958ms)
+✖ broker preserves restored child relationships after an explicit unsubscribe fails (207.440099ms)
+ℹ tests 34
+ℹ suites 0
+ℹ pass 33
+ℹ fail 1
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 29079.304872
+
+✖ failing tests:
+
+test at tests/broker-subscriptions.test.mjs:867:1
+✖ broker preserves restored child relationships after an explicit unsubscribe fails (207.440099ms)
+  Error: Codex resource release is unconfirmed; new work is held until cleanup is acknowledged.
+      at Socket.<anonymous> (file:///workspace/companion-release-hold/patched/tests/broker-subscriptions.test.mjs:142:28)
+      at Socket.emit (node:events:509:28)
+      at addChunk (node:internal/streams/readable:563:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:514:3)
+      at Readable.push (node:internal/streams/readable:394:5)
+      at Pipe.onStreamRead (node:internal/stream_base_commons:189:23)

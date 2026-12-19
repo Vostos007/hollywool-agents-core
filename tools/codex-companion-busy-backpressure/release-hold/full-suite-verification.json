@@ -1,0 +1,471 @@
+{
+  "journal_sha256": "45b0a1fc30ce2658c2b0cb2dcfced4d890be0d4a93d8bba86b764e7f33de6965",
+  "starts": 69,
+  "recorded_exit_events": 67,
+  "missing_exit_mechanism": [
+    {
+      "event": "fake-app-server-start",
+      "pid": 22499,
+      "start_ticks": "1406252"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 22606,
+      "start_ticks": "1406686"
+    }
+  ],
+  "states_now": [
+    {
+      "event": "fake-app-server-start",
+      "pid": 22471,
+      "start_ticks": "1406182",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 22485,
+      "start_ticks": "1406206",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 22499,
+      "start_ticks": "1406252",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 22513,
+      "start_ticks": "1406311",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 22578,
+      "start_ticks": "1406643",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 22592,
+      "start_ticks": "1406664",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 22606,
+      "start_ticks": "1406686",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 22620,
+      "start_ticks": "1406711",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 22634,
+      "start_ticks": "1406732",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 22648,
+      "start_ticks": "1406754",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 22662,
+      "start_ticks": "1406782",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 22676,
+      "start_ticks": "1406809",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 22690,
+      "start_ticks": "1406862",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 22715,
+      "start_ticks": "1406884",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 22734,
+      "start_ticks": "1406906",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 22779,
+      "start_ticks": "1406952",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 22913,
+      "start_ticks": "1407284",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 22927,
+      "start_ticks": "1407315",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 22941,
+      "start_ticks": "1407336",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 22955,
+      "start_ticks": "1407357",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 22978,
+      "start_ticks": "1407878",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 22992,
+      "start_ticks": "1407926",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 23006,
+      "start_ticks": "1407987",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 23020,
+      "start_ticks": "1408031",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 23034,
+      "start_ticks": "1408065",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 23048,
+      "start_ticks": "1408115",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 23062,
+      "start_ticks": "1408136",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 23445,
+      "start_ticks": "1408468",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 23508,
+      "start_ticks": "1408570",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 23580,
+      "start_ticks": "1408644",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 23652,
+      "start_ticks": "1408732",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 23724,
+      "start_ticks": "1408800",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 23796,
+      "start_ticks": "1408879",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 23891,
+      "start_ticks": "1408950",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 24019,
+      "start_ticks": "1409035",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 24138,
+      "start_ticks": "1409147",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 24214,
+      "start_ticks": "1409195",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 24247,
+      "start_ticks": "1409225",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 24280,
+      "start_ticks": "1409259",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 24368,
+      "start_ticks": "1409334",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 24470,
+      "start_ticks": "1409409",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 24616,
+      "start_ticks": "1409504",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 24753,
+      "start_ticks": "1409592",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 24890,
+      "start_ticks": "1409697",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 25017,
+      "start_ticks": "1409792",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 25153,
+      "start_ticks": "1409940",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 25282,
+      "start_ticks": "1410082",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 25504,
+      "start_ticks": "1410311",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 25746,
+      "start_ticks": "1410694",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 25865,
+      "start_ticks": "1410781",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 26077,
+      "start_ticks": "1411071",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 26203,
+      "start_ticks": "1411377",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 26330,
+      "start_ticks": "1411461",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 26450,
+      "start_ticks": "1411555",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 26597,
+      "start_ticks": "1411661",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 26744,
+      "start_ticks": "1411749",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 26890,
+      "start_ticks": "1411838",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 27045,
+      "start_ticks": "1412076",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 27199,
+      "start_ticks": "1412249",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 27486,
+      "start_ticks": "1412650",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 27691,
+      "start_ticks": "1412909",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 27902,
+      "start_ticks": "1413068",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 28130,
+      "start_ticks": "1413299",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 28325,
+      "start_ticks": "1413458",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 28657,
+      "start_ticks": "1413841",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 28983,
+      "start_ticks": "1414365",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 29184,
+      "start_ticks": "1414522",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 29437,
+      "start_ticks": "1414674",
+      "state_now": "absent"
+    },
+    {
+      "event": "fake-app-server-start",
+      "pid": 29634,
+      "start_ticks": "1414815",
+      "state_now": "absent"
+    }
+  ],
+  "receipt": {
+    "sandbox": "/tmp/companion-upstream-fixture-ykzda9op",
+    "environment_names": [
+      "PATH",
+      "LANG",
+      "LC_ALL",
+      "HOME",
+      "CODEX_HOME",
+      "TMPDIR",
+      "COMPANION_TEST_SANDBOX",
+      "BUSY_EVIDENCE_DIR",
+      "SOURCE_ROOT",
+      "COMPANION_TEST_JOURNAL"
+    ],
+    "credential_environment": false,
+    "provider": "fake executable only",
+    "command": [
+      "node",
+      "--test",
+      "--test-concurrency=1",
+      "--test-timeout=30000",
+      "tests/broker-endpoint.test.mjs",
+      "tests/broker-expansion.test.mjs",
+      "tests/broker-subscriptions.test.mjs",
+      "tests/bump-version.test.mjs",
+      "tests/commands.test.mjs",
+      "tests/git.test.mjs",
+      "tests/process.test.mjs",
+      "tests/render.test.mjs",
+      "tests/runtime.test.mjs",
+      "tests/state.test.mjs"
+    ],
+    "exit": 0,
+    "elapsed": 97.2307870388031,
+    "fake_app_server_starts": 69,
+    "recorded_graceful_exits": 67,
+    "owned_remaining": []
+  }
+}

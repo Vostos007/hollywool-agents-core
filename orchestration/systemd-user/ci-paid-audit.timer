@@ -1,0 +1,11 @@
+[Unit]
+Description=Run paid CI runner audit once a day
+
+[Timer]
+OnBootSec=10min
+OnCalendar=daily
+Persistent=true
+Unit=ci-paid-audit.service
+
+[Install]
+WantedBy=timers.target

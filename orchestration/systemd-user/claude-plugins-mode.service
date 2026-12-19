@@ -1,0 +1,13 @@
+[Unit]
+Description=Снять запись группы с файлов состояния плагинов Claude
+# Claude Code переписывает known_marketplaces.json и installed_plugins.json
+# с umask запустившего процесса (у части лаунчеров 0002); наблюдатель
+# claude-plugins-mode.path запускает этот сервис сразу после записи.
+OnFailure=hollywool-hw-work-failure@%N.service
+
+[Service]
+Type=oneshot
+UMask=0077
+# Скрипт ставит install/install_claude_plugins_mode.sh: только два имени,
+# обычные файлы владельца, maxdepth 1 — ссылки и соседей не трогаем.
+ExecStart=%h/.local/bin/claude-plugins-mode

@@ -1,0 +1,13 @@
+[Unit]
+Description=Следить за правами файлов состояния плагинов Claude
+# Нарушение доходит до владельца через контур оповещения хоста; без этой
+# строки юнит просто падает молча (как у hw-run-night).
+OnFailure=hollywool-hw-work-failure@%N.service
+
+[Path]
+PathChanged=%h/.claude/plugins/known_marketplaces.json
+PathChanged=%h/.claude/plugins/installed_plugins.json
+Unit=claude-plugins-mode.service
+
+[Install]
+WantedBy=paths.target

@@ -1,0 +1,29 @@
+#!/bin/sh
+# gh-ledger: общий журнал обращений к GitHub (tools/gh_ledger.py).
+# Если модуль журнала пропал или не импортируется, режим exec всё равно
+# запускает настоящий gh (gh-real): журнал не должен ломать gh.
+core="$(dirname "$(readlink -f "$0")")/../tools/gh_ledger.py"
+here="$(dirname "$0")"
+exec python3 -I -B -c '
+import os, sys
+core, here, args = sys.argv[1], sys.argv[2], sys.argv[3:]
+try:
+    sys.path.insert(0, os.path.dirname(core))
+    import gh_ledger
+except Exception as exc:
+    if args[:1] != ["exec"]:
+        raise
+    rest = args[1:]
+    if rest[:1] == ["--"]:
+        rest = rest[1:]
+    print("gh-ledger: журнал недоступен (%s), gh идёт напрямую" % type(exc).__name__, file=sys.stderr)
+    local = os.path.join(here, "gh-real")
+    target = local if os.access(local, os.X_OK) else "gh-real"
+    try:
+        os.execvp(target, ["gh"] + rest)
+    except OSError:
+        print("gh: gh-real не найден", file=sys.stderr)
+        sys.exit(127)
+sys.argv = [core] + args
+sys.exit(gh_ledger.main(args))
+' "$core" "$here" "$@"

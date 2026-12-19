@@ -1,0 +1,50 @@
+{
+  "schema": 2,
+  "repository": "https://github.com/openai/codex-plugin-cc.git",
+  "base": "db52e28f4d9ded852ab3942cea316258ae4ef346",
+  "head": "162f7e8d5ca87a547555e7defd143a9c6ced832a",
+  "pr": "https://github.com/openai/codex-plugin-cc/pull/707",
+  "files": {
+    "plugins/codex/scripts/app-server-broker.mjs": {
+      "before": "08c88af645a853c862c761d594267c227f62e543153d36d0d6a6912f9a843721",
+      "after": "37295f917880ba8a1dfe35742dd738e2b0c8b1f8b23c75a1928dda5de75254f7",
+      "upstream_after": "d11e5c6c40d414445f110ae7ff7b52f658c17dc84cdc21b71035c9ccd75e4999"
+    },
+    "plugins/codex/scripts/lib/app-server-protocol.d.ts": {
+      "before": "2b040ea966c399ae67c68f36743b4677001a108e1a0d73f28fcd6570e7fade79",
+      "after": "5781f98e7fdd140e24764a30abbc0e07615499ed2f5319bcaa767a8f61ae26d0",
+      "upstream_after": "5781f98e7fdd140e24764a30abbc0e07615499ed2f5319bcaa767a8f61ae26d0"
+    },
+    "tests/broker-subscriptions.test.mjs": {
+      "before": null,
+      "after": "ca553e60bc94c6e0f5d8b654fa145a0d30ba166df99c7852dfe541d087a6edd7",
+      "upstream_after": "efb0707f5a829be979d28aba4ec40935a7c4b669ab3c1f55eeb6d404ce421051"
+    },
+    "tests/fake-codex-fixture.mjs": {
+      "before": "7e5518bff169eea30feea1a1d140674b7d4398ad8d1481a493b7d6c2402fa937",
+      "after": "8c151552b84df1dbe84940dfec745fab8a2f5d6a10784eae5ab584eae98b0f36",
+      "upstream_after": "7ac70609e31c27b32187dc2cc302fb3102162447d8d0676ef1c9b5a4a596b79c"
+    },
+    "plugins/codex/scripts/lib/codex.mjs": {
+      "before": "7d5324073c0479ec4cab8b1c1fb1fe401addebb7c64130118df7350fca0f6466",
+      "upstream_after": "7d5324073c0479ec4cab8b1c1fb1fe401addebb7c64130118df7350fca0f6466",
+      "after": "fa4736d1b7b85fc114cffdb8e868d78f62f348073e21d18419c6f0bc86f1119a"
+    },
+    "tests/runtime.test.mjs": {
+      "before": "284af6313c31acdea85dc9c62f1a212240b1673dbf773ab282074d3ac80f102b",
+      "upstream_after": "284af6313c31acdea85dc9c62f1a212240b1673dbf773ab282074d3ac80f102b",
+      "after": "61753296ead1d0c581181590a0959a6002b8f85700bf2f916bb1c4cf3b9cc47d"
+    }
+  },
+  "patches": [
+    {
+      "file": "pr707.patch",
+      "sha256": "1000addc8382024b6c0334f7f4df54303dd2f1ea003f3fc6fcbd072569cfe333"
+    },
+    {
+      "file": "safety-regressions.patch",
+      "sha256": "f82ab845cfb9f5966b531d792a110ec65f959507c4b1965a702991e731f564bc"
+    }
+  ],
+  "final_commit": "a9f46fcfbcb4e5a33a073a7f4ae9fa015ff274cb"
+}

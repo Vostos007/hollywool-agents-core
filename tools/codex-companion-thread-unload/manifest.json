@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "stacked_on": {
+    "package": "../codex-companion-idle-recycle",
+    "manifest_sha256": "5e4571062f29f102a699ce137a6eab5c5cbcd245c498401dd9073ad34d1c2d71"
+  },
+  "env": "HW_CODEX_THREAD_UNLOAD_DELAY_SEC",
+  "default_seconds": 0,
+  "files": {
+    "plugins/codex/scripts/lib/app-server.mjs": {
+      "before": "841646afab679de403ce2db04adaaa9546b22f2ae66454be5b0c2c7aa5477cd4",
+      "after": "f4e01cbcdfe150aa70c989c40b6e25b0d4397f914f1930fbdcaac6976436713b"
+    },
+    "tests/fake-codex-fixture.mjs": {
+      "before": "fec9febe8e204c3da927cec2564f54c31c6b9b03d995c094dca90af157d9e52b",
+      "after": "ba775de488c469497e7c6c2c91a00f81553468aa3f408deac6047a7dc9188294"
+    },
+    "tests/thread-unload.test.mjs": {
+      "before": null,
+      "after": "bea27b726e2f0c1a27d5e553ccb578deed736c94fe2820983fbffec43c3074dc"
+    }
+  },
+  "patch": {
+    "file": "thread-unload.patch",
+    "sha256": "63273aad123b62c06dccb3d7f762e4fd3417b0901e49581ca931a01d5b0e05a1"
+  }
+}

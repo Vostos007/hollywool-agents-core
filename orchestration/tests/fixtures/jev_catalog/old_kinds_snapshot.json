@@ -1,0 +1,90 @@
+{
+ "answers": {
+  "t-en": {
+   "advisory_only": true,
+   "answers": {
+    "decision": {
+     "choice": "ready",
+     "probabilities": {
+      "hold": 0.3333333333333333,
+      "ready": 0.3333333333333333,
+      "review": 0.3333333333333333
+     },
+     "type": "choice"
+    },
+    "english_evidence": {
+     "noul": 1.0,
+     "type": "noul"
+    }
+   },
+   "decision_mode": "shadow_advisory",
+   "kind": "catalog_en",
+   "publication_capable": false,
+   "selected_candidate_id": null,
+   "selected_probability": {
+    "decision": 0.3333333333333333
+   },
+   "shadow_threshold": 0.7,
+   "test_mode": true
+  },
+  "t-ph": {
+   "advisory_only": true,
+   "answers": {
+    "decision": {
+     "choice": "option-1",
+     "probabilities": {
+      "HOLD": 0.5,
+      "option-1": 0.5
+     },
+     "type": "choice"
+    },
+    "photo_evidence": {
+     "noul": 1.0,
+     "type": "noul"
+    },
+    "quality": {
+     "score": 9.0,
+     "type": "score"
+    }
+   },
+   "decision_mode": "shadow_advisory",
+   "kind": "catalog_photo",
+   "publication_capable": false,
+   "selected_candidate_id": "candidate-a",
+   "selected_probability": {
+    "decision": 0.5
+   },
+   "shadow_threshold": 0.7,
+   "test_mode": true
+  },
+  "t-tr": {
+   "advisory_only": true,
+   "answers": {
+    "decision": {
+     "choice": "ready",
+     "probabilities": {
+      "hold": 0.3333333333333333,
+      "ready": 0.3333333333333333,
+      "review": 0.3333333333333333
+     },
+     "type": "choice"
+    },
+    "translation_evidence": {
+     "noul": 1.0,
+     "type": "noul"
+    }
+   },
+   "decision_mode": "shadow_advisory",
+   "kind": "catalog_translation",
+   "publication_capable": false,
+   "selected_candidate_id": null,
+   "selected_probability": {
+    "decision": 0.3333333333333333
+   },
+   "shadow_threshold": 0.7,
+   "test_mode": true
+  }
+ },
+ "request_sha256": "5ad274cc298e4923562aca45a1c6519f4de570a357ad8f57e72c7cd78c47e8bf",
+ "rules_hash": "622e31a4b9205aebf7ffa5ffa4be20b60132e27a09f6a5fa5f94ee7447934e02"
+}

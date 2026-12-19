@@ -1,0 +1,38 @@
+{
+  "sandbox": "/tmp/companion-upstream-fixture-ykzda9op",
+  "environment_names": [
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "HOME",
+    "CODEX_HOME",
+    "TMPDIR",
+    "COMPANION_TEST_SANDBOX",
+    "BUSY_EVIDENCE_DIR",
+    "SOURCE_ROOT",
+    "COMPANION_TEST_JOURNAL"
+  ],
+  "credential_environment": false,
+  "provider": "fake executable only",
+  "command": [
+    "node",
+    "--test",
+    "--test-concurrency=1",
+    "--test-timeout=30000",
+    "tests/broker-endpoint.test.mjs",
+    "tests/broker-expansion.test.mjs",
+    "tests/broker-subscriptions.test.mjs",
+    "tests/bump-version.test.mjs",
+    "tests/commands.test.mjs",
+    "tests/git.test.mjs",
+    "tests/process.test.mjs",
+    "tests/render.test.mjs",
+    "tests/runtime.test.mjs",
+    "tests/state.test.mjs"
+  ],
+  "exit": 0,
+  "elapsed": 97.2307870388031,
+  "fake_app_server_starts": 69,
+  "recorded_graceful_exits": 67,
+  "owned_remaining": []
+}

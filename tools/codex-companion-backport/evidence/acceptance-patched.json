@@ -1,0 +1,19 @@
+{
+  "mode": "patched",
+  "root": "/tmp/hw-companion-canary-a7tvkpjp",
+  "external_model_turns": 0,
+  "credentials_copied": false,
+  "broker_sha256": "37295f917880ba8a1dfe35742dd738e2b0c8b1f8b23c75a1928dda5de75254f7",
+  "codex_version": "codex-cli 0.162.0",
+  "thread_id": "01a188f0-37ed-7fb1-8578-9c3f07c86906",
+  "sentinel_pid": 17600,
+  "natural_exit": true,
+  "after_close_seconds": 60.029,
+  "broker_responsive_after_watch": true,
+  "subscription_probe": {
+    "status": "notLoaded"
+  },
+  "passed": true,
+  "local_mock_requests": 0,
+  "owned_live_after_cleanup": []
+}

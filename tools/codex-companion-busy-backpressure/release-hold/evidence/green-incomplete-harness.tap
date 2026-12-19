@@ -1,0 +1,28 @@
+✔ hung release rejects independent admissions on repeated cycles before upstream (48.379878ms)
+✔ readback, interrupt and explicit cleanup remain usable during release hold (4.7716ms)
+✔ only the final confirmed release reopens admission (4.731962ms)
+✔ exhausted retries retain hold and never grow subscriptions (2912.156724ms)
+✔ malformed acknowledgement cannot reopen admissions (13.905337ms)
+✔ same socket owned continuation and other shared owner survive unrelated debt (5.343333ms)
+✔ an active foreign stream keeps notifications and completion during a cleanup hold (5.562657ms)
+✔ successful repeated release cycles admit subsequent work without debt (11.033959ms)
+✔ debt arising after initial admission is checked again before forwarding (8.232915ms)
+
+Interrupted while running:
+
+⚠ release-hold.test.mjs (release-hold.test.mjs:1:1)
+✖ release-hold.test.mjs (147367.962955ms)
+ℹ tests 10
+ℹ suites 0
+ℹ pass 9
+ℹ fail 0
+ℹ cancelled 1
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 147376.76027
+
+✖ failing tests:
+
+test at release-hold.test.mjs:1:1
+✖ release-hold.test.mjs (147367.962955ms)
+  'Promise resolution is still pending but the event loop has already resolved'

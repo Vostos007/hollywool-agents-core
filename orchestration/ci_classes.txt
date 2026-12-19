@@ -1,0 +1,36 @@
+# Список папок по классам правок для hollywool-agents.
+# Формат читает orchestration/ci_decision.py: `ordinary <папка>` или `risky <папка>`.
+# Всё не перечисленное (включая файлы в корне) считается рискованным.
+# Рискованное: деньги, оплата, остатки, цены, витрина, данные клиентов, а также
+# живая установка, доступы и сами проверки CI этого репозитория.
+# Расширять risky можно без владельца, сужать только владелец.
+
+# Обычное: отчёты задач, документация, тесты (включая тесты оркестрации),
+# заготовки.
+ordinary .agent/
+ordinary acceptance/
+ordinary adapters/
+ordinary docs/
+ordinary orchestration/tests/
+ordinary skills/
+ordinary tests/
+
+# Рискованное: рабочие команды, охранные хуки, установка, механика CI.
+# orchestration сужен решением владельца (ревью ci-flow 04, круг 2):
+# тесты обычны, остальная механика рискованна; корневые модули orchestration/
+# не перечислены и остаются рискованными по умолчанию.
+risky .github/
+risky bin/
+risky hooks/
+risky install/
+risky ops/
+risky orchestration/briefs/
+risky orchestration/docs/
+risky orchestration/jev/
+risky orchestration/models/
+risky orchestration/systemd/
+risky orchestration/systemd-user/
+risky platforms/
+risky root-scripts/
+risky templates/
+risky tools/

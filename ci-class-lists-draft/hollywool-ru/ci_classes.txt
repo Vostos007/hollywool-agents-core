@@ -1,0 +1,51 @@
+# Черновик списка папок по классам правок для hollywool-ru.
+# Формат читает orchestration/ci_decision.py (hollywool-agents).
+# Всё не перечисленное (включая файлы в корне) считается рискованным.
+# Каталог целиком ordinary допустим, только если ни один файл в нём не читается
+# кодом, который пишет в магазин, и не задаёт проверки CI или защитные хуки.
+
+# Обычное: документация (без читаемых кодом карт), тесты, отчёты, архив, схемы.
+ordinary .agent/
+ordinary .agents/
+ordinary .ask/
+ordinary .claude/commands/
+ordinary .claude/skills/
+ordinary .codex/inbox/
+ordinary .codex/skills/
+ordinary .playwright-cli/
+ordinary .scratch/
+ordinary .serena/
+ordinary archives/
+ordinary docs/
+ordinary fixtures/
+ordinary graphify-out/
+ordinary reports/
+ordinary schema/
+ordinary tests/
+
+# Рискованное: витрина, промо и скидки, патчи боевого, деплой, доступы, CI.
+risky .codex_deploy/
+risky .github/
+risky .githooks/
+risky bonus-cap-patch/
+risky freedesc-cli-patch/
+risky gates/
+risky local/
+risky monitoring/
+risky ops/
+risky patches/
+risky redesign/
+risky rp-fallback/
+risky scripts/
+risky skills/
+risky src/
+risky stand-mirror/
+risky tools/
+
+# Исключения внутри docs/: карты и договоры, которые читает код витрины и тесты.
+# docs/kb — STAFF_ROLES.md (карта доступа входа за клиента, содержание сверяет
+# test_staff_login_guard), MAIL_TEMPLATES (карта писем hw_mail_*), недельные
+# отчёты; docs/agent — README читает код; docs/handoff — live-assets-handoff.
+risky docs/agent/
+risky docs/handoff/
+risky docs/kb/

@@ -1,0 +1,11 @@
+{
+  "companion_final": "a9f46fcfbcb4e5a33a073a7f4ae9fa015ff274cb",
+  "full_tests": {"passed": 119, "failed": 0, "skipped": 0},
+  "packaging_tests": {"passed": 4, "failed": 0},
+  "typecheck_exit": 0,
+  "broker_syntax_exit": 0,
+  "capture_module_syntax_exit": 0,
+  "companion_git_diff_check_exit": 0,
+  "raw_logs": "Lossless gzip, original stdout bytes preserved. Empty typecheck log is expected.",
+  "fixture_cleanup": {"verified_brokers": 154, "captured_owned_processes": 308, "forced_owned_pids": [], "live_owned_remaining": []}
+}

@@ -1,0 +1,22 @@
+{
+  "tests/broker-expansion.test.mjs": {
+    "before": "56ab2bbb6ced744bea300b0b3cf0b1edf4b3ed9985a21918c0dc23902a89e8da",
+    "after": "e2edc466caaab897fcd14d15e129215b61a54f965ff99aa85643c1cb4f097691"
+  },
+  "tests/broker-subscriptions.test.mjs": {
+    "before": "ca553e60bc94c6e0f5d8b654fa145a0d30ba166df99c7852dfe541d087a6edd7",
+    "after": "c282086aaaf9a6e6841ad54b4a81ed52212977d70ebdfb8fdcd20827cead8d3d"
+  },
+  "tests/runtime.test.mjs": {
+    "before": "61753296ead1d0c581181590a0959a6002b8f85700bf2f916bb1c4cf3b9cc47d",
+    "after": "4be083b4870ff7bebc6bbd0243802c0af95e0ee175935010c8f5bd9c10913d21"
+  },
+  "tests/helpers.mjs": {
+    "before": "b2b6e9d86b4fba0c1d729eeaa167df4819c3da76d503ab88444d0f3c0d7d63e4",
+    "after": "3501e78a7d2be3e6813da6b907eebf9b3a02592cc1db05335a346cba96a84cfb"
+  },
+  "tests/fake-codex-fixture.mjs": {
+    "before": "8c151552b84df1dbe84940dfec745fab8a2f5d6a10784eae5ab584eae98b0f36",
+    "after": "e2f08e23ac0dd07f936afa8bb56ac7d888000cd2d43ab9df735e6e83b496631b"
+  }
+}

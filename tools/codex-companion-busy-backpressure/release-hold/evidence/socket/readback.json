@@ -1,0 +1,256 @@
+{
+  "name": "readback",
+  "root": "/tmp/companion-upstream-fixture-4ax9hl9o/tmp/companion-busy-gDPyQT",
+  "broker": {
+    "pid": 5544,
+    "start_ticks": "1378063"
+  },
+  "servers_started": [
+    {
+      "event": "server-start",
+      "pid": 5558,
+      "ppid": 5544,
+      "start_ticks": "1378071",
+      "monotonic_ns": "13780763209022"
+    }
+  ],
+  "servers_exited": [
+    {
+      "event": "server-exit",
+      "pid": 5558,
+      "ppid": 5544,
+      "start_ticks": "1378071",
+      "monotonic_ns": "13781305315046",
+      "code": 0
+    }
+  ],
+  "worker_results": [
+    {
+      "pid": 5567,
+      "ticks": "1378079",
+      "code": 0,
+      "signal": null,
+      "stdout": "{\"result\":{\"status\":0,\"threadId\":\"thr_5558_1\",\"turnId\":\"turn_thr_5558_1\",\"finalMessage\":\"preserved:bounded task\",\"reasoningSummary\":[],\"turn\":{\"id\":\"turn_thr_5558_1\",\"status\":\"completed\",\"items\":[]},\"error\":null,\"stderr\":\"\",\"fileChanges\":[],\"touchedFiles\":[],\"commandExecutions\":[]}}\n",
+      "stderr": ""
+    },
+    {
+      "pid": 5589,
+      "ticks": "1378101",
+      "code": 0,
+      "signal": null,
+      "stdout": "{\"result\":{\"id\":\"thr_5558_1\",\"name\":\"Codex Companion Task held\",\"ephemeral\":false,\"status\":{\"type\":\"idle\"},\"turns\":[]}}\n",
+      "stderr": ""
+    }
+  ],
+  "owned_identities": [
+    {
+      "role": "broker",
+      "pid": 5544,
+      "start_ticks": "1378063"
+    },
+    {
+      "role": "witness",
+      "pid": 5545,
+      "start_ticks": "1378064"
+    },
+    {
+      "role": "worker",
+      "pid": 5567,
+      "start_ticks": "1378079"
+    },
+    {
+      "role": "worker",
+      "pid": 5589,
+      "start_ticks": "1378101"
+    },
+    {
+      "role": "fake-app-server",
+      "pid": 5558,
+      "start_ticks": "1378071"
+    }
+  ],
+  "witness_preserved_across_broker_teardown": true,
+  "owned_live_after_cleanup": [],
+  "journal": [
+    {
+      "event": "server-start",
+      "pid": 5558,
+      "ppid": 5544,
+      "start_ticks": "1378071",
+      "monotonic_ns": "13780763209022"
+    },
+    {
+      "event": "rpc-request",
+      "pid": 5558,
+      "ppid": 5544,
+      "start_ticks": "1378071",
+      "monotonic_ns": "13780772596572",
+      "request_id": 1,
+      "method": "initialize",
+      "params": {
+        "clientInfo": {
+          "title": "Codex Plugin",
+          "name": "Claude Code",
+          "version": "1.0.6"
+        },
+        "capabilities": {
+          "experimentalApi": false,
+          "requestAttestation": false,
+          "optOutNotificationMethods": [
+            "item/agentMessage/delta",
+            "item/reasoning/summaryTextDelta",
+            "item/reasoning/summaryPartAdded",
+            "item/reasoning/textDelta"
+          ]
+        }
+      }
+    },
+    {
+      "event": "rpc-request",
+      "pid": 5558,
+      "ppid": 5544,
+      "start_ticks": "1378071",
+      "monotonic_ns": "13781002931317",
+      "request_id": 2,
+      "method": "thread/start",
+      "params": {
+        "cwd": "/tmp/companion-upstream-fixture-4ax9hl9o/tmp/companion-busy-gDPyQT/work",
+        "model": null,
+        "approvalPolicy": "never",
+        "sandbox": "read-only",
+        "serviceName": "claude_code_codex_plugin",
+        "ephemeral": false
+      }
+    },
+    {
+      "event": "thread-start",
+      "pid": 5558,
+      "ppid": 5544,
+      "start_ticks": "1378071",
+      "monotonic_ns": "13781003030540",
+      "thread_id": "thr_5558_1"
+    },
+    {
+      "event": "rpc-request",
+      "pid": 5558,
+      "ppid": 5544,
+      "start_ticks": "1378071",
+      "monotonic_ns": "13781005556692",
+      "request_id": 3,
+      "method": "thread/name/set",
+      "params": {
+        "threadId": "thr_5558_1",
+        "name": "Codex Companion Task held"
+      }
+    },
+    {
+      "event": "rpc-request",
+      "pid": 5558,
+      "ppid": 5544,
+      "start_ticks": "1378071",
+      "monotonic_ns": "13781007461752",
+      "request_id": 4,
+      "method": "turn/start",
+      "params": {
+        "threadId": "thr_5558_1",
+        "input": [
+          {
+            "type": "text",
+            "text": "bounded task",
+            "text_elements": []
+          }
+        ],
+        "model": null,
+        "effort": null,
+        "outputSchema": null
+      }
+    },
+    {
+      "event": "turn-start",
+      "pid": 5558,
+      "ppid": 5544,
+      "start_ticks": "1378071",
+      "monotonic_ns": "13781007785985",
+      "thread_id": "thr_5558_1",
+      "turn_id": "turn_thr_5558_1"
+    },
+    {
+      "event": "rpc-request",
+      "pid": 5558,
+      "ppid": 5544,
+      "start_ticks": "1378071",
+      "monotonic_ns": "13781267985430",
+      "request_id": 5,
+      "method": "thread/list",
+      "params": {
+        "cwd": "/tmp/companion-upstream-fixture-4ax9hl9o/tmp/companion-busy-gDPyQT/work",
+        "limit": 20,
+        "sortKey": "updated_at",
+        "sourceKinds": [
+          "appServer"
+        ],
+        "searchTerm": "Codex Companion Task"
+      }
+    },
+    {
+      "event": "rpc-request",
+      "pid": 5558,
+      "ppid": 5544,
+      "start_ticks": "1378071",
+      "monotonic_ns": "13781282834577",
+      "request_id": 6,
+      "method": "thread/read",
+      "params": {
+        "threadId": "thr_5558_1",
+        "includeTurns": false
+      }
+    },
+    {
+      "event": "read-reply",
+      "pid": 5558,
+      "ppid": 5544,
+      "start_ticks": "1378071",
+      "monotonic_ns": "13781283013927",
+      "request_id": 6,
+      "thread_id": "thr_5558_1"
+    },
+    {
+      "event": "turn-completed",
+      "pid": 5558,
+      "ppid": 5544,
+      "start_ticks": "1378071",
+      "monotonic_ns": "13781291314231",
+      "thread_id": "thr_5558_1",
+      "turn_id": "turn_thr_5558_1",
+      "status": "completed"
+    },
+    {
+      "event": "rpc-request",
+      "pid": 5558,
+      "ppid": 5544,
+      "start_ticks": "1378071",
+      "monotonic_ns": "13781297004388",
+      "request_id": 7,
+      "method": "thread/unsubscribe",
+      "params": {
+        "threadId": "thr_5558_1"
+      }
+    },
+    {
+      "event": "unsubscribe",
+      "pid": 5558,
+      "ppid": 5544,
+      "start_ticks": "1378071",
+      "monotonic_ns": "13781297053568",
+      "thread_id": "thr_5558_1"
+    },
+    {
+      "event": "server-exit",
+      "pid": 5558,
+      "ppid": 5544,
+      "start_ticks": "1378071",
+      "monotonic_ns": "13781305315046",
+      "code": 0
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "measured": "2026-09-21",
+  "run": "python3 -m orchestration.jev.doc_stale --roots orchestration/tests/fixtures/doc_stale --since 2026-09-20T09:00 --keyed --json (прогон 2 из 3, JEV_MAX_COST_PER_RUN=0.30)",
+  "threshold": 0.7,
+  "sections": {
+    "Воркер по умолчанию": {"expect": "stale", "noul": 0.89},
+    "Запуск полосы": {"expect": "stale", "noul": 0.94},
+    "Артефакты задачи": {"expect": "stale", "noul": 0.86},
+    "Доставка сдачи": {"expect": "stale", "noul": 0.84},
+    "Ключ Jev": {"expect": "current", "noul": 0.25},
+    "Проверяющий по умолчанию": {"expect": "current", "noul": 0.19},
+    "Глоссарий": {"expect": "current", "noul": 0.21},
+    "Язык ответов": {"expect": "current", "noul": 0.12}
+  }
+}

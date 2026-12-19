@@ -1,0 +1,12 @@
+[Unit]
+Description=hw-ci queue watch: облако CI только при стоящей очереди (решение владельца 24.11)
+# Сбой gh/сети сторож обрабатывает сам (decision=fail в журнале, код 0);
+# OnFailure — на случай непредвиденного падения. Если на машине нет юнита
+# оповещения hollywool-hw-work-failure@.service — уберите эту строку.
+OnFailure=hollywool-hw-work-failure@%N.service
+
+[Service]
+Type=oneshot
+# Путь к чекауту hollywool-agents; поправьте, если репозиторий живёт в другом месте.
+WorkingDirectory=%h/Dev/hollywool-agents
+ExecStart=/usr/bin/python3 %h/Dev/hollywool-agents/install/ci/queue_watch.py

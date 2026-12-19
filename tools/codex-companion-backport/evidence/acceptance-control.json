@@ -1,0 +1,19 @@
+{
+  "mode": "control",
+  "root": "/tmp/hw-companion-canary-59bn1pwe",
+  "external_model_turns": 0,
+  "credentials_copied": false,
+  "broker_sha256": "08c88af645a853c862c761d594267c227f62e543153d36d0d6a6912f9a843721",
+  "codex_version": "codex-cli 0.162.0",
+  "thread_id": "01a188f0-3d82-7ee0-84f0-5311453285f2",
+  "sentinel_pid": 17703,
+  "natural_exit": false,
+  "after_close_seconds": 90.001,
+  "broker_responsive_after_watch": true,
+  "subscription_probe": {
+    "status": "unsubscribed"
+  },
+  "passed": true,
+  "local_mock_requests": 0,
+  "owned_live_after_cleanup": []
+}

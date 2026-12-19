@@ -1,0 +1,547 @@
+TAP version 13
+# Subtest: fresh workspace obtains actual chatgpt fixture status through one lifecycle start
+ok 1 - fresh workspace obtains actual chatgpt fixture status through one lifecycle start
+  ---
+  duration_ms: 34.282069
+  type: 'test'
+  ...
+# Subtest: fresh workspace obtains actual apiKey fixture status through one lifecycle start
+ok 2 - fresh workspace obtains actual apiKey fixture status through one lifecycle start
+  ---
+  duration_ms: 10.463929
+  type: 'test'
+  ...
+# Subtest: fresh workspace obtains actual noAuth fixture status through one lifecycle start
+ok 3 - fresh workspace obtains actual noAuth fixture status through one lifecycle start
+  ---
+  duration_ms: 12.673285
+  type: 'test'
+  ...
+# Subtest: fresh workspace preserves a positively reported logged-out state
+ok 4 - fresh workspace preserves a positively reported logged-out state
+  ---
+  duration_ms: 8.954292
+  type: 'test'
+  ...
+# Subtest: verified existing broker is reused without expansion
+ok 5 - verified existing broker is reused without expansion
+  ---
+  duration_ms: 13.695257
+  type: 'test'
+  ...
+# Subtest: legacy state remains held and auth remains unknown
+ok 6 - legacy state remains held and auth remains unknown
+  ---
+  duration_ms: 8.512907
+  type: 'test'
+  ...
+# Subtest: mismatch state remains held and auth remains unknown
+ok 7 - mismatch state remains held and auth remains unknown
+  ---
+  duration_ms: 6.514596
+  type: 'test'
+  ...
+# Subtest: unavailable state remains held and auth remains unknown
+ok 8 - unavailable state remains held and auth remains unknown
+  ---
+  duration_ms: 160.024976
+  type: 'test'
+  ...
+# Subtest: corrupt state is preserved without replacement or false logout
+ok 9 - corrupt state is preserved without replacement or false logout
+  ---
+  duration_ms: 4.982717
+  type: 'test'
+  ...
+# Subtest: verified explicit endpoint route options-env performs no startup
+ok 10 - verified explicit endpoint route options-env performs no startup
+  ---
+  duration_ms: 8.423625
+  type: 'test'
+  ...
+# Subtest: verified explicit endpoint route ambient-env performs no startup
+ok 11 - verified explicit endpoint route ambient-env performs no startup
+  ---
+  duration_ms: 10.451496
+  type: 'test'
+  ...
+# Subtest: unknown explicit endpoint never becomes an authorized fresh start
+ok 12 - unknown explicit endpoint never becomes an authorized fresh start
+  ---
+  duration_ms: 3.05218
+  type: 'test'
+  ...
+# Subtest: RPC error at account/read is unknown and never replayed
+ok 13 - RPC error at account/read is unknown and never replayed
+  ---
+  duration_ms: 7.837073
+  type: 'test'
+  ...
+# Subtest: RPC error at config/read is unknown and never replayed
+ok 14 - RPC error at config/read is unknown and never replayed
+  ---
+  duration_ms: 8.672587
+  type: 'test'
+  ...
+# Subtest: RPC error at initialize is unknown and never replayed
+ok 15 - RPC error at initialize is unknown and never replayed
+  ---
+  duration_ms: 5.70318
+  type: 'test'
+  ...
+# Subtest: transport ENOENT after entering auth read has no retry
+ok 16 - transport ENOENT after entering auth read has no retry
+  ---
+  duration_ms: 6.83414
+  type: 'test'
+  ...
+# Subtest: transport ECONNREFUSED after entering auth read has no retry
+ok 17 - transport ECONNREFUSED after entering auth read has no retry
+  ---
+  duration_ms: 7.354679
+  type: 'test'
+  ...
+# Subtest: uncertain startup identity remains recorded across a later probe
+ok 18 - uncertain startup identity remains recorded across a later probe
+  ---
+  duration_ms: 157.241615
+  type: 'test'
+  ...
+# Subtest: parallel probes serialize startup; busy replies remain unknown without direct fallback
+ok 19 - parallel probes serialize startup; busy replies remain unknown without direct fallback
+  ---
+  duration_ms: 167.274109
+  type: 'test'
+  ...
+# Subtest: missing CLI is not a claim about account login
+ok 20 - missing CLI is not a claim about account login
+  ---
+  duration_ms: 4.49359
+  type: 'test'
+  ...
+# Subtest: setup readiness stays boolean false while auth is unknown
+ok 21 - setup readiness stays boolean false while auth is unknown
+  ---
+  duration_ms: 3.785447
+  type: 'test'
+  ...
+# Subtest: setup consumer preserves known chatgpt status
+ok 22 - setup consumer preserves known chatgpt status
+  ---
+  duration_ms: 11.249111
+  type: 'test'
+  ...
+# Subtest: setup consumer preserves known apiKey status
+ok 23 - setup consumer preserves known apiKey status
+  ---
+  duration_ms: 11.596409
+  type: 'test'
+  ...
+# Subtest: setup consumer preserves known noAuth status
+ok 24 - setup consumer preserves known noAuth status
+  ---
+  duration_ms: 11.181624
+  type: 'test'
+  ...
+# Subtest: setup consumer preserves known loggedOut status
+ok 25 - setup consumer preserves known loggedOut status
+  ---
+  duration_ms: 11.832261
+  type: 'test'
+  ...
+# Subtest: setup consumer never prescribes login after failed account/read
+ok 26 - setup consumer never prescribes login after failed account/read
+  ---
+  duration_ms: 8.316613
+  type: 'test'
+  ...
+# Subtest: setup consumer never prescribes login after failed config/read
+ok 27 - setup consumer never prescribes login after failed config/read
+  ---
+  duration_ms: 8.931946
+  type: 'test'
+  ...
+# Subtest: mismatched explicit endpoint stays unknown without expansion: ambient=false
+ok 28 - mismatched explicit endpoint stays unknown without expansion: ambient=false
+  ---
+  duration_ms: 3.2882
+  type: 'test'
+  ...
+# Subtest: mismatched explicit endpoint stays unknown without expansion: ambient=true
+ok 29 - mismatched explicit endpoint stays unknown without expansion: ambient=true
+  ---
+  duration_ms: 4.1896
+  type: 'test'
+  ...
+# Subtest: silent account/read times out once and discards its late reply
+not ok 30 - silent account/read times out once and discards its late reply
+  ---
+  duration_ms: 256.495227
+  type: 'test'
+  location: '/workspace/companion-auth-probe-fix/auth-probe.test.mjs:314:3'
+  failureType: 'testCodeFailure'
+  error: |-
+    status probe must settle before fixture guard
+    
+    false !== true
+    
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: true
+  actual: false
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (file:///workspace/companion-auth-probe-fix/auth-probe.test.mjs:317:12)
+    async Test.run (node:internal/test_runner/test:1389:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:960:7)
+  ...
+# Subtest: silent config/read times out once and discards its late reply
+not ok 31 - silent config/read times out once and discards its late reply
+  ---
+  duration_ms: 255.253578
+  type: 'test'
+  location: '/workspace/companion-auth-probe-fix/auth-probe.test.mjs:314:3'
+  failureType: 'testCodeFailure'
+  error: |-
+    status probe must settle before fixture guard
+    
+    false !== true
+    
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: true
+  actual: false
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (file:///workspace/companion-auth-probe-fix/auth-probe.test.mjs:317:12)
+    async Test.run (node:internal/test_runner/test:1389:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:960:7)
+  ...
+# Subtest: one status deadline covers the complete account/config chain
+not ok 32 - one status deadline covers the complete account/config chain
+  ---
+  duration_ms: 66.195453
+  type: 'test'
+  location: '/workspace/companion-auth-probe-fix/auth-probe.test.mjs:333:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    Expected values to be strictly equal:
+    
+    true !== null
+    
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: ~
+  actual: true
+  operator: 'strictEqual'
+  stack: |-
+    unknown (file:///workspace/companion-auth-probe-fix/auth-probe.test.mjs:152:10)
+    TestContext.<anonymous> (file:///workspace/companion-auth-probe-fix/auth-probe.test.mjs:336:39)
+    async Test.run (node:internal/test_runner/test:1389:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:960:7)
+  ...
+# Subtest: status deadline is cleared on success
+not ok 33 - status deadline is cleared on success
+  ---
+  duration_ms: 10.650688
+  type: 'test'
+  location: '/workspace/companion-auth-probe-fix/auth-probe.test.mjs:344:3'
+  failureType: 'testCodeFailure'
+  error: |-
+    Expected values to be strictly equal:
+    
+    0 !== 1
+    
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 1
+  actual: 0
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (file:///workspace/companion-auth-probe-fix/auth-probe.test.mjs:353:12)
+    async Test.run (node:internal/test_runner/test:1389:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:960:7)
+  ...
+# Subtest: status deadline is cleared on account-error
+not ok 34 - status deadline is cleared on account-error
+  ---
+  duration_ms: 9.652893
+  type: 'test'
+  location: '/workspace/companion-auth-probe-fix/auth-probe.test.mjs:344:3'
+  failureType: 'testCodeFailure'
+  error: |-
+    Expected values to be strictly equal:
+    
+    0 !== 1
+    
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 1
+  actual: 0
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (file:///workspace/companion-auth-probe-fix/auth-probe.test.mjs:353:12)
+    async Test.run (node:internal/test_runner/test:1389:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:960:7)
+  ...
+# Subtest: status deadline is cleared on config-error
+not ok 35 - status deadline is cleared on config-error
+  ---
+  duration_ms: 10.112631
+  type: 'test'
+  location: '/workspace/companion-auth-probe-fix/auth-probe.test.mjs:344:3'
+  failureType: 'testCodeFailure'
+  error: |-
+    Expected values to be strictly equal:
+    
+    0 !== 1
+    
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 1
+  actual: 0
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (file:///workspace/companion-auth-probe-fix/auth-probe.test.mjs:353:12)
+    async Test.run (node:internal/test_runner/test:1389:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:960:7)
+  ...
+# Subtest: status deadline is cleared on transport-error
+not ok 36 - status deadline is cleared on transport-error
+  ---
+  duration_ms: 8.21609
+  type: 'test'
+  location: '/workspace/companion-auth-probe-fix/auth-probe.test.mjs:344:3'
+  failureType: 'testCodeFailure'
+  error: |-
+    Expected values to be strictly equal:
+    
+    0 !== 1
+    
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 1
+  actual: 0
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (file:///workspace/companion-auth-probe-fix/auth-probe.test.mjs:353:12)
+    async Test.run (node:internal/test_runner/test:1389:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:960:7)
+  ...
+# Subtest: invalid auth budget fails unknown before connect: -1
+not ok 37 - invalid auth budget fails unknown before connect: -1
+  ---
+  duration_ms: 13.237188
+  type: 'test'
+  location: '/workspace/companion-auth-probe-fix/auth-probe.test.mjs:363:3'
+  failureType: 'testCodeFailure'
+  error: |-
+    Expected values to be strictly equal:
+    
+    true !== null
+    
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: ~
+  actual: true
+  operator: 'strictEqual'
+  stack: |-
+    unknown (file:///workspace/companion-auth-probe-fix/auth-probe.test.mjs:152:10)
+    TestContext.<anonymous> (file:///workspace/companion-auth-probe-fix/auth-probe.test.mjs:366:41)
+    async Test.run (node:internal/test_runner/test:1389:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:960:7)
+  ...
+# Subtest: invalid auth budget fails unknown before connect: Infinity
+not ok 38 - invalid auth budget fails unknown before connect: Infinity
+  ---
+  duration_ms: 9.528911
+  type: 'test'
+  location: '/workspace/companion-auth-probe-fix/auth-probe.test.mjs:363:3'
+  failureType: 'testCodeFailure'
+  error: |-
+    Expected values to be strictly equal:
+    
+    true !== null
+    
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: ~
+  actual: true
+  operator: 'strictEqual'
+  stack: |-
+    unknown (file:///workspace/companion-auth-probe-fix/auth-probe.test.mjs:152:10)
+    TestContext.<anonymous> (file:///workspace/companion-auth-probe-fix/auth-probe.test.mjs:366:41)
+    async Test.run (node:internal/test_runner/test:1389:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:960:7)
+  ...
+# Subtest: invalid auth budget fails unknown before connect: NaN
+not ok 39 - invalid auth budget fails unknown before connect: NaN
+  ---
+  duration_ms: 10.633592
+  type: 'test'
+  location: '/workspace/companion-auth-probe-fix/auth-probe.test.mjs:363:3'
+  failureType: 'testCodeFailure'
+  error: |-
+    Expected values to be strictly equal:
+    
+    true !== null
+    
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: ~
+  actual: true
+  operator: 'strictEqual'
+  stack: |-
+    unknown (file:///workspace/companion-auth-probe-fix/auth-probe.test.mjs:152:10)
+    TestContext.<anonymous> (file:///workspace/companion-auth-probe-fix/auth-probe.test.mjs:366:41)
+    async Test.run (node:internal/test_runner/test:1389:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:960:7)
+  ...
+# Subtest: invalid auth budget fails unknown before connect: 20
+not ok 40 - invalid auth budget fails unknown before connect: 20
+  ---
+  duration_ms: 9.203504
+  type: 'test'
+  location: '/workspace/companion-auth-probe-fix/auth-probe.test.mjs:363:3'
+  failureType: 'testCodeFailure'
+  error: |-
+    Expected values to be strictly equal:
+    
+    true !== null
+    
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: ~
+  actual: true
+  operator: 'strictEqual'
+  stack: |-
+    unknown (file:///workspace/companion-auth-probe-fix/auth-probe.test.mjs:152:10)
+    TestContext.<anonymous> (file:///workspace/companion-auth-probe-fix/auth-probe.test.mjs:366:41)
+    async Test.run (node:internal/test_runner/test:1389:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:960:7)
+  ...
+# Subtest: zero auth budget expires without RPC replay or replacement
+not ok 41 - zero auth budget expires without RPC replay or replacement
+  ---
+  duration_ms: 254.978449
+  type: 'test'
+  location: '/workspace/companion-auth-probe-fix/auth-probe.test.mjs:373:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    Expected values to be strictly equal:
+    
+    false !== true
+    
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: true
+  actual: false
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (file:///workspace/companion-auth-probe-fix/auth-probe.test.mjs:376:10)
+    async Test.run (node:internal/test_runner/test:1389:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:960:7)
+  ...
+# Subtest: a failed own-socket abort still settles status and preserves timeout diagnosis
+not ok 42 - a failed own-socket abort still settles status and preserves timeout diagnosis
+  ---
+  duration_ms: 260.05792
+  type: 'test'
+  location: '/workspace/companion-auth-probe-fix/auth-probe.test.mjs:381:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    Expected values to be strictly equal:
+    
+    false !== true
+    
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: true
+  actual: false
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (file:///workspace/companion-auth-probe-fix/auth-probe.test.mjs:384:10)
+    async Test.run (node:internal/test_runner/test:1389:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:960:7)
+  ...
+# Subtest: timeout destroys only this probe while another connected client stays usable
+not ok 43 - timeout destroys only this probe while another connected client stays usable
+  ---
+  duration_ms: 260.449042
+  type: 'test'
+  location: '/workspace/companion-auth-probe-fix/auth-probe.test.mjs:391:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    Expected values to be strictly equal:
+    
+    false !== true
+    
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: true
+  actual: false
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (file:///workspace/companion-auth-probe-fix/auth-probe.test.mjs:396:10)
+    async Test.run (node:internal/test_runner/test:1389:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:960:7)
+  ...
+# Subtest: busy status probe leaves a foreign active request and result intact
+ok 44 - busy status probe leaves a foreign active request and result intact
+  ---
+  duration_ms: 11.968067
+  type: 'test'
+  ...
+# Subtest: setup consumer bounds silent account/read using default status budget
+not ok 45 - setup consumer bounds silent account/read using default status budget
+  ---
+  duration_ms: 6508.697734
+  type: 'test'
+  location: '/workspace/companion-auth-probe-fix/auth-probe.test.mjs:423:3'
+  failureType: 'testCodeFailure'
+  error: |-
+    Expected values to be strictly equal:
+    
+    false !== true
+    
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: true
+  actual: false
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (file:///workspace/companion-auth-probe-fix/auth-probe.test.mjs:426:12)
+    async Test.run (node:internal/test_runner/test:1389:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:960:7)
+  ...
+# Subtest: setup consumer bounds silent config/read using default status budget
+not ok 46 - setup consumer bounds silent config/read using default status budget
+  ---
+  duration_ms: 6512.625061
+  type: 'test'
+  location: '/workspace/companion-auth-probe-fix/auth-probe.test.mjs:423:3'
+  failureType: 'testCodeFailure'
+  error: |-
+    Expected values to be strictly equal:
+    
+    false !== true
+    
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: true
+  actual: false
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (file:///workspace/companion-auth-probe-fix/auth-probe.test.mjs:426:12)
+    async Test.run (node:internal/test_runner/test:1389:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:960:7)
+  ...
+1..46
+# tests 46
+# suites 0
+# pass 30
+# fail 16
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 15316.26512

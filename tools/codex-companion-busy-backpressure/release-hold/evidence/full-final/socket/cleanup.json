@@ -1,0 +1,243 @@
+{
+  "name": "cleanup",
+  "root": "/tmp/companion-upstream-fixture-12e5h7zv/tmp/companion-busy-2gAKmq",
+  "broker": {
+    "pid": 14667,
+    "start_ticks": "1396166"
+  },
+  "servers_started": [
+    {
+      "event": "server-start",
+      "pid": 14681,
+      "ppid": 14667,
+      "start_ticks": "1396173",
+      "monotonic_ns": "13961797226843"
+    }
+  ],
+  "servers_exited": [
+    {
+      "event": "server-exit",
+      "pid": 14681,
+      "ppid": 14667,
+      "start_ticks": "1396173",
+      "monotonic_ns": "13962094177799",
+      "code": 0
+    }
+  ],
+  "worker_results": [
+    {
+      "pid": 14690,
+      "ticks": "1396185",
+      "code": 0,
+      "signal": null,
+      "stdout": "{\"result\":{\"status\":0,\"threadId\":\"thr_14681_2\",\"turnId\":\"turn_thr_14681_2\",\"finalMessage\":\"preserved:bounded task\",\"reasoningSummary\":[],\"turn\":{\"id\":\"turn_thr_14681_2\",\"status\":\"completed\",\"items\":[]},\"error\":null,\"stderr\":\"\",\"fileChanges\":[],\"touchedFiles\":[],\"commandExecutions\":[]}}\n",
+      "stderr": ""
+    }
+  ],
+  "owned_identities": [
+    {
+      "role": "broker",
+      "pid": 14667,
+      "start_ticks": "1396166"
+    },
+    {
+      "role": "witness",
+      "pid": 14668,
+      "start_ticks": "1396166"
+    },
+    {
+      "role": "worker",
+      "pid": 14690,
+      "start_ticks": "1396185"
+    },
+    {
+      "role": "fake-app-server",
+      "pid": 14681,
+      "start_ticks": "1396173"
+    }
+  ],
+  "witness_preserved_across_broker_teardown": true,
+  "owned_live_after_cleanup": [],
+  "journal": [
+    {
+      "event": "server-start",
+      "pid": 14681,
+      "ppid": 14667,
+      "start_ticks": "1396173",
+      "monotonic_ns": "13961797226843"
+    },
+    {
+      "event": "rpc-request",
+      "pid": 14681,
+      "ppid": 14667,
+      "start_ticks": "1396173",
+      "monotonic_ns": "13961806960434",
+      "request_id": 1,
+      "method": "initialize",
+      "params": {
+        "clientInfo": {
+          "title": "Codex Plugin",
+          "name": "Claude Code",
+          "version": "1.0.6"
+        },
+        "capabilities": {
+          "experimentalApi": false,
+          "requestAttestation": false,
+          "optOutNotificationMethods": [
+            "item/agentMessage/delta",
+            "item/reasoning/summaryTextDelta",
+            "item/reasoning/summaryPartAdded",
+            "item/reasoning/textDelta"
+          ]
+        }
+      }
+    },
+    {
+      "event": "rpc-request",
+      "pid": 14681,
+      "ppid": 14667,
+      "start_ticks": "1396173",
+      "monotonic_ns": "13961850955618",
+      "request_id": 2,
+      "method": "thread/start",
+      "params": {
+        "ephemeral": true
+      }
+    },
+    {
+      "event": "thread-start",
+      "pid": 14681,
+      "ppid": 14667,
+      "start_ticks": "1396173",
+      "monotonic_ns": "13961851052195",
+      "thread_id": "thr_14681_1"
+    },
+    {
+      "event": "rpc-request",
+      "pid": 14681,
+      "ppid": 14667,
+      "start_ticks": "1396173",
+      "monotonic_ns": "13962052231907",
+      "request_id": 3,
+      "method": "thread/start",
+      "params": {
+        "cwd": "/tmp/companion-upstream-fixture-12e5h7zv/tmp/companion-busy-2gAKmq/work",
+        "model": null,
+        "approvalPolicy": "never",
+        "sandbox": "read-only",
+        "serviceName": "claude_code_codex_plugin",
+        "ephemeral": false
+      }
+    },
+    {
+      "event": "thread-start",
+      "pid": 14681,
+      "ppid": 14667,
+      "start_ticks": "1396173",
+      "monotonic_ns": "13962052329069",
+      "thread_id": "thr_14681_2"
+    },
+    {
+      "event": "rpc-request",
+      "pid": 14681,
+      "ppid": 14667,
+      "start_ticks": "1396173",
+      "monotonic_ns": "13962056951210",
+      "request_id": 4,
+      "method": "thread/name/set",
+      "params": {
+        "threadId": "thr_14681_2",
+        "name": "Codex Companion Task held"
+      }
+    },
+    {
+      "event": "rpc-request",
+      "pid": 14681,
+      "ppid": 14667,
+      "start_ticks": "1396173",
+      "monotonic_ns": "13962060917373",
+      "request_id": 5,
+      "method": "turn/start",
+      "params": {
+        "threadId": "thr_14681_2",
+        "input": [
+          {
+            "type": "text",
+            "text": "bounded task",
+            "text_elements": []
+          }
+        ],
+        "model": null,
+        "effort": null,
+        "outputSchema": null
+      }
+    },
+    {
+      "event": "turn-start",
+      "pid": 14681,
+      "ppid": 14667,
+      "start_ticks": "1396173",
+      "monotonic_ns": "13962061047377",
+      "thread_id": "thr_14681_2",
+      "turn_id": "turn_thr_14681_2"
+    },
+    {
+      "event": "rpc-request",
+      "pid": 14681,
+      "ppid": 14667,
+      "start_ticks": "1396173",
+      "monotonic_ns": "13962066632742",
+      "request_id": 6,
+      "method": "thread/unsubscribe",
+      "params": {
+        "threadId": "thr_14681_1"
+      }
+    },
+    {
+      "event": "unsubscribe",
+      "pid": 14681,
+      "ppid": 14667,
+      "start_ticks": "1396173",
+      "monotonic_ns": "13962066728544",
+      "thread_id": "thr_14681_1"
+    },
+    {
+      "event": "turn-completed",
+      "pid": 14681,
+      "ppid": 14667,
+      "start_ticks": "1396173",
+      "monotonic_ns": "13962082922574",
+      "thread_id": "thr_14681_2",
+      "turn_id": "turn_thr_14681_2",
+      "status": "completed"
+    },
+    {
+      "event": "rpc-request",
+      "pid": 14681,
+      "ppid": 14667,
+      "start_ticks": "1396173",
+      "monotonic_ns": "13962085960641",
+      "request_id": 7,
+      "method": "thread/unsubscribe",
+      "params": {
+        "threadId": "thr_14681_2"
+      }
+    },
+    {
+      "event": "unsubscribe",
+      "pid": 14681,
+      "ppid": 14667,
+      "start_ticks": "1396173",
+      "monotonic_ns": "13962086004191",
+      "thread_id": "thr_14681_2"
+    },
+    {
+      "event": "server-exit",
+      "pid": 14681,
+      "ppid": 14667,
+      "start_ticks": "1396173",
+      "monotonic_ns": "13962094177799",
+      "code": 0
+    }
+  ]
+}

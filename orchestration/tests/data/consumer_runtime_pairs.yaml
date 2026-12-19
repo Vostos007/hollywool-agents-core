@@ -1,0 +1,11 @@
+# Shopware PR #1809: config/model_registry.yaml; subscription -> pi,
+# nonzero price -> api, otherwise runtime is not checked (null).
+- {id: gpt-6.1-sol, runtime: pi, expected: ok}
+- {id: glm-5.3, runtime: pi, expected: ok}
+- {id: gpt-6-luna, runtime: api, expected: refused_paid}
+- {id: gpt-5.4-mini, runtime: api, expected: refused_paid}
+- {id: gpt-6.1-sol, runtime: api, expected: refused_paid}
+- {id: glm-5.3, runtime: null, expected: ok}
+- {id: gemini-3.8-flash, runtime: null, expected: ok}
+- {id: claude-opus-5-5, runtime: null, expected: ok}
+- {id: claude-sonnet-5-5, runtime: null, expected: ok}

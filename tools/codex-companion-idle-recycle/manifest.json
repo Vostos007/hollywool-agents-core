@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "stacked_on": {
+    "package": "../codex-companion-backport",
+    "manifest_sha256": "06e8806886166689759df461b12f2d05b60269db562fd7bcca4231aee1779390"
+  },
+  "env": "HW_CODEX_BROKER_IDLE_SEC",
+  "default_seconds": 600,
+  "files": {
+    "plugins/codex/scripts/app-server-broker.mjs": {
+      "before": "37295f917880ba8a1dfe35742dd738e2b0c8b1f8b23c75a1928dda5de75254f7",
+      "after": "2cbafd6027398cd0129678e81becb127abd12c7a9a431096d97bcb86ad261ac3"
+    },
+    "plugins/codex/scripts/lib/app-server.mjs": {
+      "before": "6a2449d61f480483898369d437680951a62789fc0ad5893573ce93265b904d0e",
+      "after": "841646afab679de403ce2db04adaaa9546b22f2ae66454be5b0c2c7aa5477cd4"
+    },
+    "plugins/codex/scripts/lib/idle-tracker.mjs": {
+      "before": null,
+      "after": "bb857350714206e57f5cc73c928a963e5173aa473ad500612c0812c55db60ac1"
+    },
+    "tests/broker-subscriptions.test.mjs": {
+      "before": "ca553e60bc94c6e0f5d8b654fa145a0d30ba166df99c7852dfe541d087a6edd7",
+      "after": "8118d1ac3f232e5c5f42c92fd7bd30bec0080575ed89623fbbac1612e227add1"
+    },
+    "tests/fake-codex-fixture.mjs": {
+      "before": "8c151552b84df1dbe84940dfec745fab8a2f5d6a10784eae5ab584eae98b0f36",
+      "after": "fec9febe8e204c3da927cec2564f54c31c6b9b03d995c094dca90af157d9e52b"
+    },
+    "tests/idle-tracker.test.mjs": {
+      "before": null,
+      "after": "ed091bdc0e42576136edeff967ebbd7f6b5bb949d2c6ad6097f000e6bab21b7d"
+    }
+  },
+  "patch": {
+    "file": "idle-recycle.patch",
+    "sha256": "b316cf4fc57ccbd461c671104da8c25ee5aafe3f542a29514b85c6017647cc0d"
+  }
+}

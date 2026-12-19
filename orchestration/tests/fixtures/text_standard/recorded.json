@@ -1,0 +1,1112 @@
+{
+ "receipt": {
+  "cost_usd": 0.001278,
+  "input_tokens": 30431,
+  "cost_source": "input_tokens x $0.042/Mtok (est; usage.cost эндпоинт не отдал)",
+  "requests": 73,
+  "questions_sha256": "b2e5534f7ccf37795a31898769022a11905ade218a8b21a91c5a8fb25084247f",
+  "raw_cost_usd": 0.0,
+  "note": "квитанция пересчитана 25.09 из записанного usage (возврат attempt 2); ответы records не менялись"
+ },
+ "records": [
+  {
+   "qid": "HW-ADDI-frn-mystic-lace-addi#filler0",
+   "answer": {
+    "filler": {
+     "type": "noul",
+     "noul": 0.23
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 439
+   }
+  },
+  {
+   "qid": "HW-ADDI-frn-mystic-lace-addi#filler1",
+   "answer": {
+    "filler": {
+     "type": "noul",
+     "noul": 0.6
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 402
+   }
+  },
+  {
+   "qid": "HW-ADDI-frn-mystic-lace-addi#filler2",
+   "answer": {
+    "filler": {
+     "type": "noul",
+     "noul": 0.29
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 426
+   }
+  },
+  {
+   "qid": "HW-ADDI-frn-mystic-lace-addi#filler3",
+   "answer": {
+    "filler": {
+     "type": "noul",
+     "noul": 0.26
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 429
+   }
+  },
+  {
+   "qid": "HW-ADDI-frn-mystic-lace-addi#claim0",
+   "answer": {
+    "fact_state": {
+     "type": "choice",
+     "choice": "confirmed",
+     "confidence": 0.99,
+     "probabilities": {
+      "confirmed": 1.0,
+      "unverified": 0.0,
+      "contradicts": 0.0
+     }
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 446
+   }
+  },
+  {
+   "qid": "HW-ADDI-frn-mystic-lace-addi#claim1",
+   "answer": {
+    "fact_state": {
+     "type": "choice",
+     "choice": "confirmed",
+     "confidence": 0.99,
+     "probabilities": {
+      "confirmed": 1.0,
+      "contradicts": 0.0,
+      "unverified": 0.0
+     }
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 477
+   }
+  },
+  {
+   "qid": "HW-ADDI-frn-mystic-lace-addi#claim2",
+   "answer": {
+    "fact_state": {
+     "type": "choice",
+     "choice": "unverified",
+     "confidence": 1.0,
+     "probabilities": {
+      "confirmed": 0.0,
+      "contradicts": 0.0,
+      "unverified": 1.0
+     }
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 438
+   }
+  },
+  {
+   "qid": "HW-ADDI-frn-mystic-lace-addi#complete",
+   "answer": {
+    "purchase_completeness": {
+     "type": "noul",
+     "noul": 0.33
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 578
+   }
+  },
+  {
+   "qid": "HW-ADDI-frn-mystic-lace-addi#type",
+   "answer": {
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.88
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 322
+   }
+  },
+  {
+   "qid": "HW-HEMLINE-210-6744664-000000#filler0",
+   "answer": {
+    "filler": {
+     "type": "noul",
+     "noul": 0.29
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 366
+   }
+  },
+  {
+   "qid": "HW-HEMLINE-210-6744664-000000#filler1",
+   "answer": {
+    "filler": {
+     "type": "noul",
+     "noul": 0.38
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 375
+   }
+  },
+  {
+   "qid": "HW-HEMLINE-210-6744664-000000#filler2",
+   "answer": {
+    "filler": {
+     "type": "noul",
+     "noul": 0.42
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 365
+   }
+  },
+  {
+   "qid": "HW-HEMLINE-210-6744664-000000#claim0",
+   "answer": {
+    "fact_state": {
+     "type": "choice",
+     "choice": "confirmed",
+     "confidence": 0.96,
+     "probabilities": {
+      "unverified": 0.03,
+      "confirmed": 0.97,
+      "contradicts": 0.0
+     }
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 469
+   }
+  },
+  {
+   "qid": "HW-HEMLINE-210-6744664-000000#claim1",
+   "answer": {
+    "fact_state": {
+     "type": "choice",
+     "choice": "confirmed",
+     "confidence": 0.96,
+     "probabilities": {
+      "unverified": 0.02,
+      "confirmed": 0.97,
+      "contradicts": 0.01
+     }
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 438
+   }
+  },
+  {
+   "qid": "HW-HEMLINE-210-6744664-000000#complete",
+   "answer": {
+    "purchase_completeness": {
+     "type": "noul",
+     "noul": 0.68
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 386
+   }
+  },
+  {
+   "qid": "HW-HEMLINE-210-6744664-000000#type",
+   "answer": {
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.86
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 321
+   }
+  },
+  {
+   "qid": "HW-HANABI-21A486-4817-hb#filler0",
+   "answer": {
+    "filler": {
+     "type": "noul",
+     "noul": 0.58
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 473
+   }
+  },
+  {
+   "qid": "HW-HANABI-21A486-4817-hb#filler1",
+   "answer": {
+    "filler": {
+     "type": "noul",
+     "noul": 0.19
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 506
+   }
+  },
+  {
+   "qid": "HW-HANABI-21A486-4817-hb#filler2",
+   "answer": {
+    "filler": {
+     "type": "noul",
+     "noul": 0.39
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 478
+   }
+  },
+  {
+   "qid": "HW-HANABI-21A486-4817-hb#filler3",
+   "answer": {
+    "filler": {
+     "type": "noul",
+     "noul": 0.36
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 537
+   }
+  },
+  {
+   "qid": "HW-HANABI-21A486-4817-hb#claim0",
+   "answer": {
+    "fact_state": {
+     "type": "choice",
+     "choice": "confirmed",
+     "confidence": 0.99,
+     "probabilities": {
+      "unverified": 0.0,
+      "confirmed": 1.0,
+      "contradicts": 0.0
+     }
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 454
+   }
+  },
+  {
+   "qid": "HW-HANABI-21A486-4817-hb#claim1",
+   "answer": {
+    "fact_state": {
+     "type": "choice",
+     "choice": "confirmed",
+     "confidence": 0.29,
+     "probabilities": {
+      "contradicts": 0.18,
+      "unverified": 0.29,
+      "confirmed": 0.53
+     }
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 444
+   }
+  },
+  {
+   "qid": "HW-HANABI-21A486-4817-hb#claim2",
+   "answer": {
+    "fact_state": {
+     "type": "choice",
+     "choice": "unverified",
+     "confidence": 1.0,
+     "probabilities": {
+      "contradicts": 0.0,
+      "confirmed": 0.0,
+      "unverified": 1.0
+     }
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 420
+   }
+  },
+  {
+   "qid": "HW-HANABI-21A486-4817-hb#claim3",
+   "answer": {
+    "fact_state": {
+     "type": "choice",
+     "choice": "confirmed",
+     "confidence": 1.0,
+     "probabilities": {
+      "contradicts": 0.0,
+      "confirmed": 1.0,
+      "unverified": 0.0
+     }
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 531
+   }
+  },
+  {
+   "qid": "HW-HANABI-21A486-4817-hb#claim4",
+   "answer": {
+    "fact_state": {
+     "type": "choice",
+     "choice": "confirmed",
+     "confidence": 0.67,
+     "probabilities": {
+      "confirmed": 0.78,
+      "unverified": 0.01,
+      "contradicts": 0.21
+     }
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 556
+   }
+  },
+  {
+   "qid": "HW-HANABI-21A486-4817-hb#complete",
+   "answer": {
+    "purchase_completeness": {
+     "type": "noul",
+     "noul": 0.36
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 545
+   }
+  },
+  {
+   "qid": "HW-HANABI-21A486-4817-hb#type",
+   "answer": {
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.86
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 319
+   }
+  },
+  {
+   "qid": "HW-NOVITA-AB1E3F-220-0809932-000000#filler0",
+   "answer": {
+    "filler": {
+     "type": "noul",
+     "noul": 0.31
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 372
+   }
+  },
+  {
+   "qid": "HW-NOVITA-AB1E3F-220-0809932-000000#filler1",
+   "answer": {
+    "filler": {
+     "type": "noul",
+     "noul": 0.81
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 333
+   }
+  },
+  {
+   "qid": "HW-NOVITA-AB1E3F-220-0809932-000000#claim0",
+   "answer": {
+    "fact_state": {
+     "type": "choice",
+     "choice": "confirmed",
+     "confidence": 0.99,
+     "probabilities": {
+      "unverified": 0.0,
+      "contradicts": 0.0,
+      "confirmed": 1.0
+     }
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 443
+   }
+  },
+  {
+   "qid": "HW-NOVITA-AB1E3F-220-0809932-000000#claim1",
+   "answer": {
+    "fact_state": {
+     "type": "choice",
+     "choice": "unverified",
+     "confidence": 1.0,
+     "probabilities": {
+      "unverified": 1.0,
+      "contradicts": 0.0,
+      "confirmed": 0.0
+     }
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 435
+   }
+  },
+  {
+   "qid": "HW-NOVITA-AB1E3F-220-0809932-000000#complete",
+   "answer": {
+    "purchase_completeness": {
+     "type": "noul",
+     "noul": 0.25
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 379
+   }
+  },
+  {
+   "qid": "HW-NOVITA-AB1E3F-220-0809932-000000#type",
+   "answer": {
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.27
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 312
+   }
+  },
+  {
+   "qid": "HW-CHIAOGOO-AC8AD9-cable-nylon-cg#filler0",
+   "answer": {
+    "filler": {
+     "type": "noul",
+     "noul": 0.26
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 368
+   }
+  },
+  {
+   "qid": "HW-CHIAOGOO-AC8AD9-cable-nylon-cg#filler1",
+   "answer": {
+    "filler": {
+     "type": "noul",
+     "noul": 0.28
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 371
+   }
+  },
+  {
+   "qid": "HW-CHIAOGOO-AC8AD9-cable-nylon-cg#filler2",
+   "answer": {
+    "filler": {
+     "type": "noul",
+     "noul": 0.22
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 355
+   }
+  },
+  {
+   "qid": "HW-CHIAOGOO-AC8AD9-cable-nylon-cg#claim0",
+   "answer": {
+    "fact_state": {
+     "type": "choice",
+     "choice": "confirmed",
+     "confidence": 1.0,
+     "probabilities": {
+      "unverified": 0.0,
+      "confirmed": 1.0,
+      "contradicts": 0.0
+     }
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 447
+   }
+  },
+  {
+   "qid": "HW-CHIAOGOO-AC8AD9-cable-nylon-cg#claim1",
+   "answer": {
+    "fact_state": {
+     "type": "choice",
+     "choice": "confirmed",
+     "confidence": 0.98,
+     "probabilities": {
+      "confirmed": 0.99,
+      "contradicts": 0.0,
+      "unverified": 0.01
+     }
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 427
+   }
+  },
+  {
+   "qid": "HW-CHIAOGOO-AC8AD9-cable-nylon-cg#complete",
+   "answer": {
+    "purchase_completeness": {
+     "type": "noul",
+     "noul": 0.31
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 427
+   }
+  },
+  {
+   "qid": "HW-CHIAOGOO-AC8AD9-cable-nylon-cg#type",
+   "answer": {
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.41
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 311
+   }
+  },
+  {
+   "qid": "HW-KNITPRO-118-0047428-000000#filler0",
+   "answer": {
+    "filler": {
+     "type": "noul",
+     "noul": 0.36
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 381
+   }
+  },
+  {
+   "qid": "HW-KNITPRO-118-0047428-000000#filler1",
+   "answer": {
+    "filler": {
+     "type": "noul",
+     "noul": 0.29
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 417
+   }
+  },
+  {
+   "qid": "HW-KNITPRO-118-0047428-000000#filler2",
+   "answer": {
+    "filler": {
+     "type": "noul",
+     "noul": 0.47
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 369
+   }
+  },
+  {
+   "qid": "HW-KNITPRO-118-0047428-000000#claim0",
+   "answer": {
+    "fact_state": {
+     "type": "choice",
+     "choice": "unverified",
+     "confidence": 0.39,
+     "probabilities": {
+      "unverified": 0.6,
+      "confirmed": 0.37,
+      "contradicts": 0.03
+     }
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 444
+   }
+  },
+  {
+   "qid": "HW-KNITPRO-118-0047428-000000#claim1",
+   "answer": {
+    "fact_state": {
+     "type": "choice",
+     "choice": "confirmed",
+     "confidence": 0.98,
+     "probabilities": {
+      "contradicts": 0.0,
+      "confirmed": 0.99,
+      "unverified": 0.01
+     }
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 443
+   }
+  },
+  {
+   "qid": "HW-KNITPRO-118-0047428-000000#claim2",
+   "answer": {
+    "fact_state": {
+     "type": "choice",
+     "choice": "confirmed",
+     "confidence": 0.93,
+     "probabilities": {
+      "contradicts": 0.01,
+      "confirmed": 0.96,
+      "unverified": 0.03
+     }
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 451
+   }
+  },
+  {
+   "qid": "HW-KNITPRO-118-0047428-000000#complete",
+   "answer": {
+    "purchase_completeness": {
+     "type": "noul",
+     "noul": 0.68
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 435
+   }
+  },
+  {
+   "qid": "HW-KNITPRO-118-0047428-000000#type",
+   "answer": {
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.74
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 314
+   }
+  },
+  {
+   "qid": "HW-LYKKE-194-5192157-000000#filler0",
+   "answer": {
+    "filler": {
+     "type": "noul",
+     "noul": 0.17
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 382
+   }
+  },
+  {
+   "qid": "HW-LYKKE-194-5192157-000000#filler1",
+   "answer": {
+    "filler": {
+     "type": "noul",
+     "noul": 0.21
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 359
+   }
+  },
+  {
+   "qid": "HW-LYKKE-194-5192157-000000#claim0",
+   "answer": {
+    "fact_state": {
+     "type": "choice",
+     "choice": "confirmed",
+     "confidence": 0.57,
+     "probabilities": {
+      "contradicts": 0.01,
+      "confirmed": 0.72,
+      "unverified": 0.27
+     }
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 460
+   }
+  },
+  {
+   "qid": "HW-LYKKE-194-5192157-000000#claim1",
+   "answer": {
+    "fact_state": {
+     "type": "choice",
+     "choice": "unverified",
+     "confidence": 1.0,
+     "probabilities": {
+      "unverified": 1.0,
+      "contradicts": 0.0,
+      "confirmed": 0.0
+     }
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 431
+   }
+  },
+  {
+   "qid": "HW-LYKKE-194-5192157-000000#complete",
+   "answer": {
+    "purchase_completeness": {
+     "type": "noul",
+     "noul": 0.23
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 422
+   }
+  },
+  {
+   "qid": "HW-LYKKE-194-5192157-000000#type",
+   "answer": {
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.59
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 327
+   }
+  },
+  {
+   "qid": "HW-ONLINE-on110018#filler0",
+   "answer": {
+    "filler": {
+     "type": "noul",
+     "noul": 0.25
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 383
+   }
+  },
+  {
+   "qid": "HW-ONLINE-on110018#filler1",
+   "answer": {
+    "filler": {
+     "type": "noul",
+     "noul": 0.19
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 406
+   }
+  },
+  {
+   "qid": "HW-ONLINE-on110018#filler2",
+   "answer": {
+    "filler": {
+     "type": "noul",
+     "noul": 0.22
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 387
+   }
+  },
+  {
+   "qid": "HW-ONLINE-on110018#claim0",
+   "answer": {
+    "fact_state": {
+     "type": "choice",
+     "choice": "confirmed",
+     "confidence": 0.23,
+     "probabilities": {
+      "confirmed": 0.48,
+      "contradicts": 0.04,
+      "unverified": 0.48
+     }
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 448
+   }
+  },
+  {
+   "qid": "HW-ONLINE-on110018#claim1",
+   "answer": {
+    "fact_state": {
+     "type": "choice",
+     "choice": "unverified",
+     "confidence": 1.0,
+     "probabilities": {
+      "contradicts": 0.0,
+      "unverified": 1.0,
+      "confirmed": 0.0
+     }
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 453
+   }
+  },
+  {
+   "qid": "HW-ONLINE-on110018#complete",
+   "answer": {
+    "purchase_completeness": {
+     "type": "noul",
+     "noul": 0.18
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 488
+   }
+  },
+  {
+   "qid": "HW-ONLINE-on110018#type",
+   "answer": {
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.85
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 335
+   }
+  },
+  {
+   "qid": "HW-AUTOHABERDASHERYNOTIONSYKK-ykr0573985#filler0",
+   "answer": {
+    "filler": {
+     "type": "noul",
+     "noul": 0.34
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 428
+   }
+  },
+  {
+   "qid": "HW-AUTOHABERDASHERYNOTIONSYKK-ykr0573985#filler1",
+   "answer": {
+    "filler": {
+     "type": "noul",
+     "noul": 0.24
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 433
+   }
+  },
+  {
+   "qid": "HW-AUTOHABERDASHERYNOTIONSYKK-ykr0573985#claim0",
+   "answer": {
+    "fact_state": {
+     "type": "choice",
+     "choice": "confirmed",
+     "confidence": 1.0,
+     "probabilities": {
+      "unverified": 0.0,
+      "confirmed": 1.0,
+      "contradicts": 0.0
+     }
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 432
+   }
+  },
+  {
+   "qid": "HW-AUTOHABERDASHERYNOTIONSYKK-ykr0573985#claim1",
+   "answer": {
+    "fact_state": {
+     "type": "choice",
+     "choice": "confirmed",
+     "confidence": 0.96,
+     "probabilities": {
+      "unverified": 0.02,
+      "confirmed": 0.97,
+      "contradicts": 0.01
+     }
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 439
+   }
+  },
+  {
+   "qid": "HW-AUTOHABERDASHERYNOTIONSYKK-ykr0573985#complete",
+   "answer": {
+    "purchase_completeness": {
+     "type": "noul",
+     "noul": 0.2
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 455
+   }
+  },
+  {
+   "qid": "HW-AUTOHABERDASHERYNOTIONSYKK-ykr0573985#type",
+   "answer": {
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.54
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 314
+   }
+  },
+  {
+   "qid": "HW-TULIP-3BFD76-200-0110097-000002#filler0",
+   "answer": {
+    "filler": {
+     "type": "noul",
+     "noul": 0.16
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 407
+   }
+  },
+  {
+   "qid": "HW-TULIP-3BFD76-200-0110097-000002#filler1",
+   "answer": {
+    "filler": {
+     "type": "noul",
+     "noul": 0.31
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 410
+   }
+  },
+  {
+   "qid": "HW-TULIP-3BFD76-200-0110097-000002#claim0",
+   "answer": {
+    "fact_state": {
+     "type": "choice",
+     "choice": "contradicts",
+     "confidence": 0.87,
+     "probabilities": {
+      "contradicts": 0.91,
+      "unverified": 0.08,
+      "confirmed": 0.01
+     }
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 470
+   }
+  },
+  {
+   "qid": "HW-TULIP-3BFD76-200-0110097-000002#claim1",
+   "answer": {
+    "fact_state": {
+     "type": "choice",
+     "choice": "unverified",
+     "confidence": 1.0,
+     "probabilities": {
+      "unverified": 1.0,
+      "contradicts": 0.0,
+      "confirmed": 0.0
+     }
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 421
+   }
+  },
+  {
+   "qid": "HW-TULIP-3BFD76-200-0110097-000002#complete",
+   "answer": {
+    "purchase_completeness": {
+     "type": "noul",
+     "noul": 0.34
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 440
+   }
+  },
+  {
+   "qid": "HW-TULIP-3BFD76-200-0110097-000002#type",
+   "answer": {
+    "type_named_in_locale": {
+     "type": "noul",
+     "noul": 0.89
+    }
+   },
+   "usage": {
+    "cost": null,
+    "input_tokens": 327
+   }
+  }
+ ]
+}

@@ -1,0 +1,32 @@
+{
+ "info": {
+  "id": "ses_example",
+  "model": {
+   "id": "glm-5.4",
+   "providerID": "zai-coding-plan",
+   "variant": "high"
+  }
+ },
+ "messages": [
+  {
+   "type": "user",
+   "id": "msg_example_user"
+  },
+  {
+   "type": "assistant",
+   "id": "msg_example_assistant",
+   "model": {
+    "id": "glm-5.4",
+    "providerID": "zai-coding-plan",
+    "variant": "high"
+   },
+   "agent": "build",
+   "finish": "stop"
+  },
+  {
+   "type": "idle",
+   "id": "msg_example_idle",
+   "outcome": "succeeded"
+  }
+ ]
+}

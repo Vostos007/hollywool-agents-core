@@ -1,0 +1,62 @@
+{
+  "consumers": {
+    "shopware": {
+      "dir_name": "Shopware (Dropshipping)",
+      "sieve": true,
+      "guard": true,
+      "self_check": true,
+      "night": true
+    },
+    "bitrix": {
+      "dir_name": "Hollywool-BITRIX",
+      "sieve": true,
+      "guard": true,
+      "self_check": true,
+      "night": false
+    },
+    "fundup": {
+      "dir_name": "fundup_finance",
+      "sieve": true,
+      "guard": true,
+      "self_check": true,
+      "night": false
+    },
+    "hollywool-ru": {
+      "dir_name": "hollywool-ru",
+      "sieve": true,
+      "guard": true,
+      "self_check": true,
+      "night": false
+    },
+    "truthsource": {
+      "dir_name": "TruthSource",
+      "sieve": true,
+      "guard": true,
+      "self_check": true,
+      "night": false
+    },
+    "gbrain-context": {
+      "dir_name": "gbrain-context",
+      "sieve": true,
+      "guard": true,
+      "self_check": true,
+      "night": false
+    },
+    "skills": {
+      "dir_name": "Skills",
+      "sieve": true,
+      "guard": false,
+      "self_check": true,
+      "night": false
+    },
+    "dashboard": {
+      "dir_name": "Dashboard",
+      "sieve": true,
+      "guard": true,
+      "self_check": true,
+      "night": false
+    }
+  },
+  "runtime_copy": "hollywool-agents-main-tools",
+  "dev_root_env": "HW_DEV_ROOT"
+}

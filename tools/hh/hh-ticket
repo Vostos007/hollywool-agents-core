@@ -1,0 +1,16 @@
+#!/usr/bin/env python3
+"""Executable shim so the model can call hh-ticket from PATH.
+
+hh-ticket is a pure-stdlib client of the listener's Unix socket (no gh
+credential, no slack_sdk needed), so any python3 works: no venv re-exec.
+"""
+import sys
+from pathlib import Path
+
+# parents[2] is the repo root (the dir that holds the `tools` package), the
+# same resolution deny_hook uses; orchestrator also exports it as PYTHONPATH.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from tools.hh import hh_ticket  # noqa: E402
+
+raise SystemExit(hh_ticket.main())

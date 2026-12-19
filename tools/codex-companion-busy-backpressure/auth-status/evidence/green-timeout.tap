@@ -1,0 +1,286 @@
+TAP version 13
+# Subtest: fresh workspace obtains actual chatgpt fixture status through one lifecycle start
+ok 1 - fresh workspace obtains actual chatgpt fixture status through one lifecycle start
+  ---
+  duration_ms: 45.7042
+  type: 'test'
+  ...
+# Subtest: fresh workspace obtains actual apiKey fixture status through one lifecycle start
+ok 2 - fresh workspace obtains actual apiKey fixture status through one lifecycle start
+  ---
+  duration_ms: 15.865903
+  type: 'test'
+  ...
+# Subtest: fresh workspace obtains actual noAuth fixture status through one lifecycle start
+ok 3 - fresh workspace obtains actual noAuth fixture status through one lifecycle start
+  ---
+  duration_ms: 16.463151
+  type: 'test'
+  ...
+# Subtest: fresh workspace preserves a positively reported logged-out state
+ok 4 - fresh workspace preserves a positively reported logged-out state
+  ---
+  duration_ms: 13.937997
+  type: 'test'
+  ...
+# Subtest: verified existing broker is reused without expansion
+ok 5 - verified existing broker is reused without expansion
+  ---
+  duration_ms: 9.183334
+  type: 'test'
+  ...
+# Subtest: legacy state remains held and auth remains unknown
+ok 6 - legacy state remains held and auth remains unknown
+  ---
+  duration_ms: 5.551753
+  type: 'test'
+  ...
+# Subtest: mismatch state remains held and auth remains unknown
+ok 7 - mismatch state remains held and auth remains unknown
+  ---
+  duration_ms: 5.876898
+  type: 'test'
+  ...
+# Subtest: unavailable state remains held and auth remains unknown
+ok 8 - unavailable state remains held and auth remains unknown
+  ---
+  duration_ms: 157.577114
+  type: 'test'
+  ...
+# Subtest: corrupt state is preserved without replacement or false logout
+ok 9 - corrupt state is preserved without replacement or false logout
+  ---
+  duration_ms: 8.627866
+  type: 'test'
+  ...
+# Subtest: verified explicit endpoint route options-env performs no startup
+ok 10 - verified explicit endpoint route options-env performs no startup
+  ---
+  duration_ms: 10.804494
+  type: 'test'
+  ...
+# Subtest: verified explicit endpoint route ambient-env performs no startup
+ok 11 - verified explicit endpoint route ambient-env performs no startup
+  ---
+  duration_ms: 10.270986
+  type: 'test'
+  ...
+# Subtest: unknown explicit endpoint never becomes an authorized fresh start
+ok 12 - unknown explicit endpoint never becomes an authorized fresh start
+  ---
+  duration_ms: 2.821588
+  type: 'test'
+  ...
+# Subtest: RPC error at account/read is unknown and never replayed
+ok 13 - RPC error at account/read is unknown and never replayed
+  ---
+  duration_ms: 7.983304
+  type: 'test'
+  ...
+# Subtest: RPC error at config/read is unknown and never replayed
+ok 14 - RPC error at config/read is unknown and never replayed
+  ---
+  duration_ms: 9.01284
+  type: 'test'
+  ...
+# Subtest: RPC error at initialize is unknown and never replayed
+ok 15 - RPC error at initialize is unknown and never replayed
+  ---
+  duration_ms: 6.237944
+  type: 'test'
+  ...
+# Subtest: transport ENOENT after entering auth read has no retry
+ok 16 - transport ENOENT after entering auth read has no retry
+  ---
+  duration_ms: 8.227647
+  type: 'test'
+  ...
+# Subtest: transport ECONNREFUSED after entering auth read has no retry
+ok 17 - transport ECONNREFUSED after entering auth read has no retry
+  ---
+  duration_ms: 12.087003
+  type: 'test'
+  ...
+# Subtest: uncertain startup identity remains recorded across a later probe
+ok 18 - uncertain startup identity remains recorded across a later probe
+  ---
+  duration_ms: 155.70154
+  type: 'test'
+  ...
+# Subtest: parallel probes serialize startup; busy replies remain unknown without direct fallback
+ok 19 - parallel probes serialize startup; busy replies remain unknown without direct fallback
+  ---
+  duration_ms: 192.800148
+  type: 'test'
+  ...
+# Subtest: missing CLI is not a claim about account login
+ok 20 - missing CLI is not a claim about account login
+  ---
+  duration_ms: 4.028419
+  type: 'test'
+  ...
+# Subtest: setup readiness stays boolean false while auth is unknown
+ok 21 - setup readiness stays boolean false while auth is unknown
+  ---
+  duration_ms: 4.524834
+  type: 'test'
+  ...
+# Subtest: setup consumer preserves known chatgpt status
+ok 22 - setup consumer preserves known chatgpt status
+  ---
+  duration_ms: 11.390342
+  type: 'test'
+  ...
+# Subtest: setup consumer preserves known apiKey status
+ok 23 - setup consumer preserves known apiKey status
+  ---
+  duration_ms: 9.430622
+  type: 'test'
+  ...
+# Subtest: setup consumer preserves known noAuth status
+ok 24 - setup consumer preserves known noAuth status
+  ---
+  duration_ms: 10.53415
+  type: 'test'
+  ...
+# Subtest: setup consumer preserves known loggedOut status
+ok 25 - setup consumer preserves known loggedOut status
+  ---
+  duration_ms: 10.770302
+  type: 'test'
+  ...
+# Subtest: setup consumer never prescribes login after failed account/read
+ok 26 - setup consumer never prescribes login after failed account/read
+  ---
+  duration_ms: 7.256294
+  type: 'test'
+  ...
+# Subtest: setup consumer never prescribes login after failed config/read
+ok 27 - setup consumer never prescribes login after failed config/read
+  ---
+  duration_ms: 9.921361
+  type: 'test'
+  ...
+# Subtest: mismatched explicit endpoint stays unknown without expansion: ambient=false
+ok 28 - mismatched explicit endpoint stays unknown without expansion: ambient=false
+  ---
+  duration_ms: 5.545199
+  type: 'test'
+  ...
+# Subtest: mismatched explicit endpoint stays unknown without expansion: ambient=true
+ok 29 - mismatched explicit endpoint stays unknown without expansion: ambient=true
+  ---
+  duration_ms: 5.991322
+  type: 'test'
+  ...
+# Subtest: silent account/read times out once and discards its late reply
+ok 30 - silent account/read times out once and discards its late reply
+  ---
+  duration_ms: 67.093146
+  type: 'test'
+  ...
+# Subtest: silent config/read times out once and discards its late reply
+ok 31 - silent config/read times out once and discards its late reply
+  ---
+  duration_ms: 69.588813
+  type: 'test'
+  ...
+# Subtest: one status deadline covers the complete account/config chain
+ok 32 - one status deadline covers the complete account/config chain
+  ---
+  duration_ms: 112.662536
+  type: 'test'
+  ...
+# Subtest: status deadline is cleared on success
+ok 33 - status deadline is cleared on success
+  ---
+  duration_ms: 85.479235
+  type: 'test'
+  ...
+# Subtest: status deadline is cleared on account-error
+ok 34 - status deadline is cleared on account-error
+  ---
+  duration_ms: 85.217256
+  type: 'test'
+  ...
+# Subtest: status deadline is cleared on config-error
+ok 35 - status deadline is cleared on config-error
+  ---
+  duration_ms: 97.909875
+  type: 'test'
+  ...
+# Subtest: status deadline is cleared on transport-error
+ok 36 - status deadline is cleared on transport-error
+  ---
+  duration_ms: 84.391534
+  type: 'test'
+  ...
+# Subtest: invalid auth budget fails unknown before connect: -1
+ok 37 - invalid auth budget fails unknown before connect: -1
+  ---
+  duration_ms: 4.232101
+  type: 'test'
+  ...
+# Subtest: invalid auth budget fails unknown before connect: Infinity
+ok 38 - invalid auth budget fails unknown before connect: Infinity
+  ---
+  duration_ms: 4.187328
+  type: 'test'
+  ...
+# Subtest: invalid auth budget fails unknown before connect: NaN
+ok 39 - invalid auth budget fails unknown before connect: NaN
+  ---
+  duration_ms: 5.41149
+  type: 'test'
+  ...
+# Subtest: invalid auth budget fails unknown before connect: 20
+ok 40 - invalid auth budget fails unknown before connect: 20
+  ---
+  duration_ms: 3.901576
+  type: 'test'
+  ...
+# Subtest: zero auth budget expires without RPC replay or replacement
+ok 41 - zero auth budget expires without RPC replay or replacement
+  ---
+  duration_ms: 12.295808
+  type: 'test'
+  ...
+# Subtest: a failed own-socket abort still settles status and preserves timeout diagnosis
+ok 42 - a failed own-socket abort still settles status and preserves timeout diagnosis
+  ---
+  duration_ms: 39.034297
+  type: 'test'
+  ...
+# Subtest: timeout destroys only this probe while another connected client stays usable
+ok 43 - timeout destroys only this probe while another connected client stays usable
+  ---
+  duration_ms: 40.070706
+  type: 'test'
+  ...
+# Subtest: busy status probe leaves a foreign active request and result intact
+ok 44 - busy status probe leaves a foreign active request and result intact
+  ---
+  duration_ms: 14.203799
+  type: 'test'
+  ...
+# Subtest: setup consumer bounds silent account/read using default status budget
+ok 45 - setup consumer bounds silent account/read using default status budget
+  ---
+  duration_ms: 5025.674114
+  type: 'test'
+  ...
+# Subtest: setup consumer bounds silent config/read using default status budget
+ok 46 - setup consumer bounds silent config/read using default status budget
+  ---
+  duration_ms: 5027.749028
+  type: 'test'
+  ...
+1..46
+# tests 46
+# suites 0
+# pass 46
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 11705.655696

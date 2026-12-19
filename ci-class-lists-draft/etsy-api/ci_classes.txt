@@ -1,0 +1,24 @@
+# Черновик списка папок по классам правок для etsy-api.
+# Формат читает orchestration/ci_decision.py (hollywool-agents).
+# Всё не перечисленное считается рискованным: корневые sw_*.py трогают товары,
+# цены, остатки и заказы, shopware_client/config/refresh_token — доступы, поэтому
+# специально не перечислены и остаются рискованными по умолчанию.
+#
+# docs/ целиком рискован: в его корне лежит PRICE_RULES.md — источник ценовых
+# правил и предохранителей для sw_price_rules.py и скриптов синка
+# («Проверки docs/PRICE_RULES.md включены»). Формат списка умеет и точечные
+# файлы, но сужение рискованного — решение владельца, здесь его не было.
+
+# Обычное: тесты, ассеты, артефакты задач, безопасные части конфигов агентов.
+# .claude/skills/etsy-listing-ops не перечислен: его tools/ — рабочие скрипты
+# листингов (deactivate, set_auto_renew) и защитные guard-*.py.
+ordinary .agent/
+ordinary .claude/skills/etsy-infographic/
+ordinary .claude/skills/etsy-seo/
+ordinary .serena/
+ordinary assets/
+ordinary tests/
+
+# Рискованное: скрипты товаров/цен/остатков/заказов и деплой.
+risky deploy/
+risky scripts/

@@ -1,0 +1,9 @@
+{
+  "PATH": "/opt/codex/runtimes/codex-primary-runtime/dependencies/node/bin:/usr/bin:/bin",
+  "HOME": "/workspace/companion-release-hold-independent-review/socket-s5k8g_xd/home",
+  "CODEX_HOME": "/workspace/companion-release-hold-independent-review/socket-s5k8g_xd/codex",
+  "TMPDIR": "/workspace/companion-release-hold-independent-review/socket-s5k8g_xd/tmp",
+  "CLAUDE_PLUGIN_DATA": "/workspace/companion-release-hold-independent-review/socket-s5k8g_xd/data",
+  "COMPANION_TEST_SANDBOX": "/workspace/companion-release-hold-independent-review/socket-s5k8g_xd",
+  "BUSY_EVIDENCE_DIR": "/workspace/companion-release-hold-independent-review/socket-receipts"
+}

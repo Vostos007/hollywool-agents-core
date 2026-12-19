@@ -1,0 +1,15 @@
+✔ busy broker rejects overlapping expansion without a second app-server (1336.5357ms)
+✔ readback during active work uses the existing backend and preserves output (1169.625958ms)
+✔ idle full-history read keeps deprecationNotice on its requesting socket (251.736219ms)
+✔ concurrent bypass excludes full history, auth, config and unknown read options (272.174415ms)
+✔ delayed reordered reads isolate identical downstream IDs and preserve active output (766.041357ms)
+✔ interrupt does not acquire a new expansion slot (559.005376ms)
+✔ socket final-owner cleanup runs while another turn is active (444.456352ms)
+ℹ tests 7
+ℹ suites 0
+ℹ pass 7
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 9922.259318

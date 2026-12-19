@@ -1,0 +1,33 @@
+{
+  "base_published_head": "928d4cbcd5711a04396becfe258107848cc5d7ea",
+  "patch_sha256": "87a211ed49d5cfccbf9461663b85cf0b719a94c34d502232276aaf06ba0db303",
+  "files": {
+    "plugins/codex/scripts/codex-companion.mjs": {
+      "before": "5afe33b09f7441aaf69a4d6cc31381d5e856582d1b2e6b5f3f7178055d787ed9",
+      "after": "f820bc929dec6044304de8be77b999eb7d5b203ec399d52099f3b41e083e4d0e",
+      "before_blob": "83df468ad3eec7687e9ab5eee935751ecf70d6d0",
+      "after_blob": "226cb179f93c637806c1e241eb14b3d9a8f463d9"
+    },
+    "plugins/codex/scripts/lib/codex.mjs": {
+      "before": "c48cd01da18645764f2f9f9c5d69db3fe792c25fe94e300e54aac06d30053508",
+      "after": "0c15ab1d5f0331210fc70f57e4a5eea261ca7573b9037dee239e567070e96d3f",
+      "before_blob": "f5ea44cb23dea0b3bebf7ef0eaf70191076ddcbd",
+      "after_blob": "0dec4ed7656dd0376fc9d8b77f52f6cab7ab7081"
+    }
+  },
+  "test_sha256": "3915dac98d6444308c580d43521eaf150dffed66b896af0027ed0f6916a07837",
+  "red": {
+    "exit": 1,
+    "pass": 3,
+    "fail": 26,
+    "tests": 29
+  },
+  "green": {
+    "exit": 0,
+    "pass": 29,
+    "fail": 0,
+    "tests": 29
+  },
+  "no_publication": true,
+  "production_installed": false
+}

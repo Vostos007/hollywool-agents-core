@@ -1,0 +1,7 @@
+name: hollywool-jev
+version: 0.1.0
+description: "Jev route: на первом ходу сессии подсказывает топ-3 скилла (pre_llm_call → context)."
+author: hollywool-agents
+kind: standalone
+provides_hooks:
+  - pre_llm_call

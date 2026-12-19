@@ -1,0 +1,23 @@
+{
+  "mode": "patched",
+  "root": "/tmp/hw-companion-canary-syxoi4j0",
+  "external_model_turns": 0,
+  "credentials_copied": false,
+  "broker_sha256": "37295f917880ba8a1dfe35742dd738e2b0c8b1f8b23c75a1928dda5de75254f7",
+  "codex_version": "codex-cli 0.162.0",
+  "thread_id": "01a188f0-3382-7421-96c9-af7a1c023645",
+  "sentinel_pid": 17492,
+  "active_preserved_without_subscribers_seconds": 70,
+  "result_persisted_before_reacquire": true,
+  "completed_result_preserved": true,
+  "shared_preserved_seconds": 70,
+  "natural_exit": true,
+  "after_close_seconds": 60.088,
+  "broker_responsive_after_watch": true,
+  "subscription_probe": {
+    "status": "notLoaded"
+  },
+  "passed": true,
+  "local_mock_requests": 1,
+  "owned_live_after_cleanup": []
+}

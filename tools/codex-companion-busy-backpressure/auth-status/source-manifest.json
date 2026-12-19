@@ -1,0 +1,32 @@
+{
+  "base_published_head": "928d4cbcd5711a04396becfe258107848cc5d7ea",
+  "patch_sha256": "6a2a4e3486bb87569d8de75cc1c39413d23805161256c034f8105d81cb211fb9",
+  "test_sha256": "274143a55e89d65c7ee1733885522c5b45aea25d1f72fbc3262a514a02bd9589",
+  "files": {
+    "plugins/codex/scripts/codex-companion.mjs": {
+      "before": "5afe33b09f7441aaf69a4d6cc31381d5e856582d1b2e6b5f3f7178055d787ed9",
+      "after": "f820bc929dec6044304de8be77b999eb7d5b203ec399d52099f3b41e083e4d0e",
+      "before_blob": "83df468ad3eec7687e9ab5eee935751ecf70d6d0",
+      "after_blob": "226cb179f93c637806c1e241eb14b3d9a8f463d9"
+    },
+    "plugins/codex/scripts/lib/codex.mjs": {
+      "before": "c48cd01da18645764f2f9f9c5d69db3fe792c25fe94e300e54aac06d30053508",
+      "after": "d456aa888c2c9ce67afeee9a167b53551af7ebd0ba0fcd3baf62611ea78fca0e",
+      "before_blob": "f5ea44cb23dea0b3bebf7ef0eaf70191076ddcbd",
+      "after_blob": "51bf618ecf3095dc75ea053a470147deaa42cb2a"
+    }
+  },
+  "previous29_patch_sha256": "87a211ed49d5cfccbf9461663b85cf0b719a94c34d502232276aaf06ba0db303",
+  "red_timeout": {
+    "base": "preserved29",
+    "pass": 30,
+    "fail": 16,
+    "exit": 1
+  },
+  "green": {
+    "pass": 46,
+    "fail": 0,
+    "exit": 0
+  },
+  "production_installed": false
+}

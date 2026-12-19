@@ -1,0 +1,26 @@
+[Unit]
+Description=HW capacity sample: один снимок нагрузки хоста в ряд hw-capacity (аудит П8/П15)
+
+[Service]
+Type=oneshot
+# Только чтение /proc, /sys/fs/cgroup и состояния заданий; пишет одну строку
+# в %h/.local/state/hw-capacity (StateDirectory). Сеть не нужна.
+# Без OnFailure: наблюдатель раз в 5 минут при сбое засыпал бы контур оповещения;
+# пропуск виден в отчёте capacity_report.py («пропуски длиннее 15 мин»).
+# Из папки выпуска (main-tools, отсоединена на SHA выпуска), а не из общего
+# чекаута сессий: тот бывает не на main и грязным.
+ExecStart=/usr/bin/python3 %h/Dev/hollywool-agents-main-tools/orchestration/capacity_sample.py
+# Слоты hw-permit снимок спрашивает у hw_permit.py рядом со скриптом (status --safe-json,
+# без побочных эффектов) тем же интерпретатором; переменные hw-permit не читаются.
+Environment=PYTHONNOUSERSITE=1
+StateDirectory=hw-capacity
+StateDirectoryMode=0700
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=60
+MemoryMax=256M
+NoNewPrivileges=yes
+PrivateNetwork=yes
+ProtectSystem=strict
+ProtectHome=read-only
+CapabilityBoundingSet=

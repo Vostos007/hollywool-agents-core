@@ -1,0 +1,13 @@
+[Unit]
+Description=Снимок нагрузки хоста каждые 5 минут (ряд hw-capacity)
+
+[Timer]
+OnCalendar=*-*-* *:00/5:00
+AccuracySec=30s
+# Пропущенный снимок не навёрстывается: ряд описывает нагрузку по факту,
+# задним числом её не измерить.
+Persistent=false
+Unit=hw-capacity-sample.service
+
+[Install]
+WantedBy=timers.target
