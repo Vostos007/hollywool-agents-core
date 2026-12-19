@@ -25,7 +25,7 @@ PermitTimeout с человекочитаемым диагнозом, кто д�
 запись держателя urgent=true: старый код читает их как обычные. Приоритет
 действует между новыми версиями: в окне смешения старый CI или локальный код
 может пройти раньше ждущего urgent. Копия у раннеров обновляется службой уборки
-до 5 минут после слияния; PR example-agents может работать на старой базе.
+до 5 минут после слияния; PR hollywool-agents может работать на старой базе.
 Порядок тогда хуже, но общий бюджет сохранён. Включать HW_PERMIT_URGENT в
 workflow можно только после совпадения копии с main.
 
@@ -103,9 +103,9 @@ REPO_LIMIT = int(_REPO_LIMIT_RAW) if re.fullmatch(r"[0-9]{1,7}", _REPO_LIMIT_RAW
 # «жду слот» (_slot_holders_brief) и сверки держателей с GitHub (status --github-check).
 _REPO_OWNER_NAME_RE = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/((?=[^/]*[A-Za-z0-9])[A-Za-z0-9._-]+)")
-# Потолок держателя слота tests без своего срока (12.12.2026: отменённый GitHub прогон storefront
+# Потолок держателя слота tests без своего срока (12.12.2026: отменённый GitHub прогон shopware
 # пережил гашение дерева раннером и держал слот 6,6 ч, ночной набор не дождался места).
-# Выше любого срока задания (storefront 70 мин, ночной шард 90 мин, замер ≤ 75 мин). Явный
+# Выше любого срока задания (shopware 70 мин, ночной шард 90 мин, замер ≤ 75 мин). Явный
 # max_runtime_s (CLI --max-runtime) потолок не трогает. HW_PERMIT_TESTS_MAX_RUNTIME — целые секунды
 # от 1 до 9 999 999; иное значение (пусто, 0, дробь, больше семи цифр) — умолчание 3 ч.
 _TESTS_RUNTIME_RAW = os.environ.get("HW_PERMIT_TESTS_MAX_RUNTIME", "")
@@ -122,7 +122,7 @@ PROC_CGROUP = Path(os.environ.get("HW_PERMIT_PROC_CGROUP", "/proc/self/cgroup"))
 # Флаг HW_PERMIT_OWN_CGROUP сверяется со штатной принадлежностью, не с подменяемой
 # HW_PERMIT_PROC_CGROUP (ревью Codex 26.11): процесс под worker флагом его не снимет.
 REAL_PROC_CGROUP = Path("/proc/self/cgroup")
-WORKER_UNIT = "/system.slice/example-worker.service"
+WORKER_UNIT = "/system.slice/orca-worker.service"
 
 
 def _really_outside_worker() -> bool:
@@ -134,15 +134,24 @@ def _really_outside_worker() -> bool:
     return len(paths) == 1 and not (paths[0] == WORKER_UNIT or paths[0].startswith(WORKER_UNIT + "/"))
 MOUNTINFO = Path(os.environ.get("HW_PERMIT_MOUNTINFO", "/proc/self/mountinfo"))
 MAX_LOAD_PER_CORE = float(os.environ.get("HW_PERMIT_MAX_LOAD_PER_CORE", "2"))
+# 07.10 (дефект в DEFECTS.md): дневная волна полос держит load 30–57 при
+# потолке 2×ядер — обязательный CI стоял часами. CI-ждущему отдельный потолок;
+# память гейтит обоих одинаково.
 CI_MAX_LOAD_PER_CORE = float(os.environ.get("HW_PERMIT_CI_MAX_LOAD_PER_CORE", "6"))
+# 23.10 (дефект в DEFECTS.md): эмбеддинги ollama на 8 ядрах втрое замедляли
+# Orca при load1 ниже потолка. PSI orca-worker cgroup (some avg60) видно голод
+# раньше load1; порог с запасом: тихо ≈ 5–7, голод ≈ 20.
 MAX_CPU_PSI = float(os.environ.get("HW_PERMIT_MAX_CPU_PSI", "15"))
+# 11.11 (решение владельца): замер orca-worker cpu.pressure some avg60=23,35 —
+# тесты агентов стояли часами. Отдельный порог только для вида tests;
+# виды lane и review остаются на MAX_CPU_PSI.
 TESTS_MAX_CPU_PSI = float(os.environ.get("HW_PERMIT_TESTS_MAX_CPU_PSI", "25"))
-# Opt in per reviewed deployment: unmanaged CI hosts may have no worker cgroup.
+# Opt in per reviewed deployment: unmanaged CI hosts may have no Orca cgroup.
 REQUIRE_CPU_PSI = os.environ.get("HW_PERMIT_REQUIRE_CPU_PSI", "0") == "1"
 # Host-wide full memory stall percentage over the last minute.
 PROC_PRESSURE_MEMORY = Path("/proc/pressure/memory")
 TESTS_MAX_HOST_MEM_PSI = 20.0
-# Б2 (04.11): PSI ввода-вывода (some avg60) службы example-worker для вида tests. Порог
+# Б2 (04.11): PSI ввода-вывода (some avg60) службы orca-worker для вида tests. Порог
 # задаётся только по измерению; 0 (умолчание) — не проверять. Неизвестное значение
 # порог не включает и параллельность не поднимает: оно просто ничего не решает.
 MAX_IO_PSI = float(os.environ.get("HW_PERMIT_MAX_IO_PSI", "0"))
@@ -191,12 +200,12 @@ def _meminfo_fields(path: Path = Path("/proc/meminfo")) -> dict[str, int]:
 
 
 def _worker_service_dir() -> Path | None:
-    """Каталог cgroup example-worker.service; None — не нашли.
+    """Каталог cgroup orca-worker.service; None — не нашли.
 
     Основной путь — по /proc/self/cgroup (процессы внутри службы). Панель в
-    app.slice/example-daemon-*.scope (example) в службу не
+    app.slice/orca-daemon-*.scope (Orca 1.4.219) в службу не
     входит — тогда берём каноническое место CGROUP_ROOT/system.slice/
-    example-worker.service, когда оно существует (P1-тред codex: без фолбэка
+    orca-worker.service, когда оно существует (P1-тред codex: без фолбэка
     гейты PSI и запаса памяти не видели службу). Нет и его — None.
     """
     try:
@@ -208,10 +217,10 @@ def _worker_service_dir() -> Path | None:
         if len(parts) != 3:
             continue
         path = parts[2].strip("/").split("/")
-        if "example-worker.service" in path:
-            relative = path[: path.index("example-worker.service") + 1]
+        if "orca-worker.service" in path:
+            relative = path[: path.index("orca-worker.service") + 1]
             return CGROUP_ROOT.joinpath(*relative)
-    fallback = CGROUP_ROOT / "system.slice" / "example-worker.service"
+    fallback = CGROUP_ROOT / "system.slice" / "orca-worker.service"
     return fallback if fallback.is_dir() else None
 
 
@@ -276,7 +285,7 @@ def _memory_capacity(kind: str | None = None) -> tuple[int | None, str | None, l
     2 ГиБ не наберёт 3 ГиБ запаса), но не ноль — группа на нулевом потолке
     работу не примет.
 
-    CI вне example-worker живёт в своей ограниченной группе: забитый общий worker
+    CI вне orca-worker живёт в своей ограниченной группе: забитый общий worker
     — забота агентов, его запас CI не меряет; хост — общий предел (MemAvailable).
     """
     try:
@@ -312,7 +321,7 @@ def _memory_capacity(kind: str | None = None) -> tuple[int | None, str | None, l
             path = path.parent
 
     ancestors(leaf)
-    worker = root / "system.slice" / "example-worker.service"
+    worker = root / "system.slice" / "orca-worker.service"
     # CI вне worker его не меряет; лист под worker и так несёт его в цепочке.
     # HW_PERMIT_OWN_CGROUP=1 — служба в своей группе вне worker (ночная смена):
     # снимает только замер чужого worker, приоритет и проверки CPU/I/O — как у local.
@@ -392,8 +401,8 @@ def _parent_head_mb() -> int | None:
 
 def _blocked_memory_detail(group: MemoryGroup) -> str:
     """Diagnostic only. Never count potentially reclaimable cache as free here."""
-    name = "example-worker.service" if group.path == (
-        CGROUP_ROOT / "system.slice" / "example-worker.service"
+    name = "orca-worker.service" if group.path == (
+        CGROUP_ROOT / "system.slice" / "orca-worker.service"
     ) else "caller/ancestor"
     try:
         stats = dict(line.split() for line in _read_small(group.path / "memory.stat").splitlines())
@@ -422,9 +431,9 @@ def _memory_wait_note(res: dict) -> str:
 
 
 def _cpu_pressure_psi() -> float | None:
-    """PSI процессора группы example-worker.service: строка some, поле avg60.
+    """PSI процессора группы orca-worker.service: строка some, поле avg60.
 
-    23.10 (дефект в incident log): load1 считается по всему хосту и отстаёт от
+    23.10 (дефект в DEFECTS.md): load1 считается по всему хосту и отстаёт от
     реального голода CPU службы, на которой живут все панели. None — служба не
     найдена или файл не читается/не разбирается; это неизвестная PSI.
     """
@@ -511,7 +520,7 @@ def memory_burst_blocker(new_limit: int | None = None, *, new_max: int | None = 
     worker = CGROUP_ROOT.resolve() / WORKER_UNIT.lstrip("/")
     own = next((row for row in groups if row.path == worker), None)
     if own is None or own.headroom()[0] >= own.headroom()[1]:
-        return False, "example-worker.service is not blocking admission"
+        return False, "orca-worker.service is not blocking admission"
     if any(row.headroom()[0] < row.headroom()[1] for row in groups if row != own):
         return False, "another cgroup also blocks admission"
     available_kib = _meminfo_fields().get("MemAvailable", 0)
@@ -532,7 +541,7 @@ def memory_burst_blocker(new_limit: int | None = None, *, new_max: int | None = 
                 room, needed = row._replace(current=row.current + growth).headroom()
                 if room < needed:
                     return False, "burst would consume an ancestor's admission headroom"
-    return True, "example-worker.service"
+    return True, "orca-worker.service"
 
 
 def resources(kind: str | None = None) -> dict:
@@ -1398,7 +1407,7 @@ def _slot_held_by_ancestor(kind: str) -> int | None:
     """Индекс слота kind, уже занятого процессом-предком текущего вызова.
 
     Инцидент 24.09: CI держит слот tests обёрткой `hw_permit.py run`, а
-    conftest.py storefront внутри того же прогона просит ВТОРОЙ слот tests в
+    conftest.py Shopware внутри того же прогона просит ВТОРОЙ слот tests в
     главном процессе pytest-xdist — тот является потомком обёртки. При двух
     слотах оба заняты обёртками, их потомки ждут друг друга вечно. Проверка
     идёт цепочкой ppid из /proc, а не переменной окружения: уже запущенные
@@ -3818,7 +3827,11 @@ def cmd_safe_status() -> int:
 
 # --- Сверка держателей CI-слотов с GitHub (status --github-check) ----------------
 #
-# Read-only status check. Network errors produce unknown.
+# Сигнал о зависшем месте (инцидент 12.12.2026: прогон Shopware 49098204729,
+# попытка 1, завершился failure, а процесс-держатель слота tests остался жив
+# и держал место). Только наблюдение: ничего не убивается, не освобождается и
+# не чистится. Сеть (gh api) ходит исключительно эта секция и только по флагу:
+# путь выдачи слотов (acquire/cmd_run) в сеть не ходит никогда. Любой сбой
 # сверки — state unknown, status обязан завершаться кодом 0.
 
 _GH_CHECK_TIMEOUT_S = 15.0  # потолок одного запроса gh api
@@ -4376,7 +4389,7 @@ def main(argv=None) -> int:
         eligible, reason = memory_burst_blocker()
         print(f"local lane resource check: {'candidate' if eligible else 'no burst'} ({reason})")
         print("Check slots/queue separately: hw-permit status --safe-json")
-        print("Coordinator runbook: local memory policy")
+        print("Coordinator runbook: docs/HW_MEMORY_BURST.md")
         return 0
     if args.cmd == "plan":
         if args.action == "add":
