@@ -1,0 +1,8 @@
+{
+  "implement": {"roots": ["tools/hw-run/skills/implement"], "requires": ["tdd"]},
+  "tdd": {"roots": ["tools/hw-run/skills/tdd"], "requires": []},
+  "ponytail": {"roots": ["tools/hw-run/skills/ponytail"], "requires": []},
+  "ecc-mode": {"roots": ["tools/hw-run/skills/ecc-mode"], "requires": []},
+  "matt-mode": {"roots": ["tools/hw-run/skills/matt-mode"], "requires": ["implement"]},
+  "split": {"roots": ["tools/repo-split"], "requires": []}
+}

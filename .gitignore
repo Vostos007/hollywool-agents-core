@@ -1,0 +1,23 @@
+.venv
+.env
+.env.*
+*.key
+*.pem
+__pycache__/
+*.pyc
+.DS_Store
+.contour-state.json
+.contour-instructions.json
+.contour-state.json.lock
+.agent/
+state/
+
+# сырьё прогона проверки в корне репозитория — не коммитится (см. AGENTS.md)
+/VERDICT-*.md
+/VERDICT.md
+/JEV-VERDICT.md
+/RESULT*.md
+.unlazy-hook-state.json
+.bootstrap-repoint.log
+.models.yaml.lock
+.scratch/
