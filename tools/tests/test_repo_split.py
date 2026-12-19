@@ -319,6 +319,43 @@ def test_guard_newline_directory_is_not_public(pair):
     commit(priv, "both sides, disguised")
     refused(guard(priv, "main", "pr"), "changes app/ (public) and private files together")
 
+
+def _snapshot_conf(priv: Path) -> None:
+    (priv / ".github" / "repo-split.conf").write_text(
+        "PUBLIC_REPO=example/public\nPREFIX=app\nSCHEME=snapshot\n")
+
+
+def test_guard_refuses_root_public_snapshot_under_snapshot_scheme(pair):
+    """Круг 2: маркер открытой копии не входит ни в один PR — проверка до раннего exit 0
+    для SCHEME=snapshot (сторону определяет HW_SPLIT_SIDE, а не файл в дереве)."""
+    priv, _ = pair
+    git(priv, "checkout", "-q", "-b", "pr")
+    _snapshot_conf(priv)
+    (priv / "PUBLIC_SNAPSHOT").write_text("выгрузка открытой копии\n")
+    commit(priv, "marker")
+    refused(guard(priv, "main", "pr"), "PUBLIC_SNAPSHOT")
+
+
+def test_guard_refuses_root_public_snapshot_symlink(pair):
+    """Симлинк в корне с именем PUBLIC_SNAPSHOT (даже битый) — тоже отказ."""
+    priv, _ = pair
+    git(priv, "checkout", "-q", "-b", "pr")
+    _snapshot_conf(priv)
+    (priv / "PUBLIC_SNAPSHOT").symlink_to("app/README.md")
+    commit(priv, "marker link")
+    refused(guard(priv, "main", "pr"), "PUBLIC_SNAPSHOT")
+
+
+def test_guard_snapshot_scheme_without_marker_passes(pair):
+    """Обычный PR при SCHEME=snapshot — прежний ранний exit 0 с public=true."""
+    priv, _ = pair
+    git(priv, "checkout", "-q", "-b", "pr")
+    _snapshot_conf(priv)
+    (priv / "deploy" / "x.md").write_text("p\n")
+    commit(priv, "private")
+    r = guard(priv, "main", "pr")
+    assert r.returncode == 0 and r.stdout.strip() == "public=true", r.stderr
+
 # ---------- repo_split.py ----------
 
 def rs(*args: str):

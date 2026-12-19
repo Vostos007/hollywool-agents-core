@@ -66,7 +66,7 @@ from dataclasses import asdict, dataclass, field
 TEST_DIRS = ("install/tests", "orchestration/tests", "tests", "tools/tests", "tools/hw-run/tests", "tools/memory/tests", "tools/scanner")
 # Меняют запуск или проверки всего набора — читателей не ищем.
 FULL_NAMES = frozenset({"conftest.py", "pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg",
-                        "manifest.yaml", "ci_classes.txt"})
+                        "manifest.yaml", "manifest.private.yaml", "ci_classes.txt"})
 FULL_PREFIXES = (".github/",)
 TEST, PY, OTHER = "test", "python", "other"
 

@@ -1,0 +1,67 @@
+test_disappeared_group_is_not_replaced_or_retargeted (test_runner.RunnerTests.test_disappeared_group_is_not_replaced_or_retargeted) ... FAIL
+test_success_never_signals_or_waits_for_cleanup (test_runner.RunnerTests.test_success_never_signals_or_waits_for_cleanup) ... ok
+test_test_failure_is_preserved_without_signals (test_runner.RunnerTests.test_test_failure_is_preserved_without_signals) ... ok
+test_timeout_kills_remaining_children_before_reaping_leader (test_runner.RunnerTests.test_timeout_kills_remaining_children_before_reaping_leader) ... FAIL
+test_unconfirmed_cleanup_stays_failure_with_bounded_wait (test_runner.RunnerTests.test_unconfirmed_cleanup_stays_failure_with_bounded_wait) ... ERROR
+test_unsupported_platform_does_not_spawn (test_runner.RunnerTests.test_unsupported_platform_does_not_spawn) ... ok
+
+======================================================================
+ERROR: test_unconfirmed_cleanup_stays_failure_with_bounded_wait (test_runner.RunnerTests.test_unconfirmed_cleanup_stays_failure_with_bounded_wait)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hollywool-agents-busy-v2/tools/codex-companion-busy-backpressure/auth-status/run-tests.py", line 22, in run_owned
+    return proc.wait(timeout=timeout)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/hollywool-agents-busy-v2/tools/codex-companion-busy-backpressure/auth-status/test_runner.py", line 27, in wait
+    raise result
+subprocess.TimeoutExpired: Command 'owned' timed out after 3 seconds
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/workspace/hollywool-agents-busy-v2/tools/codex-companion-busy-backpressure/auth-status/run-tests.py", line 30, in run_owned
+    proc.wait(timeout=2)
+  File "/workspace/hollywool-agents-busy-v2/tools/codex-companion-busy-backpressure/auth-status/test_runner.py", line 27, in wait
+    raise result
+subprocess.TimeoutExpired: Command 'owned' timed out after 2 seconds
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/workspace/hollywool-agents-busy-v2/tools/codex-companion-busy-backpressure/auth-status/test_runner.py", line 74, in test_unconfirmed_cleanup_stays_failure_with_bounded_wait
+    result, events, _, text = self.execute([
+                              ^^^^^^^^^^^^^^
+  File "/workspace/hollywool-agents-busy-v2/tools/codex-companion-busy-backpressure/auth-status/test_runner.py", line 45, in execute
+    result = runner.run_owned(["node", "owned-test.mjs"], {"SYNTHETIC": "1"}, 3)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/hollywool-agents-busy-v2/tools/codex-companion-busy-backpressure/auth-status/run-tests.py", line 33, in run_owned
+    proc.wait()
+TypeError: RunnerTests.execute.<locals>.Proc.wait() missing 1 required positional argument: 'timeout'
+
+======================================================================
+FAIL: test_disappeared_group_is_not_replaced_or_retargeted (test_runner.RunnerTests.test_disappeared_group_is_not_replaced_or_retargeted)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hollywool-agents-busy-v2/tools/codex-companion-busy-backpressure/auth-status/test_runner.py", line 70, in test_disappeared_group_is_not_replaced_or_retargeted
+    self.assertEqual([event for event in events if event[0] == "signal"],
+AssertionError: Lists differ: [('signal', <Signals.SIGTERM: 15>)] != [('signal', <Signals.SIGTERM: 15>), ('signal', <Signals.SIGKILL: 9>)]
+
+Second list contains 1 additional elements.
+First extra element 1:
+('signal', <Signals.SIGKILL: 9>)
+
+- [('signal', <Signals.SIGTERM: 15>)]
++ [('signal', <Signals.SIGTERM: 15>), ('signal', <Signals.SIGKILL: 9>)]
+
+======================================================================
+FAIL: test_timeout_kills_remaining_children_before_reaping_leader (test_runner.RunnerTests.test_timeout_kills_remaining_children_before_reaping_leader)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hollywool-agents-busy-v2/tools/codex-companion-busy-backpressure/auth-status/test_runner.py", line 63, in test_timeout_kills_remaining_children_before_reaping_leader
+    self.assertFalse(child["alive"], "a child ignoring TERM must receive group KILL")
+AssertionError: True is not false : a child ignoring TERM must receive group KILL
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.006s
+
+FAILED (failures=2, errors=1)

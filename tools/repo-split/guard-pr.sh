@@ -11,6 +11,13 @@ export LC_ALL=C
 CONF=${REPO_SPLIT_CONF:-.github/repo-split.conf}
 die() { printf '::error::%s\n' "$*" >&2; exit 1; }
 [ -f "$CONF" ] || die "missing $CONF"
+base=${1:?base} head=${2:?head}
+# Корневой PUBLIC_SNAPSHOT (любой тип, включая симлинк) не входит ни в один PR: по правилу
+# стороны (install/manifest_io.py) он объявил бы дерево открытой копией, а доверенная
+# проверка hw-merge всегда идёт с HW_SPLIT_SIDE=private. Проверка до раннего exit 0 для
+# SCHEME=snapshot: схема публикации сообщений не отменяет правило стороны.
+marker=$(git ls-tree "$head" -- PUBLIC_SNAPSHOT) || die "git ls-tree $head failed"
+[ -z "$marker" ] || die "PR adds a root PUBLIC_SNAPSHOT ($head) - the open-copy marker never enters the closed repo; the side rule reads it from HW_SPLIT_SIDE, not from the tree"
 # SCHEME=snapshot publishes one bot commit with a fixed message, never the PR's commits, so a
 # PR may change both sides; the public preview always runs (export.sh decides what is public).
 if [ "$(sed -n 's/^SCHEME=//p' "$CONF" | tail -n 1)" = snapshot ]; then
@@ -20,7 +27,6 @@ if [ "$(sed -n 's/^SCHEME=//p' "$CONF" | tail -n 1)" = snapshot ]; then
 fi
 PREFIX=$(sed -n 's/^PREFIX=//p' "$CONF" | tail -n 1)
 [[ $PREFIX =~ ^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$ ]] || die "PREFIX in $CONF must be a relative directory"
-base=${1:?base} head=${2:?head}
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 
 # side <file>: counts NUL-separated names under the prefix and outside it. --no-renames lists
