@@ -1,0 +1,9 @@
+{
+  "name": "hw-run",
+  "license": "LicenseRef-NotSpecified",
+  "version": "0.6.0",
+  "description": "Запуск, наблюдение, журнал исходов и защита папки от двух писателей для заданий hw-run из Claude Code: субагент hw-run-job и команды /hw-run:task, /hw-run:list, /hw-run:status, /hw-run:result, /hw-run:cancel, /hw-run:health с фильтрацией секретов. Includes /hw-run:memory-burst for read-only capacity diagnosis.",
+  "author": {
+    "name": "hw-run contributors"
+  }
+}

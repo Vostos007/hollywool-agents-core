@@ -1,0 +1,1 @@
+Use the native `hw-run-task` skill for every Courier dispatch. Follow its shared dispatch decision and resume a verified job ID without starting another job. Do not poll workers in the orchestrator or invent an outcome.

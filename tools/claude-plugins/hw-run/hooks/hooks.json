@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "SubagentStop": [
+      {
+        "matcher": "^hw-run:hw-run-job$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/hw_run_job_stop.py\"",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

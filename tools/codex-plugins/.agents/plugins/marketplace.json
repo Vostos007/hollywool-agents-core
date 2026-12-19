@@ -1,0 +1,20 @@
+{
+  "name": "hw-run-tools",
+  "interface": {
+    "displayName": "hw-run Tools"
+  },
+  "plugins": [
+    {
+      "name": "hw-run",
+      "source": {
+        "source": "local",
+        "path": "./hw-run"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

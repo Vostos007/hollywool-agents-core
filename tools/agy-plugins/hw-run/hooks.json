@@ -1,0 +1,10 @@
+{
+  "hw-run-board": {
+    "SessionStart": [
+      {
+        "command": "real_file() { [ -f \"$1\" ] && [ \"$(readlink -f -- \"$1\")\" = \"$1\" ]; }\ns=\ncase \"${HOME:-}\" in\n  /*) l=\"$HOME/.local/bin/hw-run\"\n      if [ -L \"$l\" ] && [ -f \"$l\" ] && [ -x \"$l\" ]; then\n        l=$(readlink -f -- \"$l\") || l=\n        case \"$l\" in */bin/hw-run) s=\"${l%/bin/hw-run}/tools/hw-board/session_hook.py\";; esac\n      fi;;\nesac\nif ! real_file \"$s\"; then\n  case \"${PLUGIN_ROOT:-}\" in\n    /*) p=$(readlink -f -- \"$PLUGIN_ROOT\") || p=\n        case \"$p\" in\n          */tools/agy-plugins/hw-run)\n            r=${p%/tools/agy-plugins/hw-run}\n            if real_file \"$p/hooks.json\" && real_file \"$r/bin/hw-run\" && [ -x \"$r/bin/hw-run\" ] &&\n               real_file \"$r/tools/hw-run/wrap/hw_run_view.py\" &&\n               { real_file \"$r/RELEASE_SHA\" || [ -f \"$r/.git\" ] || [ -d \"$r/.git\" ]; }; then\n              s=\"$r/tools/hw-board/session_hook.py\"\n            fi;;\n        esac;;\n  esac\nfi\nreal_file \"$s\" || { printf '{}\\n'; exit 0; }\nexec env HW_HOOK_FORMAT=antigravity python3 \"$s\"",
+        "type": "command"
+      }
+    ]
+  }
+}

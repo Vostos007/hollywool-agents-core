@@ -1,0 +1,14 @@
+{
+  "name": "hw-run-tools",
+  "description": "Инструменты hw-run для Claude Code: запуск заданий, статус и безопасный итог, журнал исходов и защита папки от двух писателей.",
+  "owner": {
+    "name": "hw-run contributors"
+  },
+  "plugins": [
+    {
+      "name": "hw-run",
+      "source": "./hw-run",
+      "description": "Видимость и управление заданиями hw-run из Claude Code: субагент hw-run-job, команды /hw-run:task, /hw-run:list, /hw-run:status, /hw-run:result, /hw-run:cancel, /hw-run:health; журнал исходов и защита папки от двух писателей. Includes /hw-run:memory-burst for read-only capacity diagnosis."
+    }
+  ]
+}
