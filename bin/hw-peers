@@ -1,0 +1,3 @@
+#!/bin/sh
+# Read-only projection of sibling orchestrators, active hw-run jobs, and active hw-board claims.
+exec python3 -B "$(dirname "$(readlink -f "$0")")/../tools/hw-peers/hw_peers.py" "$@"

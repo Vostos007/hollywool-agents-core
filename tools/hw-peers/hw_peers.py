@@ -64,7 +64,7 @@ OTHER_PROJECTS_HINT = (
 # недоставленные записи fallback-файла inbox'а. Только чтение кэша и
 # отсроченный дочерний процесс обновления: gh не вызывается на пути промпта,
 # любая ошибка — просто нет строки, исключение наружу не выходит.
-HH_COORDINATOR_REPO = ""  # Offline example.
+HH_COORDINATOR_REPO = "Vostos007/hollywool-agents"
 HH_COORDINATOR_LABEL = "hh:coordinator"
 HH_QUEUE_CACHE_MAX_AGE_S = 600.0
 HH_QUEUE_REFRESH_TIMEOUT_S = 25
@@ -154,7 +154,7 @@ def _spawn_hh_queue_refresh(cache_path: pathlib.Path) -> None:
     """Отсроченное обновление кэша: отсоединённый, ограниченный по времени
     дочерний `gh` пишет временный файл и переименовывает его (атомарно);
     родитель не ждёт и ничего не читает из процесса. Нет gh — нет запуска."""
-    if not HH_COORDINATOR_REPO or shutil.which("gh") is None:
+    if shutil.which("gh") is None:
         return
     tmp = cache_path.with_name(cache_path.name + ".tmp")
     script = (f"timeout {HH_QUEUE_REFRESH_TIMEOUT_S} gh issue list --repo {HH_COORDINATOR_REPO}"
@@ -252,9 +252,9 @@ def _word_in(text_low: str, needle: str) -> bool:
 def entity_mentioned(text: str, entity: str) -> bool:
     """Полная сущность как слово/сегмент ЛИБО сегмент (часть после двоеточия,
     отдельное слово) вместе с именем проекта в том же тексте; короткие и общие
-    сегменты не срабатывают вовсе: заявка `example:main` не запрещает «check the
-    main menu», а `example:kits` блокирует «Example kits colour picker».
-    Часть-репо (`example`) не needle; `worktree:` сравнивается только целиком."""
+    сегменты не срабатывают вовсе: заявка `shopware:main` не запрещает «check the
+    main menu», а `shopware:kits` блокирует «Shopware kits colour picker».
+    Часть-репо (`shopware`) не needle; `worktree:` сравнивается только целиком."""
     if not entity:
         return False
     low = text.lower()
@@ -1052,7 +1052,7 @@ HEADER_FIELD_MAX = 64
 def _header_field(value: str) -> str:
     """Поле заголовка конверта по белому списку: буквы, цифры и . ( ) + : - _; всё прочее
     (], [, =, пробел, перевод строки) — «_», длина до HEADER_FIELD_MAX. Обычные имена
-    (example-agents, claude) не меняются."""
+    (hollywool-agents, claude) не меняются."""
     return _HEADER_UNSAFE_RE.sub("_", value)[:HEADER_FIELD_MAX] or "_"
 
 
