@@ -1,0 +1,23 @@
+#!/bin/bash
+# gh-ledger: шим на место настоящего gh; установка и откат — tools/README.md.
+# gh-ledger есть, но не запустится (нет python3, лаунчер не исполняем) — gh не
+# ломается: вызов уходит прямо в gh-real, просто без строки журнала.
+d="$(dirname "$(readlink -f "$0")")"
+if command -v python3 >/dev/null 2>&1; then
+  led="$(command -v gh-ledger)"
+  if [ -n "$led" ] && [ -x "$led" ]; then
+    exec "$led" exec -- "$@"
+  fi
+  if [ -x "$d/gh-ledger" ]; then
+    exec "$d/gh-ledger" exec -- "$@"
+  fi
+fi
+# журнал недоступен — gh работает как прежде
+if [ -x "$d/gh-real" ]; then
+  exec "$d/gh-real" "$@"
+fi
+if command -v gh-real >/dev/null 2>&1; then
+  exec gh-real "$@"
+fi
+echo "gh: gh-ledger не установлен и gh-real не найден" >&2
+exit 127
