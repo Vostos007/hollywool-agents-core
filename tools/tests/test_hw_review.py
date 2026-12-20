@@ -35,6 +35,8 @@ class World:
     """Временный репозиторий, папки журналов и состояния, подставной CLI."""
 
     def __init__(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
         self.repo = tmp_path / "repo"
         self.repo.mkdir()
         self.git("init", "-q")

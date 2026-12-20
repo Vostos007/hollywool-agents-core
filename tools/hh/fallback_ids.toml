@@ -1,0 +1,12 @@
+# Synthetic fallback identifiers for public tests (no live IDs).
+[roles]
+owner = "UTESTOWNER1"
+approver = "UTESTAPPR1"
+site_intake_channel = "C0TESTSITE1"
+
+[task_author_names]
+"UTESTOWNER1" = "владелец"
+"UTESTAPPR1" = "Светлана"
+
+[security]
+extra_denied_hosts = ["example-prod", "hw-prod"]

@@ -1,0 +1,17 @@
+#!/usr/bin/env python3
+"""Executable shim so the model can call hh-read from PATH.
+
+hh-read is a pure-stdlib client of the listener's Unix socket (no Slack
+token, no slack_sdk needed), so any python3 works: no venv re-exec.
+"""
+import os
+import sys
+from pathlib import Path
+
+# parents[2] is the repo root (the dir that holds the `tools` package), the
+# same resolution deny_hook uses; child_env also exports it as PYTHONPATH.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from tools.hh import hh_read  # noqa: E402
+
+raise SystemExit(hh_read.main())
