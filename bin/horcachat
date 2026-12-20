@@ -1,0 +1,694 @@
+#!/usr/bin/env python3
+"""Передать эстафету другой оболочке строго через Orca Chat.
+
+Перед запуском нового чата проверяет потолок оркестраторов
+(tools/hw-run/wrap/orchestrator_cap.py, правило владельца 11.12: один
+оркестратор каждого семейства на репозиторий, применяется только здесь,
+в эстафете): место семейства занято — чат не запускается и владение не
+передаётся, код 3 с адресатами и готовой командой hw-peers send — только
+для адресатов, прошедших hw_peers.send_preflight с итоговым сообщением
+(kind handoff: длина > 2000 байт — команды нет); команда — абсолютный
+путь bin/hw-peers того же чекаута и --cwd репозитория, прошедшего
+preflight; без прошедших — «продолжи в этой сессии или поставь задачу в
+очередь репозитория»; если единственная занятая — своя сессия, квитанция
+говорит «оркестратор этого семейства здесь ты сам — продолжай в этой
+сессии». Сообщение адресату при коде 3 называет task_id и board_id (если
+заданы) и строку «владение не передано: задача остаётся за отправителем
+до явной передачи владения» — указания работать от имени принимающей
+сессии в нём нет. Один CLI (orca_cli_command() выбирается один раз и
+передаётся в потолок и preflight) и одно чтение списка Orca (снимок идёт
+в cap_decision и в preflight адресатов). Селектор места сессии не
+разрешился в путь — потолок неизвестен (предупреждение, запуск не
+блокируется), а НЕ по cwd: cwd — только когда запуск идёт без селектора.
+Текст эстафеты длиннее 1500 байт сохраняется в файл под
+$XDG_STATE_HOME/hw-run/horcachat/ и заменяется ссылкой; ошибка записи
+файла — не исключение: та же квитанция кода 3 без файла, с причиной.
+Проверка не удалась (неизвестно) — одна строка предупреждения в stderr и
+прежнее поведение (запуск); при свободном месте поведение прежнее.
+После успешного запуска новый чат получает короткое имя по сути задачи
+(--name, иначе первая строка фокуса, до 48 знаков) через orca chat rename;
+результат — поле chat_name квитанции, сбой имени эстафету не отменяет.
+"""
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULTS = ROOT / 'tools/hw-run/wrap/horcachat_defaults.json'
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT / 'tools/hw-run/wrap'))
+from hw_run_adoption import orca_cli_command
+from hw_run_view import auto_owner
+
+
+def source_owner():
+    owner = os.environ.get('HW_RUN_OWNER')
+    if owner:
+        return owner
+    return auto_owner()
+
+
+RELAY_FILE_LIMIT = 1500
+
+
+def _cap_module():
+    """orchestrator_cap из того же чекаута (tools/hw-run/wrap, уже в sys.path);
+    None — нет рядом (release-копия), потолок не проверяем (fail-open, причина
+    — строка предупреждения в stderr)."""
+    try:
+        import orchestrator_cap
+        return orchestrator_cap
+    except Exception as exc:
+        sys.stderr.write(f"horcachat: потолок не проверен (orchestrator_cap: {exc})\n")
+        return None
+
+
+def cap_result(agent, repo_path, cli):
+    """Решение потолка оркестраторов для нового чата того же семейства в том
+    же репо: {'decision': 'busy'|'free'|'unavailable', ...} (словарь
+    'unknown' переводится в 'unavailable': причина — одна строка
+    предупреждения в stderr, запуск не блокируется). Проверяет семейство
+    целевого агента и репозиторий вызывающего рабочего дерева; repo_path
+    None — селектор места сессии не разрешился в путь: потолок неизвестен
+    (предупреждение), cwd НЕ подставляется. Один CLI (cli — выбор
+    orca_cli_command()) и одно чтение списка Orca: снимок передаётся в
+    cap_decision, а для busy — в preflight адресатов (квитанция кода 3
+    строится по одному чтению)."""
+    cap = _cap_module()
+    if cap is None:
+        return {'decision': 'unavailable'}
+    if repo_path is None:
+        sys.stderr.write('horcachat: потолок не проверен (caller_place_unresolved: '
+                         'селектор места сессии не разрешён в путь репозитория), '
+                         'запуск не блокирован\n')
+        return {'decision': 'unavailable', 'reason': 'caller_place_unresolved'}
+    try:
+        family = cap.FAMILY_BY_ID.get(agent)
+        if family is None:
+            return {'decision': 'free'}
+        self_id = cap.self_orca_id()
+        snapshot = cap.read_snapshot(cli)  # одно чтение списка Orca
+        decision = cap.cap_decision(family, repo_path, self_id, cli=cli, snapshot=snapshot)
+    except Exception as exc:
+        sys.stderr.write(f"horcachat: потолок не проверен ({exc}), запуск не блокирован\n")
+        return {'decision': 'unavailable', 'reason': str(exc)}
+    if decision.get('decision') == 'unknown':
+        sys.stderr.write(f"horcachat: потолок не проверен ({decision.get('reason')}), "
+                         "запуск не блокирован\n")
+        return {'decision': 'unavailable', 'reason': decision.get('reason')}
+    if decision.get('decision') == 'busy':
+        decision['family'] = family
+        decision['self_id'] = self_id
+        decision['snapshot'] = snapshot  # снимок для preflight адресатов (одно чтение)
+    return decision
+
+
+def _send_preflight_ok(target, include_idle, cwd, cli, agents, message):
+    """Адресат примет hw-peers send с этим сообщением? Ровно те проверки,
+    что send_peer_message до фактической отправки (hw_peers.send_preflight,
+    kind handoff, итоговое сообщение: длина > 2000 байт — не ok). Один CLI
+    и один снимок списка (cli, agents) — agent list не читается заново;
+    исключение или недоступность hw_peers — не ok (команду не предлагаем,
+    текст очереди)."""
+    try:
+        sys.path.insert(0, str(ROOT / 'tools/hw-peers'))
+        import hw_peers
+    except Exception:
+        return False
+    try:
+        ok, _reason = hw_peers.send_preflight(target, include_idle, cwd,
+                                              kind='handoff', message=message,
+                                              cli=cli, agents=agents)
+        return bool(ok)
+    except Exception:
+        return False
+
+
+def _relay_message(text):
+    """(сообщение для hw-peers, путь к файлу | None, ошибка записи | None):
+    текст эстафеты длиннее 1500 байт сохраняется в файл под
+    $XDG_STATE_HOME/hw-run/horcachat/ и заменяется ссылкой на него. Ошибка
+    записи — не исключение: текст остаётся в сообщении, причина — в
+    квитанцию (код 3 без файла)."""
+    if len(text.encode('utf-8')) <= RELAY_FILE_LIMIT:
+        return text, None, None
+    try:
+        state = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state')
+        directory = state / 'hw-run' / 'horcachat'
+        directory.mkdir(parents=True, exist_ok=True)
+        directory.chmod(0o700)
+        path = directory / f'handoff-{secrets.token_hex(6)}.md'
+        path.write_text(text, encoding='utf-8')
+        path.chmod(0o600)
+    except OSError as exc:
+        return text, None, f'{type(exc).__name__}: {exc}'
+    return f'Продолжи работу по эстафете: полное задание в файле {path}.', path, None
+
+
+def _cap_relay_text(args):
+    """Текст эстафеты для адресата при коде 3: task_id и board_id (если
+    заданы) и строка «владение не передано: задача остаётся за отправителем
+    до явной передачи владения»; без указания работать от имени принимающей
+    сессии и без метки передачи нового чата — владение не передаётся."""
+    lines = ['Продолжи работу по эстафете.']
+    if args.task_id is not None:
+        lines.append(f'Задача: {args.task_id}.')
+    if args.board_id is not None:
+        lines.append(f'Запись доски: {args.board_id}.')
+    if args.handoff_doc is not None:
+        lines.append(f'Прочитай документ эстафеты: {args.handoff_doc}')
+    if args.focus_text is not None:
+        lines.append(f'Фокус работы: {args.focus_text}')
+    lines.append('Владение не передано: задача остаётся за отправителем '
+                 'до явной передачи владения.')
+    return '\n'.join(lines)
+
+
+def _busy_describe(session):
+    sid = session.get('orca_id')
+    return f"{sid} ({session.get('state')})" if sid else f"без адреса ({session.get('state')})"
+
+
+def cap_block_receipt(cap, relay_text, repo_path, cli):
+    """Квитанция для кода 3: «оркестратор этого семейства здесь ты сам —
+    продолжай в этой сессии» (единственная занятая — своя), адресат(ы) и
+    готовая команда hw-peers send — только для адресатов, прошедших
+    hw_peers.send_preflight с итоговым сообщением (kind handoff, длина
+    > 2000 байт — команды нет): env ORCA_CLI_COMMAND=<тот же CLI, файл>,
+    абсолютный путь bin/hw-peers того же чекаута и --cwd репозитория,
+    прошедшего preflight; CLI не файл — команд нет; без прошедших —
+    «продолжи в этой сессии или поставь задачу в очередь репозитория»;
+    долгий текст — файл (ошибка записи — без файла, с причиной); None —
+    запуск не блокирован. Один CLI и один снимок (cli, cap['snapshot']) —
+    agent list не читается заново."""
+    if cap.get('decision') != 'busy':
+        return None
+    busy = cap.get('recipients') or []
+    described = ', '.join(_busy_describe(session) for session in busy) or 'без адреса'
+    self_id = cap.get('self_id') or ''
+    if cap.get('only_me'):
+        lines = [
+            f"Потолок оркестраторов: в репозитории {cap.get('repo')} единственный "
+            f"открытый оркестратор {cap.get('family')} — эта же сессия ({self_id}).",
+            'Новый чат не запущен, владение не передано.',
+            'Оркестратор этого семейства здесь ты сам: продолжай задачу '
+            'в этой сессии, новую не открывай.',
+        ]
+        return {'ok': False, 'error': 'orchestrator_cap_busy', 'cap': 'busy',
+                'recipients': [{'orca_id': session.get('orca_id'), 'state': session.get('state'),
+                                'kind': session.get('kind')} for session in busy],
+                'commands': [], 'relay_file': None, 'relay_file_error': None, 'hint': '\n'.join(lines)}
+    message, relay_file, relay_error = _relay_message(relay_text)
+    agents = object_at(cap.get('snapshot'), 'result', 'agents')
+    if not isinstance(agents, list):
+        agents = None
+    lines = [
+        f"Потолок оркестраторов: в репозитории {cap.get('repo')} уже работает "
+        f"оркестратор {cap.get('family')} ({described}).",
+        'Новый чат не запущен, владение не передано.',
+    ]
+    commands = []
+    # Команда несёт тот же CLI, что прошёл preflight (ORCA_CLI_COMMAND читает
+    # hw_peers._find_orca_cli первым); CLI не найден как файл — команды нет.
+    found = cli if cli and os.path.isabs(cli) else shutil.which(cli or '')
+    cli_path = os.path.abspath(found) if found else ''
+    offer = busy if cli_path and os.path.isfile(cli_path) else []
+    for recipient in offer:
+        target = recipient.get('orca_id') or ''
+        if not target:
+            continue
+        idle = recipient.get('state') == 'done'
+        if not _send_preflight_ok(target, idle, repo_path, cli, agents, message):
+            continue
+        flag = ' --include-idle' if idle else ''
+        commands.append(f"env ORCA_CLI_COMMAND={shlex.quote(cli_path)} "
+                        f"{shlex.quote(str(ROOT / 'bin/hw-peers'))} send --kind handoff "
+                        f"{target} {shlex.quote(message)} --cwd {shlex.quote(repo_path)}{flag}")
+    if commands:
+        lines.append('Не открывай новую сессию — передай задачу существующей '
+                     '(working первым, затем самая свежая done):')
+        lines.extend(commands)
+    else:
+        lines.append('Не открывай новую сессию: продолжи в этой сессии или '
+                     'поставь задачу в очередь репозитория.')
+    if relay_file is not None:
+        lines.append(f'Текст эстафеты длиннее 1500 байт сохранён в файле {relay_file}.')
+    elif relay_error is not None:
+        lines.append(f'Текст эстафеты длиннее 1500 байт, но сохранить его в файл не '
+                     f'удалось ({relay_error}).')
+    return {'ok': False, 'error': 'orchestrator_cap_busy', 'cap': 'busy',
+            'recipients': [{'orca_id': session.get('orca_id'), 'state': session.get('state'),
+                            'kind': session.get('kind')} for session in busy],
+            'commands': commands, 'relay_file': str(relay_file) if relay_file else None,
+            'relay_file_error': relay_error, 'hint': '\n'.join(lines)}
+
+
+def object_at(value, *keys):
+    for key in keys:
+        value = value.get(key) if isinstance(value, dict) else None
+    return value
+
+
+MODEL_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._/+:-]{0,127}')
+YAML_ENTRY = re.compile(r'''( *)([\w./+-]+|'[\w./+-]+'|"[\w./+-]+"): *(.*?) *(?:#.*)?''')
+
+
+def registry_latest(family, cli):
+    # shortcut: only the registry's block mappings and inline runtime lists, not general YAML;
+    # use a generated projection if the registry stops storing these fields in this form.
+    fields, parents = {}, []
+    try:
+        lines = (ROOT / 'models.yaml').read_text(encoding='utf-8').splitlines()
+    except (OSError, UnicodeError):
+        return None
+    for line in lines:
+        if match := YAML_ENTRY.fullmatch(line):
+            indent, key, value = match.groups()
+            depth = len(indent)
+            while parents and depth <= parents[-1][0]:
+                parents.pop()
+            parents.append((depth, key.strip('\'"')))
+            fields[tuple(key for _, key in parents)] = value.strip('\'"')
+
+    for alias in (family, family.rsplit('-', 1)[-1]):
+        block = ('families', alias)
+        recipes = (*block, 'recipes', cli)
+        latest = fields.get((*recipes, 'latest')) or fields.get((*block, 'latest'))
+        if not latest or not MODEL_ID.fullmatch(latest):
+            continue
+        runtimes = fields.get(('models', latest, 'runtimes'), '')
+        if recipes in fields or (runtimes.startswith('[') and runtimes.endswith(']') and cli in {
+            name.strip().strip('\'"') for name in runtimes[1:-1].split(',')
+        }):
+            return latest
+    return None
+
+
+def resolve_model(profile):
+    family, cli = profile['family'], profile['cli']
+    state = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state')
+    path = Path(os.environ.get('HW_MODELS_DISCOVERED') or state / 'hw-run/models_discovered.json')
+    try:
+        discovered = json.loads(path.read_bytes())
+    except (OSError, ValueError, RecursionError):
+        discovered = {}
+    families = object_at(discovered, 'families')
+    if families is None:
+        families = discovered
+    latest = object_at(families, family, cli, 'latest') or object_at(families, family, 'latest', cli)
+    if isinstance(latest, str) and MODEL_ID.fullmatch(latest):
+        return latest
+    return registry_latest(family, cli) or profile['model']
+
+
+def parse_receipt(stdout):
+    try:
+        result = json.loads(stdout or b'')
+    except (ValueError, RecursionError):
+        return {}, 'invalid JSON'
+    if not isinstance(result, dict):
+        return {}, 'expected a JSON object'
+    return result, None
+
+
+def invoke(argv, **kwargs):
+    """Return only parsed receipts or a safe diagnostic, never raw child output."""
+    try:
+        proc = subprocess.run(argv, capture_output=True, **kwargs)
+    except OSError as exc:
+        return {}, f'cannot execute (errno {exc.errno})'
+    receipt, error = parse_receipt(proc.stdout)
+    return receipt, f'exit code {proc.returncode}' if proc.returncode else error
+
+
+def caller_place(cli):
+    """(селектор --worktree для запуска, путь репозитория вызывающего рабочего
+    дерева | None — взять cwd). Место сессии — из orca agent show (один
+    выбранный CLI): worktreeId с путём (`x::/path`) даёт путь сразу,
+    folder:<id> и прочие — через orca worktree show; без единого места
+    сессии — (None, None)."""
+    session = os.environ.get('ORCA_AGENT_SESSION_ID')
+    if not session:
+        return None, None
+    try:
+        receipt, error = invoke([cli, 'agent', 'show', f'orca_session_id:{session}', '--json'],
+                                timeout=15)
+    except subprocess.TimeoutExpired:
+        return None, None
+    places = None if error or receipt.get('ok') is not True else object_at(receipt, 'result', 'places')
+    worktrees = [object_at(place, 'worktreeId') for place in places] if isinstance(places, list) else []
+    if not worktrees or not all(isinstance(worktree, str) and worktree for worktree in worktrees):
+        return None, None
+    if len(set(worktrees)) != 1:
+        return None, None
+    worktree = worktrees[0]
+    path = worktree.split('::', 1)[1] if '::' in worktree else None
+    if path is None:
+        try:
+            shown, show_error = invoke([cli, 'worktree', 'show',
+                                        '--worktree', worktree, '--json'], timeout=15)
+        except subprocess.TimeoutExpired:
+            shown, show_error = {}, 'timeout'
+        path = (object_at(shown, 'result', 'worktree', 'path')
+                if not show_error and shown.get('ok') is True else None)
+        if not isinstance(path, str) or not path:
+            path = None
+    return f'id:{worktree}', path
+
+
+def invoke_launch(argv, deadline, cancelled):
+    """Cancel only the Orca CLI, retaining a receipt it already wrote."""
+    if cancelled():
+        return {}, 'interrupted'
+    try:
+        with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            while True:
+                remaining = deadline - time.monotonic()
+                if cancelled() or remaining <= 0:
+                    error = 'interrupted' if cancelled() else 'launch timed out'
+                    proc.kill()
+                    try:
+                        stdout, _ = proc.communicate(timeout=0.1)
+                    except subprocess.TimeoutExpired as exc:
+                        # A descendant may still hold the pipe; don't wait for it.
+                        stdout = exc.stdout
+                    return parse_receipt(stdout)[0], error
+                try:
+                    stdout, _ = proc.communicate(timeout=min(remaining, 0.1))
+                except subprocess.TimeoutExpired:
+                    continue
+                receipt, error = parse_receipt(stdout)
+                return receipt, f'exit code {proc.returncode}' if proc.returncode else error
+    except OSError as exc:
+        return {}, f'cannot execute (errno {exc.errno})'
+
+
+def launch_payload(receipt):
+    for path in (('result', 'launch'), ('result',), ()):
+        parent = object_at(receipt, *path)
+        if isinstance(parent, dict) and ('outcome' in parent or 'worktreeId' in parent or 'receipt' in parent):
+            return parent
+    return {}
+
+
+def is_chat(receipt):
+    return (receipt.get('ok') is True
+            and object_at(launch_payload(receipt), 'outcome', 'kind') in ('structured', 'chat'))
+
+
+def orphan_details(receipt):
+    outcome = launch_payload(receipt).get('outcome')
+    handle = object_at(outcome, 'handle')
+    if not isinstance(handle, str) or not handle:
+        return {'orphan_handle': None, 'orphan_cleanup': None}
+    terminal = object_at(outcome, 'kind') == 'terminal' or handle.startswith('term_')
+    surface = 'terminal' if terminal else 'chat'
+    return {'orphan_handle': handle, 'orphan_cleanup': f'manual_required: close the {surface} tab in the Orca UI'}
+
+
+CHAT_NAME_LIMIT = 48
+
+
+def chat_name(args):
+    """Короткое имя нового чата по сути задачи: --name, иначе первая строка фокуса."""
+    raw = args.name if args.name is not None else args.focus_text
+    text = ' '.join((raw or '').split('\n', 1)[0].split())
+    if not text:
+        return None
+    if len(text) <= CHAT_NAME_LIMIT:
+        return text
+    cut = text[:CHAT_NAME_LIMIT - 1]
+    head = cut.rsplit(' ', 1)[0] if ' ' in cut else cut
+    return head.rstrip(' ,.;:—-') + '…'
+
+
+def rename_chat(cli, receipt, name):
+    """Назвать открытый чат; ошибка не отменяет эстафету, а попадает в квитанцию."""
+    sid = object_at(launch_payload(receipt), 'outcome', 'sessionId')
+    if not isinstance(sid, str) or not sid:
+        return {'ok': False, 'name': name, 'error': 'no_session_id'}
+    try:
+        proc = subprocess.run([cli, 'chat', 'rename', '--session', sid, '--name', name, '--json'],
+                              capture_output=True, text=True, timeout=15)
+        data = json.loads(proc.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        return {'ok': False, 'name': name, 'error': type(exc).__name__}
+    applied = (proc.returncode == 0 and isinstance(data, dict)
+               and object_at(data, 'result', 'applied') is True)
+    return {'ok': applied, 'name': name} if applied else {'ok': False, 'name': name, 'error': 'not_applied'}
+
+
+def handoff_and_launch(args, profile, argv, from_owner, to_owner, cancelled):
+    previous_task = previous_board = None
+    task_owner = to_owner
+    adoption = None
+    launch_receipt = {}
+    stage = 'hw-run'
+    run_env = None
+    if state := os.environ.get('HW_RUN_STATE_DIR'):
+        run_env = os.environ.copy()
+        run_env.setdefault('HW_RUN_JOBS', str(Path(state) / 'jobs'))
+
+    def run_handoff(source, target, *extra):
+        command = [sys.executable, '-B', str(ROOT / 'tools/hw-run/hw_run.py'),
+                   'handoff', '--task-id', args.task_id, '--to', target, *extra, '--json']
+        if source is not None:
+            command += ['--from', source]
+        receipt, error = invoke(command, env=run_env, start_new_session=True)
+        if not error and (receipt.get('ok') is not True or 'from_owner' not in receipt):
+            error = 'handoff not confirmed'
+        return receipt, error
+
+    def board_handoff(source, target, kind, *extra):
+        receipt, error = invoke([sys.executable, '-B', str(ROOT / 'tools/hw-board/hw_board.py'),
+                                 'handoff', '--id', args.board_id, '--from', source,
+                                 '--to', target, '--to-kind', kind, *extra], start_new_session=True)
+        if not error and (not all(isinstance(receipt.get(k), str) for k in ('from_owner', 'previous_kind'))
+                          or receipt.get('previous_status') not in ('running', 'closed')
+                          or type(receipt.get('previous_heartbeat')) not in (int, float)):
+            error = 'handoff not confirmed'
+        return receipt, error
+
+    def compensate(handoff, *values):
+        try:
+            _, issue = handoff(*values)
+        except (KeyboardInterrupt, Exception) as exc:
+            issue = type(exc).__name__
+        return {'ok': issue is None, 'error': issue}
+
+    def failure(error):
+        nonlocal stage
+        failed_stage, stage = stage, 'rollback'
+        rollback = {}
+        if previous_board is not None:
+            rollback['hw-board'] = compensate(
+                board_handoff, to_owner, previous_board['from_owner'], previous_board['previous_kind'],
+                '--restore-status', previous_board['previous_status'],
+                '--restore-heartbeat', str(previous_board['previous_heartbeat']),
+            )
+        if previous_task is not None and previous_task['from_owner'] is not None:
+            rollback['hw-run'] = compensate(run_handoff, task_owner, previous_task['from_owner'],
+                                            '--reason', 'rollback')
+        if adoption is not None:
+            try:
+                hw_board.discard_adoption(adoption)
+            except (OSError, ValueError, hw_board.sqlite3.Error):
+                rollback['adoption'] = {'ok': False, 'error': 'could not discard pending adoption'}
+        return 1, {'ok': False, 'error': f'{failed_stage}: {error}', 'rollback': rollback,
+                   **orphan_details(launch_receipt)}
+
+    def check_interrupt():
+        if cancelled():
+            raise KeyboardInterrupt
+
+    try:
+        timeout = float(os.environ.get('HORCACHAT_LAUNCH_TIMEOUT', '60'))
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError('invalid launch timeout')
+        if args.board_id is not None and not from_owner:
+            stage = 'hw-board'
+            return failure('--from-owner or a session owner is required')
+        check_interrupt()
+        if args.task_id is not None:
+            note = [] if args.handoff_doc is None else ['--note', args.handoff_doc]
+            receipt, error = run_handoff(from_owner, to_owner, *note)
+            if error:
+                return failure(error)
+            previous_task = receipt
+        check_interrupt()
+        if args.board_id is not None:
+            stage = 'hw-board'
+            receipt, error = board_handoff(from_owner, to_owner, profile['board_kind'])
+            if error:
+                return failure(error)
+            previous_board = receipt
+        check_interrupt()
+        stage = 'orca'
+        if args.task_id is not None or args.board_id is not None:
+            from hw_run_adoption import ADOPTION_SETTLE_GRACE_S, SESSION_ID, identities, profile_path
+            orca_profile = profile_path()
+            if orca_profile is not None and orca_profile.is_dir():
+                sys.path.insert(0, str(ROOT / 'tools/hw-board'))
+                import hw_board
+                adoption = secrets.token_hex(16)
+                hw_board.begin_adoption(adoption, orca_profile, args.target, args.task_id, args.board_id,
+                                        time.time() + timeout + ADOPTION_SETTLE_GRACE_S,
+                                        check_interrupt=check_interrupt)
+        check_interrupt()
+        launch_deadline = time.monotonic() + timeout
+        launch_receipt, error = invoke_launch(argv, launch_deadline, cancelled)
+        check_interrupt()
+        if error or not is_chat(launch_receipt):
+            code, result = failure(error or 'expected ok=true and confirmed Chat surface')
+            if error == 'launch timed out' and result['orphan_handle'] is None:
+                result['orphan_cleanup'] = 'manual_required: inspect Orca UI for an unknown tab and close it if created'
+            return code, result
+        launch = launch_payload(launch_receipt)
+        outcome, prompt = launch['outcome'], launch.get('prompt')
+        modern = ('worktreeId' in launch or 'receipt' in launch or 'sessionId' in outcome
+                  or (isinstance(prompt, dict) and ('delivery' in prompt or 'messageId' in prompt)))
+        if modern and not isinstance(prompt, dict):
+            return failure('prompt delivery not confirmed')
+        if modern:
+            message_id = prompt.get('messageId')
+            delivered = (prompt.get('delivery') == 'submit' and prompt.get('outcome') == 'journaled'
+                         and isinstance(message_id, str) and 0 < len(message_id) <= 256
+                         and all(c.isprintable() and not c.isspace() for c in message_id))
+        else:
+            delivered = (prompt is None or (isinstance(prompt, dict) and prompt.get('outcome') in
+                         ('delivered', 'sent', 'queued', 'ok', 'accepted', 'submitted', None)))
+        if not delivered:
+            return failure('prompt delivery not confirmed')
+        if modern and (args.task_id is not None or args.board_id is not None):
+            sid, workspace = outcome.get('sessionId'), launch.get('worktreeId')
+            if (adoption is None or outcome.get('kind') != 'structured' or not isinstance(sid, str)
+                    or not SESSION_ID.fullmatch(sid) or not isinstance(workspace, str) or not workspace):
+                return failure('recipient identity not confirmed')
+            while True:
+                check_interrupt()
+                identity = next((i for i in identities(orca_profile, sid) if i.worktree == workspace
+                                 and i.owner.startswith(args.target + ':')), None)
+                check_interrupt()
+                remaining = launch_deadline - time.monotonic()
+                if remaining <= 0:
+                    return failure('recipient identity not confirmed')
+                if identity is not None:
+                    break
+                time.sleep(min(0.05, remaining))
+            stage = 'adoption'
+            check_interrupt()
+            if previous_task is not None:
+                _, error = run_handoff(task_owner, identity.owner, '--reason', 'recipient adopted')
+                if error:
+                    return failure(error)
+                task_owner = identity.owner
+            check_interrupt()
+            try:
+                hw_board.confirm_adoption(adoption, to_owner, identity, message_id,
+                                          check_interrupt=check_interrupt)
+            except hw_board.Refused as exc:
+                return failure(str(exc))
+            # SQLite's successful commit publishes both the binding and board ownership.
+            # Checking interrupted here would revert only the task and split ownership.
+        else:
+            if adoption is not None:
+                hw_board.discard_adoption(adoption)
+                adoption = None
+            check_interrupt()
+        return 0, launch_receipt
+    except KeyboardInterrupt:
+        return failure('interrupted')
+    except Exception as exc:
+        return failure(type(exc).__name__)
+
+
+def main():
+    defaults = json.loads(DEFAULTS.read_text(encoding='utf-8'))
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument('target', choices=defaults)
+    parser.add_argument('focus_text', nargs='?')
+    for name in ('task-id', 'board-id', 'from-owner', 'to-owner', 'handoff-doc', 'name'):
+        parser.add_argument('--' + name)
+    for name in ('focus', 'dry-run', 'json'):
+        parser.add_argument('--' + name, action='store_true')
+    args = parser.parse_args()
+    if args.handoff_doc is not None:
+        args.handoff_doc = str(Path(args.handoff_doc).absolute())
+    profile = defaults[args.target]
+    agent, model, effort = profile['orca_agent'], resolve_model(profile), profile['effort']
+    from_owner = args.from_owner if args.from_owner is not None else source_owner()
+    to_owner = args.to_owner if args.to_owner is not None else f'{args.target}:handoff-{secrets.token_hex(4)}'
+
+    prompt = ['Продолжи работу по эстафете. В hw-run и hw-board используй владельца текущей сессии.',
+              f'Метка передачи для старых квитанций: {to_owner}.']
+    if args.task_id is not None:
+        prompt.append(f'Задача: {args.task_id}.')
+    if args.handoff_doc is not None:
+        prompt.append(f'Прочитай документ эстафеты: {args.handoff_doc}')
+    if args.focus_text is not None:
+        prompt.append(f'Фокус работы: {args.focus_text}')
+    interrupted = False
+
+    def on_interrupt(*_):
+        nonlocal interrupted
+        # Let the lookup, local writes, rollback and the final receipt finish before acting on Ctrl-C.
+        interrupted = True
+
+    old_handler = signal.signal(signal.SIGINT, on_interrupt)
+    try:
+        return run(args, profile, agent, model, effort, prompt, from_owner, to_owner, lambda: interrupted)
+    finally:
+        signal.signal(signal.SIGINT, old_handler)
+
+
+def run(args, profile, agent, model, effort, prompt, from_owner, to_owner, cancelled):
+    cli = orca_cli_command()  # один CLI: потолок, preflight и запуск
+    selector, caller_repo = caller_place(cli)
+    argv = [cli, 'agent', 'launch', '--agent', agent, '--surface', 'chat']
+    if selector:
+        argv += ['--worktree', selector]
+    if model:
+        argv += ['--model', model]
+        if effort:
+            argv += ['--effort', effort]
+    if args.focus:
+        argv += ['--focus']
+    argv += ['--prompt', '\n'.join(prompt), '--json']
+    # cwd — только когда запуск идёт без селектора; селектор есть, но путь
+    # не разрешился — потолок неизвестен (repo_path None), cwd не подставляем
+    repo_path = caller_repo or (os.getcwd() if selector is None else None)
+
+    def report(payload):
+        print(json.dumps(payload, ensure_ascii=False, indent=None if args.json else 2), flush=True)
+
+    if args.dry_run:
+        report(dict(orca_argv=argv, worktree=selector, target=args.target, orca_agent=agent, model=model,
+                    effort=effort, task_id=args.task_id, board_id=args.board_id, from_owner=from_owner,
+                    to_owner=to_owner, chat_name=chat_name(args),
+                    cap=cap_result(agent, repo_path, cli).get('decision')))
+        return 0
+    blocked = cap_block_receipt(cap_result(agent, repo_path, cli), _cap_relay_text(args), repo_path, cli)
+    if blocked is not None:
+        report(blocked)
+        return 3
+    code, receipt = handoff_and_launch(args, profile, argv, from_owner, to_owner, cancelled)
+    name = chat_name(args)
+    if code == 0 and name is not None and isinstance(receipt, dict) and not cancelled():
+        receipt['chat_name'] = rename_chat(cli, receipt, name)
+    report(receipt)
+    return code
+
+
+if __name__ == '__main__':
+    sys.exit(main())
