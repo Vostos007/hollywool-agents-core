@@ -1,0 +1,3 @@
+#!/bin/sh
+# hw-run: job receipts for independently admitted native adapters.
+exec python3 -B "$(dirname "$(readlink -f "$0")")/../tools/hw-run/hw_run.py" "$@"

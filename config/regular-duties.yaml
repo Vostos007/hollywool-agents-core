@@ -1,0 +1,151 @@
+# Реестр регулярных дел (задача TruthSource #189).
+# Сторож просрочек — tools/hw-run/hw_duties.py, команды `hw-run duties run|check`.
+# Созревшие дела выполняет существующий ночной цикл: `hw-run night` в начале цикла
+# вызывает `hw-run duties run`; второго планировщика дел нет. Отдельный утренний
+# такт hw-run-duties-check.timer (07:05 Paris) только доставляет тревоги, отложенные
+# ночью: ночной цикл идёт в окне тишины 22:00–07:00 и не-прод тревоги не шлёт.
+# Поля дела: name, every (например 1d, 7d, 30d), command (список аргументов),
+# expect {rc, receipt}, output (куда кладётся результат), consumer (кто разбирает
+# накопитель — имя ДРУГОГО дела реестра, которое его читает), limit {path, max_bytes и/или
+# max_files} (для накопителей; ~ раскрывается), once_per_night (для every: 1d
+# одно выполнение в окне 23:00–06:00 Paris), prod (тревога будит владельца
+# ночью), timeout_s. Реестр с накопителем без потребителя, с потребителем вне
+# имён реестра или с потребителем — самим делом не загружается.
+# Накопители (верхний ключ accumulators) — журналы, очереди и долги, которые не
+# являются выходом дела. Поля записи: name (уникально и не совпадает с именами
+# дел), ровно один из path (путь; ~ раскрывается) или where (текст, где живёт
+# накопитель), limit (обязателен: для path — max_bytes и/или max_files, для
+# where-накопителей с открытыми записями — max_open), consumer (обязателен —
+# имя ДЕЛА реестра, которое накопитель разбирает). Сторож мерит только
+# path-накопители (верхний уровень, как у дел); where-накопители в check не
+# меряются (сети в check нет). Реестр не загружается, если у накопителя нет
+# потребителя, потребитель не из дел, нет limit, есть неизвестные ключи или
+# limit не того вида — текст отказа называет накопитель.
+# Новые дела добавляются отдельными решениями владельца. Относительные пути — от корня
+# этого чекаута при запуске.
+sink:
+  # Куда по умолчанию уходят тревоги: orca worktree set --worktree <селектор Orca>
+  # --comment <текст> --unread; прежний текст комментария карточки сохраняется ниже
+  # тревоги. Селектор — с видом (path:, id:, name: …); голое имя
+  # Orca отвергает. `~` в path: раскрывается. Подмена целиком — ключ cmd или --sink-cmd.
+  worktree: "path:~/Dev/hollywool-agents"
+duties:
+  - name: duties-check
+    every: 1d
+    command: [python3, tools/hw-run/hw_run.py, duties, check]
+    expect:
+      rc: 0
+    output: тревоги уходят в сток (sink выше); состояние — $XDG_STATE_HOME/hw-run/duties
+    prod: false
+  # Недельная встроенная уборка gbrain (TruthSource #197): безопасный режим
+  # (--safe), без удалений страниц и без вызовов моделей; платные «сны» (dream)
+  # не включаются. Первый живой прогон делает координатор.
+  - name: gbrain-maintain
+    every: 7d
+    command: [python3, tools/memory/gbrain_maintain.py]
+    expect:
+      rc: 0
+    output: краткий отчёт — $XDG_STATE_HOME/hw-run/gbrain-maintain/last.json (прошлый — prev.json)
+    timeout_s: 1800
+    prod: false
+  # Прополка наборов локального зеркала gbrain (TruthSource #197, требование из #196):
+  # остаются последние 7 наборов /srv/gbrain-mirror/<время>/ и набор под ссылкой
+  # current. Каталоги принадлежат orca, root не нужен. Наборы — ночные выгрузки.
+  - name: gbrain-mirror-prune
+    every: 7d
+    command: [python3, tools/memory/gbrain_mirror_prune.py]
+    expect:
+      rc: 0
+    output: в /srv/gbrain-mirror остаются 7 последних наборов и current
+    timeout_s: 600
+    prod: false
+  # Двухнедельный замер ревью (TruthSource #191): доли возвратов и блокирующих
+  # возвратов, копии с 3+ возвратами, защитная метрика «поломки после слияния».
+  # Поля даты первого запуска формат дела не имеет: первый прогон — в ближайшую
+  # ночь (первая точка), дальше раз в 14 дней; 11.12.2026 — срок первого сравнения.
+  # Накопитель history.jsonl скрипт ограничивает сам (последние 200 строк):
+  # limit в реестре не ставим — потребитель «само дело» запрещён валидатором
+  # реестра, а limit без потребителя он тоже не пропускает.
+  - name: review-measure
+    every: 14d
+    command: [python3, tools/hw-run/review_measure.py, --json]
+    expect:
+      rc: 0
+    output: метрики замера — $XDG_STATE_HOME/hw-run/review-measure/last.json; текст простыми словами — в выводе дела; тревога — поле alert
+    prod: false
+  # Страница здоровья агентной системы (TruthSource #192): раз в сутки собирает
+  # источники (возвраты ревью, долг заметок по репозиториям, просрочки реестра,
+  # размер памяти, gbrain), пишет index.html и health.json в
+  # $XDG_STATE_HOME/hw-run/health/ и кладёт краткий дайджест в карточку Orca
+  # папки выпуска (без --unread — это не тревога). Файлы перезаписываются:
+  # накопителя нет, limit и consumer не ставятся.
+  - name: health-page
+    every: 1d
+    command: [python3, tools/hw-run/hw_run.py, health]
+    expect:
+      rc: 0
+    output: дайджест в карточке Orca hollywool-agents-main-tools; полная страница — $XDG_STATE_HOME/hw-run/health/index.html
+    prod: false
+    timeout_s: 300
+  # Еженедельный разбор долга заметок (TruthSource #190, потребитель задач долга):
+  # отметки «закрыто PR»/«не стоило», по репозиториям с ≥5 открытыми заметками —
+  # Haiku через Claude Code собирает один draft-PR. --owner обходит все репозитории
+  # владельца, где есть открытая задача долга (сейчас — только hollywool-agents).
+  - name: notes-pass
+    every: 7d
+    command: [python3, tools/hw-run/hw_run.py, notes-pass, --owner, Vostos007]
+    expect:
+      rc: 0
+    output: отчёт — $XDG_STATE_HOME/hw-run/notes-pass/last.json; draft-PR — по одному на репозиторий, заголовок «Разбор долга заметок ГГГГ-ММ-ДД»
+    timeout_s: 3600
+    prod: false
+  # Контекст-пакет из gbrain на старт сессии (TruthSource #200): refresh-all
+  # раз в сутки собирает по каждому проекту <P>.md (+ <P>.json) в
+  # $XDG_STATE_HOME/hw-run/context-pack/, только проверенное, до 1000 токенов.
+  # Потребитель пакета — не дело этого реестра, а хук SessionStart Claude Code
+  # (tools/memory/context_pack.py hook): печатает пакет в контекст старта,
+  # при отсутствии пакета — строка-замена; поэтому consumer здесь не ставится.
+  - name: context-pack-refresh
+    every: 1d
+    command: [python3, tools/memory/context_pack.py, refresh-all]
+    expect:
+      rc: 0
+    output: пакеты — $XDG_STATE_HOME/hw-run/context-pack/<проект>.md и .json; потребитель — хук SessionStart Claude Code
+    timeout_s: 1800
+    prod: false
+  # Ежемесячный разбор журнала наблюдений (TruthSource #194; потребитель
+  # накопителя observation-log ниже): снимок всех записей в last.md/last.json,
+  # затем перенос старше 30 дней в archive/ (манифест; откат — restore по метке).
+  # Разовый архив по решению владельца уже выполнен координатором (apply).
+  - name: observation-archive
+    every: 30d
+    command: [python3, tools/memory/obsarchive.py, review]
+    expect:
+      rc: 0
+    output: разбор — $XDG_STATE_HOME/hw-run/observation-archive/last.md (рядом last.json)
+    timeout_s: 600
+    prod: false
+  # The existing nightly loop runs at most two isolated fixture sessions per duty invocation.
+  - name: paired-trials
+    every: 1d
+    once_per_night: true
+    command: [python3, tools/hw-run/hw_paired_trials.py]
+    expect:
+      rc: 0
+    output: Advisory fixture coverage lives under $XDG_STATE_HOME/hw-run/night/paired-trials
+    timeout_s: 500
+    prod: false
+# Накопители реестра: журналы и долги, которые не являются выходом дела
+# (TruthSource #193/#194).
+accumulators:
+  # Журнал наблюдений навыков; потребитель — ежемесячный разбор выше.
+  - name: observation-log
+    path: ~/.claude/skill-observations/observation-log
+    limit: {max_files: 60}
+    consumer: observation-archive
+  # Долг заметок: по одной постоянной задаче на репозиторий; открытые записи
+  # считает notes_debt count (страница здоровья), разбирает notes-pass.
+  - name: notes-debt
+    where: "задачи GitHub с меткой review-notes-debt (по одной на репозиторий)"
+    limit: {max_open: 40}
+    consumer: notes-pass
