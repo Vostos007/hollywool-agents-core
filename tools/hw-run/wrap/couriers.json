@@ -1,1 +1,5 @@
-{"demo":[["example",null],["backup",null]]}
+{
+  "claude": [["haiku", null], null],
+  "agy": [["flash_lite", null], ["flash", null]],
+  "codex": [["gpt-6-luna", "low"], ["gpt-6.1-terra", "low"]]
+}
