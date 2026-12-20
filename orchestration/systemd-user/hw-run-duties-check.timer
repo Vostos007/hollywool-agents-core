@@ -1,0 +1,13 @@
+[Unit]
+Description=Morning delivery of hw-run duties alerts held during the 22:00-07:00 Paris quiet window
+
+[Timer]
+# Ночной цикл (hw-run-night, 00:00) идёт внутри окна тишины, поэтому не-прод тревоги
+# он только откладывает. Этот такт их доставляет; дела реестра он не запускает.
+OnCalendar=*-*-* 07:05:00 Europe/Paris
+# Пропущенное утро (хост был выключен) догоняется при старте: тревога не теряется.
+Persistent=true
+Unit=hw-run-duties-check.service
+
+[Install]
+WantedBy=timers.target

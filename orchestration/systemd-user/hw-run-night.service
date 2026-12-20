@@ -1,0 +1,17 @@
+[Unit]
+Description=hw-run night improvement loop (00:00-06:00 Paris)
+# Нарушение доходит до владельца только через контур оповещения хоста;
+# без этой строки юнит просто падает молча (как у ci-paid-audit).
+OnFailure=hollywool-hw-work-failure@%N.service
+
+[Service]
+Type=oneshot
+# PATH менеджера systemd --user не содержит ~/.local/bin (там hw-run, pi) и
+# node-каталога (codex); codex ночью не нужен, путь node с версией не вшиваем.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Идёт за живым выпуском hw-run: night сам считает дедлайн 06:00 Paris (zoneinfo),
+# юнит здесь только страховка по времени.
+ExecStart=%h/.local/bin/hw-run night --repo %h/Dev/hollywool-agents
+# для Type=oneshot ограничитель по времени — только TimeoutStartSec
+TimeoutStartSec=6h05m
+Nice=10

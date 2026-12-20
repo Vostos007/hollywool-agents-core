@@ -1,0 +1,11 @@
+[Unit]
+Description=hw-run duties check: deliver watchdog alerts (no duties are run here)
+OnFailure=hollywool-hw-work-failure@%N.service
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Код не 0, если сток не принял тревогу: тогда срабатывает OnFailure.
+ExecStart=%h/.local/bin/hw-run duties check
+TimeoutStartSec=5min
+Nice=10

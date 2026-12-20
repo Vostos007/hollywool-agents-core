@@ -1,0 +1,11 @@
+[Unit]
+Description=Run hw-run night improvement loop at midnight Paris time
+
+[Timer]
+OnCalendar=*-*-* 00:00:00 Europe/Paris
+# Пропущенный ночной цикл не догоняется днём: цикл сам держит flock и дедлайн.
+Persistent=false
+Unit=hw-run-night.service
+
+[Install]
+WantedBy=timers.target
