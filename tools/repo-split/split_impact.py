@@ -93,12 +93,80 @@ def report(base, current, repo, hosted, tree):
     }
 
 
+def review_batch(
+    base, current, repo, hosted, tree, inventory=False, previous_public=None
+):
+    """Compare same-path originals only. Absence or a remap is never credit."""
+    old, new = files(".", base), files(".", current)
+    public = files(repo, hosted)
+    if git(repo, "rev-parse", hosted + "^{tree}").decode().strip() != tree:
+        raise ValueError("unexpected public tree")
+    groups = collections.defaultdict(list)
+    if inventory and (extra := public.keys() - old.keys() - new.keys()):
+        groups["review_public_only"] = sorted(extra)
+    for path in sorted(old.keys() | new.keys()):
+        before, after = old.get(path), new.get(path)
+        if not inventory and before == after:
+            continue
+        if after is None:
+            action = "review_removal"
+        elif any(
+            e and e[0] not in ("100644", "100755")
+            for e in (before, after, public.get(path))
+        ):
+            action = "review_special"
+        elif public.get(path) == after:
+            action = "same_bytes_and_mode"
+        elif path in public:
+            action = "review_update"
+        else:
+            action = "review_private_or_remapped"
+        groups[action].append(path)
+    delivery = None
+    if previous_public is not None:
+        previous, expected = previous_public
+        prior = files(repo, previous)
+        if git(repo, "rev-parse", previous + "^{tree}").decode().strip() != expected:
+            raise ValueError("unexpected previous public tree")
+        delivery = {
+            "previous": previous,
+            "previous_tree": expected,
+            "added": sorted(public.keys() - prior.keys()),
+            "removed": sorted(prior.keys() - public.keys()),
+            "updated": sorted(
+                k for k in public.keys() & prior.keys() if public[k] != prior[k]
+            ),
+        }
+    return {
+        "delivery": delivery,
+        "advisory_only": True,
+        "base": base,
+        "revision": current,
+        "public": hosted,
+        "tree": tree,
+        "inventory": inventory,
+        "counts": {key: len(paths) for key, paths in groups.items()},
+        "groups": groups,
+    }
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("base", "current", "repo", "hosted", "tree"):
         parser.add_argument(name)
+    parser.add_argument("--batch", action="store_true", help="private change review")
+    parser.add_argument(
+        "--inventory", action="store_true", help="include unchanged files in batch"
+    )
+    parser.add_argument("--previous-public", nargs=2, metavar=("COMMIT", "TREE"))
+    args = vars(parser.parse_args())
+    batch = args.pop("batch")
+    if not batch:
+        if args.pop("inventory") or args.pop("previous_public") is not None:
+            parser.error("--inventory and --previous-public require --batch")
     try:
-        print(json.dumps(report(**vars(parser.parse_args())), indent=2))
+        run = review_batch if batch else report
+        print(json.dumps(run(**args), indent=2))
     except (
         RecursionError,
         ValueError,

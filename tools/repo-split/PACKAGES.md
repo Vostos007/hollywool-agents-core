@@ -70,3 +70,47 @@ saving evidence, or use limited for a 30-minute cooldown. A stale claimant
 must stop. A blocked group does not block independent groups. After 30 minutes
 without a smaller gap, change strategy. Treat missing evidence as pending.
 Never infer completion from an agent exit or issue status.
+
+## Routine development and standalone migration
+
+Keep development private. For each eligible project record the private origin, public
+destination and last verified public commit/tree in its existing private split configuration
+and release evidence. If missing, follow the setup procedure in skills/own/repo-split/SKILL.md before any export. Never infer
+permission from a repository name. Keep excluded projects private.
+
+Once per change batch, from the private checkout run the trusted installed source:
+`python3 -I "$TOOLS/repo-split/split_impact.py" --batch BASE HEAD PUBLIC_CHECKOUT PUBLIC_COMMIT PUBLIC_TREE`.
+TOOLS is the trusted tools directory. Use full commit IDs, the reviewed base, the exact
+candidate and an independently verified public pin. Add `--inventory` for standalone work.
+Keep JSON private. Review both sides of moves, special files, mappings and removals.
+Only changed private paths appear by default. Use --inventory for old differences and
+public-only paths. The comparison covers same paths only. Identical bytes do not prove tests ran.
+
+Group eligible modules with tests and synthetic inputs. Use the existing reviewed export,
+scanners and preview once per batch. Never publish this report or the private history.
+Run portable tests on standard GitHub-hosted public runners. Keep sensitive checks private.
+Reuse only verified results for equivalent inputs, dependencies, environment, test set
+and trusted workflow. Missing proof keeps private coverage. After merge verify public
+main and record actual local minutes avoided separately from files transferred.
+
+### Incremental delivery loop
+
+1. Start at the last verified successful private/public pair. Record commit and tree IDs
+   in existing private release evidence. Never advance on a partial run.
+   [Nx affected](https://nx.dev/docs/features/ci-features/affected) uses the last
+   successful base and includes affected dependents. Include reverse dependents,
+   shared inputs and fixtures. Unknown graph or global changes require full coverage.
+2. Prepare independent modules in parallel within the host budget. Serialize publication
+   per destination, check the base again, and ship one reviewed snapshot per ready batch.
+   [Copybara](https://github.com/google/copybara/blob/master/docs/examples.md)
+   illustrates revision-based grouping. Never copy private history or commit messages.
+3. After delivery, append `--previous-public PREVIOUS_COMMIT PREVIOUS_TREE` to the batch
+   command. Compare delivery (added, removed, updated) with the reviewed export delta.
+   A missing comparison is unknown. Reconcile unexpected paths before advancing.
+   Source changes alone miss mapping-only releases. Preserve prior evidence on failure.
+4. Only trusted jobs may write reusable evidence, following the [Bazel cache trust
+   model](https://bazel.build/remote/caching). Verify the actual public run before credit.
+5. For each process change, open one bounded trial in the existing probe registry.
+   Compare similar batches on elapsed time from ready to verified, local runner minutes,
+   repeated tests and missed paths. Include queue time. Record failures and replay them
+   as regression tests. Retain speedups only with complete coverage and no new exposure.
