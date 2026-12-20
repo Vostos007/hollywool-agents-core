@@ -1,5 +1,759 @@
+# Реестр моделей.
+#
+# Роли гибкие: состав флота меняется постоянно, привязываться к именам нельзя.
+# Ограничения — не гибкие. Они проверяются кодом при подъёме полосы
+# (orchestration/launch_menu.py): назначение против реестра.
+#
+# Общее правило: дешёвые токены — рабочие лошади, дорогие — оркестрация
+# и проверка необратимого.
+#
+# Владелец 23.09 (дословно): «нет glm - по прежнему вокер 1 а luna это доп подспорье.
+# А вот sol - это проверятор номер 1 а Agy на подхвате и sol и luna Должны быть именно
+# GPT-6, никаких других моделей. Именно GPT-6 Luna, GPT-6 Сол, GPT-6 Astra.» Ранее в тот
+# же день: «пользуйся luna как вокером sol как проверятором + он так же может быть
+# советчиком там где не надо просить совета у astra». luna и sol запускаются через codex:
+# замер 23.09 (hollywool-ru .agent/artifacts/run_board_2026-09-23/SOL_LUNA_LAUNCH_COMPARE.md)
+# — sol 15–19 с против 17–30 у opencode, luna 20 с против 31–42, токенов втрое меньше,
+# 0 ошибок запуска в обоих способах.
+#
+# Состояние на 2026-09-04. Держать в актуальном виде: добавить модель — строка,
+# убрать — стереть.
+#
+# Запуск панели (наряд agents-brief-template-and-dynamic-models, 21.09): меню
+# запуска — данные, не код; orchestration/launch_menu.LAUNCH — вид этого файла.
+#   launch:      обычная команда клиента без обхода permissions/sandbox/trust;
+#                нет поддержанного безопасного argv — точный отказ до запуска;
+#   proof:       что обязана показать строка состояния/заголовок панели. Литерал —
+#                сверяется нормализованно, как прежде; строка с бэкслэшем — регэксп
+#                по строкам экрана (для grok «Grok \S+ \(» узнаёт любую версию:
+#                версия живёт в ~/.grok/config.toml models.default, не здесь);
+#   effort_flag: шаблон флага размышлений (--variant {effort} / --thinking {effort} /
+#                -c model_reasoning_effort={effort} у codex) или пусто — модель
+#                усилие не принимает.
+#
+# Запуск через hw-run (tools/hw-run, 28.10) — блок hw_run:, отдельно от launch: панели.
+# Семейства, latest и рецепты уровней живут в models.yaml; hw-run.py номеров не содержит.
+# hw_run ссылается на family; старый формат default_model/models поддержан для совместимости.
+#   cli:           pi | cursor-agent | opencode2 | agy | codex | claude (codex exec и claude -p —
+#                  с 30.11.2026, ADR 0004: роль по can, для воркеров claude — последний резерв и доля ≤10%);
+#   provider:      явный провайдер записи; только pi передаёт его отдельным --provider;
+#   default_model: ключ из models, если --model не задан;
+#   models:        ключ модели -> {efforts, default_effort, id}. Ключ — имя модели для pi
+#                  (или поле id), полное provider/model для opencode2, ярлык для cursor-agent
+#                  и agy (там модель берётся из efforts). id — необязательное явное имя;
+#   efforts:       карта «уровень hw-run -> родной токен»: pi — значение --thinking,
+#                  opencode2 — вариант (model#variant), cursor-agent и agy — полный id модели.
+#                  {} — модель уровней не принимает: явный --effort — отказ до запуска;
+#   default_effort: запасной уровень без --effort для моделей без high в efforts (#664:
+#                  без явного --effort модель идёт на high, если он есть в efforts; ревью —
+#                  на medium, если он есть (замер 10.12.2026); implementation_default_effort
+#                  у моделей с high не действует).
+#                  Возврат Codex #664: max без явного --effort не выбирается ни одним путём
+#                  (умолчание, автоповтор, лестница, подмена по лимиту) — у моделей без high
+#                  умолчания действуют кроме max, иначе берётся наибольший уровень ниже max
+#                  из efforts, а max — только если он у модели единственный (выбор — одна
+#                  функция hw_run.default_effort_level, check_roster_live импортирует её).
+#                  cursor-agent и agy без выбранного уровня отказывают (уровень входит в id
+#                  модели).
+# Уровни pi сняты с каталога pi 1.4.0 по правилу getSupportedThinkingLevels (models.js):
+# берутся только уровни, у которых токен провайдера совпадает с уровнем; алиасы вроде
+# minimal -> low не включены, иначе в квитанции записан один уровень, а провайдер получил другой.
+# Ключ off в YAML 1.1 читается как False — уровня off в efforts нет.
+
 models:
-  - id: example
+  - id: glm-5.3
+    can: [worker, reviewer]
+    cost: cheap
+    priority: {worker: 3, reviewer: 3}   # отменено 03.10: воркер №1 теперь glm-pi (pi flash max); проверяющий №1 sol, №2 agy (владелец 23.09)
+    launch: opencode2
+    proof: glm-5.3
+    effort_flag: --variant {effort}
+    note: воркер №3 по приоритету (после glm-pi и luna; отменено 03.10 — прежнее «после glm-flash», владелец 23.09); opencode, лимит почти без дна (владелец 21.09 14:00)
+  - id: glm-flash
+    can: [worker]          # НИКОГДА не проверяющий
+    cost: cheap
+    priority: {worker: 2}   # владелец 03.10: воркер GLM №1 — glm-pi (pi flash max); opencode — запасной
+    launch: opencode2
+    proof: glm-5.3-flash
+    effort_flag: --variant {effort}
+    note: запасной воркер GLM (после glm-pi, владелец 03.10); в 3 раза дешевле glm-5.3, лимит почти без дна (владелец 21.09 14:00); лимит → /models в той же панели → glm-5.3 → terra
+  - id: glm-pi
+    can: [worker]          # НИКОГДА не проверяющий
+    cost: cheap
+    priority: {worker: 1}
+    launch: pi --provider zai-coding-cn --model glm-5.3
+    proof: glm-5.3
+    effort_flag: --thinking {effort}
+    note: "воркер GLM №1: pi, провайдер zai-coding-cn, glm-5.3, thinking max по умолчанию (умолчание усилия задаёт hw-run); вместо zcode, который копит память. Прежняя модель glm-5.3-flash (владелец 03.10: «верни в каноне pi на glm flash max») приведена к glm-5.3 09.11 под экономный режим — умолчание hw-run уже glm-5.3, панель и hw-run совпадают; Flash — отдельный агент glm-flash-pi"
+    hw_run:
+      cli: pi
+      default_model_warning: "glm-pi: модель по умолчанию теперь glm-5.3 (раньше glm-5.3-flash); для Flash используй glm-flash-pi"
+      provider: zai-coding-cn
+      quota: zcode
+      family: glm
+  - id: zcode-glm
     can: [worker]
-  - id: backup
+    cost: cheap
+    available: false        # владелец 03.10: zcode не использовать — утечка памяти Node (+20…100 МБ/мин, до 7 ГБ на воркер); вернуть только решением владельца
+    launch: zcode --mode yolo
+    proof: 'GLM-5\.3(?!-Flash)'
+    note: "владелец 03.10: «чтобы запустить zcode надо просто в терминале вбить zcode» — голый zcode --mode yolo с GLM-5.3 из настроек zcode; обёртка bin/zcode-glm падала на KeyError defaultModelSelection"
+
+  - id: zcode-glm-flash
     can: [worker]
+    cost: cheap
+    available: false        # владелец 03.10: zcode не использовать — утечка памяти
+    launch: zcode-glm-flash
+    proof: 'GLM-5\.3-Flash'
+    note: "владелец 01.10: «прописать новые команды вызова и glm 5.3 и glm 5.3 flash чтобы все умели их вызывать» — отдельный ZCODE_DATA_BASE_DIR с GLM-5.3-Flash"
+
+  - id: cursor-composer
+    can: [worker]          # НИКОГДА не проверяющий
+    cost: cheap
+    priority: {worker: 1}   # владелец 25.09: ярус glm-flash, равные приоритеты внутри яруса
+    launch: cursor-agent --model composer-2.5
+    proof: 'Composer 2\.5'
+    note: "владелец 25.09: composer — аналог glm-flash, только воркер; доверие нового каталога подтверждается отдельно, launcher не подтверждает его; proof — регэксп по строке состояния «Composer 2.5 … Run Everything» (PTY-пробник 25.09), регэксп потому, что в строке состояния Cursor нет разделителя «·», из которого shown_models достаёт модель"
+  - id: agy
+    can: [worker, reviewer]
+    cost: cheap
+    priority: {reviewer: 1, worker: 5}   # владелец 25.09: верхний ярус проверяющих — sol, agy, grok наравне (равные приоритеты, Jev выбирает по задаче)
+    launch: agy --model gemini-4-neon-low
+    proof: gemini-4-neon
+    note: сильна на документах, числах и сверках прогонов; проверяющий №2 на подхвате после sol (владелец 23.09); недоступность — только живым лимитом; модель agy — gemini-4-neon-low (CLI agy 2.4.1+, Flash вне лестницы с 14.11.2026)
+    hw_run:
+      cli: agy
+      provider: google
+      quota: antigravity-gemini
+      default_model: gemini-4-neon
+      models:
+        gemini-4-neon:
+          efforts:
+            low: gemini-4-neon-low
+            medium: gemini-4-neon-medium
+            high: gemini-4-neon-high
+            xhigh: gemini-4-neon-xhigh
+          default_effort: low
+  - id: agy-argon
+    can: [reviewer]
+    cost: cheap
+    priority: {reviewer: 1}   # владелец 16.10: проверяющий — Sol либо Gemini 4 Argon через agy; проверяет и правит, не блокирует
+    launch: agy --model gemini-4-argon-high
+    proof: gemini-4-argon
+    note: Gemini 4 Argon через agy (модель gemini-4-argon-high в `agy models`, 16.10); только проверяющий, наравне с sol
+    hw_run:
+      cli: agy
+      provider: google
+      quota: antigravity-gemini
+      family: argon
+  # Линейка Gemini 4 в agy (13.11.2026, `agy models` 1.5.7; блог Antigravity 12.11): Hydrogen —
+  # быстрая модель для повседневного кода (уровни low…xhigh), Orchestrator (Argon) — Argon
+  # планирует и проверяет, Hydrogen пишет код, переключение внутри одного хода. Только hw-run,
+  # без панели. Carbon и Orchestrator (Carbon) этой учётке в `agy models` не видны — не добавлены.
+  - id: hydrogen-agy
+    can: [worker, reviewer]
+    cost: cheap
+    note: "Gemini 4 Hydrogen через agy; не основной (владелец 13.11): подмога при лимите и второе мнение; живая проба 13.11: ответ за 6 с, в базе разговора agy точный id gemini-4-hydrogen-high"
+    hw_run:
+      cli: agy
+      provider: google
+      family: hydrogen
+      quota: antigravity-gemini
+  - id: orch-argon-agy
+    can: [worker]          # проверяющий — нет: внутри уже свой план и своя проверка
+    cost: cheap
+    note: "Orchestrator (Argon) через agy; не основной (владелец 13.11): подмога для крупной многофайловой задачи при лимите основных; уровень не принимает; работают две модели, списание квоты не проверено; живая проба 13.11: ответ за 13 с, в базе разговора точный id gemini-pro-orchestrator-g1-pro"
+    hw_run:
+      cli: agy
+      provider: google
+      family: orch-argon
+      quota: antigravity-gemini
+  - id: luna
+    can: [worker]          # НИКОГДА не проверяющий
+    cost: cheap
+    priority: {worker: 2}   # владелец 23.09: «luna это доп подспорье» после glm-flash
+    launch: codex --model gpt-6-luna
+    proof: gpt-6-luna
+    effort_flag: -c model_reasoning_effort={effort}
+    note: только GPT-6 Luna, без подмен (владелец 23.09); запуск через codex — быстрее opencode на правке файла (20 с против 31–42)
+
+  - id: luna-pi
+    can: [worker]          # НИКОГДА не проверяющий
+    cost: cheap
+    launch: pi --provider openai-codex --model gpt-6-luna
+    proof: gpt-6-luna
+    effort_flag: --thinking {effort}
+    note: "владелец 09.10: «пока glm недоступен из-за лимитов — запускай luna на pi»"
+    hw_run:
+      cli: pi
+      provider: openai-codex
+      quota: codex-pi   # аккаунт pi openai-codex, не аккаунт программы codex (владелец 13.11.2026); Orca его не видит
+      family: luna
+  - id: terra
+    can: [worker, reviewer]
+    cost: mid
+    priority: {reviewer: 4}
+    # 18.11.2026: версия поднята по распоряжению владельца обновить всех агентов
+    launch: pi --provider openai-codex --model gpt-6.1-terra
+    proof: gpt-6.1-terra
+    effort_flag: --thinking {effort}
+    note: "воркером — ЗАПАСНОЙ, только когда оба GLM недоступны (владелец 21.09 14:00); проверяющим — после sol, agy и glm-5.3 (владелец 23.09). Владелец просил «terra в opencode», но 20.09 opencode с провайдером openai отвечал «model gpt-5.6-terra not found» (тест test_terra_launches_through_pi_openai_codex) — запуск оставлен через pi/openai-codex до проверки доступа"
+
+  # Бесплатный ярус воркеров — opencode2 (владелец 17.10: «новый opencode2 --auto вместо
+  # старого OC», DeepSeek V4.1 Flash бесплатно через подписку Go). Прежние зен-строки
+  # старого opencode сняты: mimo, muse, ling исчезли из `opencode models`.
+  # TUI opencode2 не принимает `-m` и `--variant` («Unrecognized flag: -m») — модель берётся
+  # из последней выбранной; страж — proof: чужая модель на экране = отказ подъёма.
+  - id: zen-deepseek
+    can: [worker]          # НИКОГДА не проверяющий
+    cost: free
+    priority: {worker: 4}
+    launch: opencode2
+    proof: 'DeepSeek V4\.1 Flash Free'   # экран: «Build auto · DeepSeek V4.1 Flash Free OpenCode · high»; регэксп в одинарных кавычках — yaml.safe_load
+    note: "opencode2 v2.0.32, модель opencode/deepseek-v4.1-flash-free (подписка Go, бесплатно); запуск проверен 17.10: run --auto прочитал и записал файл, TUI показал модель; усилие — вариант модели low/high/max (reasoning_options в models.json opencode)"
+  - id: pi
+    can: [worker]          # НИКОГДА не проверяющий — тот же маршрут, что glm-pi
+    cost: cheap
+    launch: pi --provider zai-coding-cn --model glm-5.3
+    proof: glm-5.3
+    effort_flag: --thinking {effort}
+    note: "имя pi — один маршрут везде (панель, Jev, hw-run-алиас): бесплатный glm-pi на glm-5.3; платный DeepSeek — только явный id ds-flash-pi с согласия владельца (экономный режим 09.11, ревью Codex P2)"
+
+  # Запасные модели через Cursor CLI. Малая квота cursor: НЕ для повседневной работы, только
+  # на всякий случай (владелец 28.10). Без launch/proof: панель не поднимается, Jev их из меню
+  # не выбирает — только hw-run в режиме review (cursor-agent --mode ask).
+  - id: cursor-opus
+    can: [reviewer]
+    cost: expensive
+    note: "малая квота cursor — не для повседневной работы, только на всякий случай; Claude Opus 5.5 через cursor-agent, только hw-run review"
+  - id: cursor-sonnet
+    can: [reviewer]
+    cost: mid
+    note: "малая квота cursor — не для повседневной работы, только на всякий случай; Claude Sonnet 5.5 через cursor-agent, только hw-run review"
+  - id: cursor-haiku
+    can: [reviewer]
+    cost: cheap
+    note: "малая квота cursor — не для повседневной работы, только на всякий случай; Claude Haiku 5.5 через cursor-agent, только hw-run review; haiku-5.5-nothink — вариант каталога cursor без размышлений (No Thinking), haiku-5.5-thinking — с размышлениями"
+  - id: sonnet
+    can: [reviewer]
+    cost: mid
+    priority: {reviewer: 6}
+    launch: claude --model sonnet
+    proof: sonnet-5
+    note: проверяющий по коду, пока grok на недельном лимите (владелец 11.09); запуск `claude --model sonnet`
+
+  - id: grok
+    can: [reviewer]
+    cost: mid
+    priority: {reviewer: 1}   # владелец 25.09: grok вернулся, верхний ярус наравне с sol и agy; равные приоритеты, Jev выбирает по задаче и сложности
+    launch: cursor-agent --model grok-4.7-high --mode ask
+    proof: 'Grok 4\.7'
+    note: "проверяющий в режиме ask — даёт вердикт, файлы не меняет; владелец 25.09: grok вернулся через Cursor CLI (старый CLI grok выбыл 22.09 — подписка), проверяющие больше не переезжают на agy принудительно; proof — регэксп по строке состояния «Grok 4.7 256K High» (PTY-пробник 25.09)"
+  - id: sol
+    can: [reviewer, orchestrator, worker]   # worker: исполнитель вёрстки по макету — решение владельца 19.10 («0 - a»); проверяющий тогда agy
+    cost: expensive
+    priority: {reviewer: 1}   # владелец 25.09: верхний ярус проверяющих — sol, agy, grok наравне (равные приоритеты)
+    # 18.11.2026: версия поднята по распоряжению владельца обновить всех агентов
+    launch: codex --model gpt-6.2-sol
+    proof: gpt-6.2-sol
+    effort_flag: -c model_reasoning_effort={effort}
+    note: проверяющий №1 и советник там, где не нужна astra (владелец 23.09); с 06.10 — Sol-6.1 medium (владелец); только Сол, без подмен; запуск через codex (15–19 с против 17–30 у opencode); сильна на тихой дорогой ошибке — деньги, секреты, необратимое
+
+  - id: opus
+    can: [reviewer, orchestrator]   # НИКОГДА не рабочая лошадь
+    cost: expensive
+
+  - id: fable
+    can: [reviewer, orchestrator]   # НИКОГДА не рабочая лошадь
+    cost: expensive
+
+  - id: astra
+    can: [reviewer, orchestrator]   # НИКОГДА не рабочая лошадь
+    cost: expensive
+    # 18.11.2026: версия поднята по распоряжению владельца обновить всех агентов
+    launch: codex --model gpt-6.2-astra
+    proof: gpt-6.2-astra
+    note: советник (критика планов); проверяющий только денежных полос — владелец 23.09
+
+  - id: glm-oc
+    can: [worker, reviewer]
+    cost: cheap
+    note: "hw-run; панель сохраняет прежнее имя"
+    hw_run:
+      cli: opencode2
+      provider: zai-coding-plan
+      quota: zcode
+      family: glm
+
+  - id: glm-flash-oc
+    can: [worker]
+    cost: cheap
+    note: "hw-run; панель сохраняет прежнее имя"
+    hw_run:
+      cli: opencode2
+      provider: zai-coding-plan
+      quota: zcode
+      family: glm-flash
+
+  - id: composer-cursor
+    can: [worker]
+    cost: cheap
+    note: "hw-run; панель сохраняет прежнее имя"
+    hw_run:
+      cli: cursor-agent
+      provider: cursor
+      quota: cursor-models   # ведро «Cursor Models» (Composer, Grok), владелец 15.11.2026
+      family: composer
+
+  - id: terra-pi
+    can: [worker, reviewer]
+    cost: mid
+    note: "hw-run; панель сохраняет прежнее имя"
+    hw_run:
+      cli: pi
+      provider: openai-codex
+      quota: codex-pi   # аккаунт pi openai-codex, не аккаунт программы codex (владелец 13.11.2026); Orca его не видит
+      family: terra
+
+  - id: ds-flash-free-oc
+    can: [worker]
+    cost: free
+    note: "hw-run; панель сохраняет прежнее имя"
+    hw_run:
+      cli: opencode2
+      provider: opencode
+      quota: none
+      family: ds-flash-free
+
+  - id: ds-flash-pi
+    can: [worker, reviewer]
+    cost: paid
+    note: "hw-run; панель сохраняет прежнее имя"
+    hw_run:
+      cli: pi
+      provider: deepseek
+      quota: deepseek
+      family: ds-flash
+
+  - id: opus-cursor
+    can: [reviewer]
+    cost: expensive
+    priority: {reviewer: 3}
+    note: "малая квота cursor — только на всякий случай"
+    hw_run:
+      cli: cursor-agent
+      provider: cursor
+      quota: cursor-other    # ведро «Other Models» (Claude, Gemini, GPT через Cursor)
+      family: opus
+      quota_pool: cursor-premium
+
+  - id: sonnet-cursor
+    can: [reviewer]
+    cost: mid
+    note: "малая квота cursor — только на всякий случай"
+    hw_run:
+      cli: cursor-agent
+      provider: cursor
+      quota: cursor-other    # ведро «Other Models» (Claude, Gemini, GPT через Cursor)
+      family: sonnet
+      quota_pool: cursor-premium
+
+  - id: haiku-cursor
+    can: [reviewer]
+    cost: cheap
+    note: "малая квота cursor — только на всякий случай"
+    hw_run:
+      cli: cursor-agent
+      provider: cursor
+      quota: cursor-other    # ведро «Other Models» (Claude, Gemini, GPT через Cursor)
+      family: haiku
+      quota_pool: cursor-premium
+
+  - id: grok-cursor
+    can: [reviewer]
+    cost: mid
+    note: "hw-run; панель сохраняет прежнее имя"
+    hw_run:
+      cli: cursor-agent
+      provider: cursor
+      quota: cursor-models
+      family: grok
+
+  - id: glm-flash-pi
+    can: [worker]
+    cost: cheap
+    note: "GLM Flash"
+    hw_run:
+      cli: pi
+      provider: zai-coding-cn
+      quota: zcode
+      family: glm-flash
+
+  - id: sol-pi
+    can: [reviewer, orchestrator, worker]
+    cost: expensive
+    note: "GPT через pi"
+    hw_run:
+      cli: pi
+      provider: openai-codex
+      quota: codex-pi   # аккаунт pi openai-codex, не аккаунт программы codex (владелец 13.11.2026); Orca его не видит
+      family: sol
+
+  - id: astra-pi
+    can: [reviewer, orchestrator]
+    cost: expensive
+    note: "GPT через pi"
+    hw_run:
+      cli: pi
+      provider: openai-codex
+      quota: codex-pi   # аккаунт pi openai-codex, не аккаунт программы codex (владелец 13.11.2026); Orca его не видит
+      family: astra
+
+  - id: luna-oc
+    can: [worker]
+    cost: cheap
+    note: "GPT через opencode2"
+    hw_run:
+      cli: opencode2
+      provider: openai
+      quota: codex
+      family: luna
+
+  - id: luna-oc-fst
+    can: [worker]
+    cost: cheap
+    note: "GPT через opencode2"
+    hw_run:
+      cli: opencode2
+      provider: openai
+      quota: codex
+      family: luna
+      speed: fast
+
+  - id: terra-oc
+    can: [worker, reviewer]
+    cost: mid
+    note: "GPT через opencode2"
+    hw_run:
+      cli: opencode2
+      provider: openai
+      quota: codex
+      family: terra
+
+  - id: terra-oc-fst
+    can: [worker, reviewer]
+    cost: mid
+    note: "GPT через opencode2"
+    hw_run:
+      cli: opencode2
+      provider: openai
+      quota: codex
+      family: terra
+      speed: fast
+
+  - id: sol-oc
+    can: [reviewer, orchestrator, worker]
+    cost: expensive
+    note: "GPT через opencode2"
+    hw_run:
+      cli: opencode2
+      provider: openai
+      quota: codex
+      family: sol
+
+  - id: sol-oc-fst
+    can: [reviewer, orchestrator, worker]
+    cost: expensive
+    note: "GPT через opencode2"
+    hw_run:
+      cli: opencode2
+      provider: openai
+      quota: codex
+      family: sol
+      speed: fast
+
+  - id: sol-oc-ufst
+    can: [reviewer, orchestrator, worker]
+    cost: expensive
+    note: "GPT через opencode2"
+    hw_run:
+      cli: opencode2
+      provider: openai
+      quota: codex
+      family: sol
+      speed: ultrafast
+
+  - id: astra-oc
+    can: [reviewer, orchestrator]
+    cost: expensive
+    note: "GPT через opencode2"
+    hw_run:
+      cli: opencode2
+      provider: openai
+      quota: codex
+      family: astra
+
+  - id: astra-oc-fst
+    can: [reviewer, orchestrator]
+    cost: expensive
+    note: "GPT через opencode2"
+    hw_run:
+      cli: opencode2
+      provider: openai
+      quota: codex
+      family: astra
+      speed: fast
+
+  - id: astra-oc-ufst
+    can: [reviewer, orchestrator]
+    cost: expensive
+    note: "GPT через opencode2"
+    hw_run:
+      cli: opencode2
+      provider: openai
+      quota: codex
+      family: astra
+      speed: ultrafast
+
+  - id: auto-cursor
+    can: [worker, reviewer]
+    cost: cheap
+    note: "Автовыбор Cursor, в том числе при исчерпанных лимитах"
+    hw_run:
+      cli: cursor-agent
+      provider: cursor
+      quota: cursor-auto     # снимок не останавливает: «auto без стопов» (владелец 15.11.2026, не проверено)
+      family: auto
+
+  # Программы codex и claude — маршруты hw-run с 30.11.2026 (ADR 0004, билет 05): запрет на уровне
+  # программы снят, вместо него роль по can (implementation требует worker, review — reviewer).
+  # opus — только оркестратор/ревьюер/советник, НИКОГДА воркер. Воркеры claude (haiku, sonnet) —
+  # последний резерв: исчерпание лестницы или явный --claude-worker-reason, и проспективная доля
+  # ≤10% запусков implementation за 7 дней (hw_scores.check_claude_worker_share).
+  - id: sol-codex
+    can: [reviewer, orchestrator, worker]
+    cost: expensive
+    note: "GPT через codex exec"
+    hw_run:
+      cli: codex
+      provider: openai
+      quota: codex
+      family: sol
+
+  - id: astra-codex
+    can: [reviewer, orchestrator]   # НИКОГДА не рабочая лошадь
+    cost: expensive
+    note: "GPT через codex exec"
+    hw_run:
+      cli: codex
+      provider: openai
+      quota: codex
+      family: astra
+
+  - id: terra-codex
+    can: [worker, reviewer]
+    cost: mid
+    note: "GPT через codex exec"
+    hw_run:
+      cli: codex
+      provider: openai
+      quota: codex
+      family: terra
+
+  - id: luna-codex
+    can: [worker]          # НИКОГДА не проверяющий
+    cost: cheap
+    note: "GPT через codex exec; модель в реестре cost: paid (с 29.10, #455) — запуск отказывает реестр"
+    hw_run:
+      cli: codex
+      provider: openai
+      quota: codex
+      family: luna
+
+  - id: opus-claude
+    can: [reviewer, orchestrator]   # НИКОГДА не рабочая лошадка
+    cost: expensive
+    priority: {reviewer: 1}
+    note: "Claude Opus через claude -p: ревью и совет, не правки"
+    hw_run:
+      cli: claude
+      provider: anthropic
+      quota: claude
+      family: opus
+
+  - id: opus-agy
+    can: [reviewer, orchestrator]   # НИКОГДА не рабочая лошадка
+    cost: expensive
+    priority: {reviewer: 2}
+    note: "Claude Opus через agy"
+    hw_run:
+      cli: agy
+      provider: anthropic
+      quota: antigravity-claude-gpt
+      family: opus
+
+  - id: sonnet-agy
+    can: [worker, reviewer]
+    cost: mid
+    note: "Claude Sonnet через agy"
+    hw_run:
+      cli: agy
+      provider: anthropic
+      quota: antigravity-claude-gpt
+      family: sonnet
+
+  - id: gemini-4-neon
+    can: [reviewer, orchestrator, worker]
+    cost: expensive
+    note: "Gemini 4 Neon через agy; кросс-семейный резерв для высокого риска GPT"
+    hw_run:
+      cli: agy
+      provider: google
+      quota: antigravity-gemini
+      family: gemini-4-neon
+
+  - id: gemini-4-carbon
+    can: [worker, reviewer]
+    cost: mid
+    note: "Gemini 4 Carbon через agy"
+    hw_run:
+      cli: agy
+      provider: google
+      quota: antigravity-gemini
+      family: gemini-4-carbon
+
+  - id: orch-neon-agy
+    can: [worker]
+    cost: expensive
+    note: "Orchestrator Neon через agy"
+    hw_run:
+      cli: agy
+      provider: google
+      quota: antigravity-gemini
+      family: orch-neon
+
+  - id: orch-carbon-agy
+    can: [worker]
+    cost: mid
+    note: "Orchestrator Carbon через agy"
+    hw_run:
+      cli: agy
+      provider: google
+      quota: antigravity-gemini
+      family: orch-carbon
+
+  # Линейка Gemini 4 через pi (провайдер google-ai-ultra, 16.12.2026): временно до 09.01.2027,
+  # малые квоты, подмога при лимите agy — не основной маршрут (решение владельца 16.12).
+  # Семейство — то же, что у той же модели через agy (models.yaml): гейты ревью и слияния
+  # видят gemini и у этих записей. Ведро квоты — отдельный аккаунт Orca «gemini»,
+  # НЕ antigravity-gemini (другой поставщик). При риске GPT ревьюит по-прежнему запись
+  # gemini-4-neon (agy): точный маршрут ADR 0003 — только agy.
+  - id: hydrogen-pi
+    can: [worker, reviewer]
+    cost: cheap
+    note: "Gemini 4 Hydrogen через pi (google-ai-ultra); временно до 09.01.2027, малые квоты, подмога при лимите agy; живая проба 16.12: pi отвечает, в сессии pi provider google-ai-ultra"
+    hw_run:
+      cli: pi
+      provider: google-ai-ultra
+      quota: gemini
+      family: hydrogen
+  - id: neon-pi
+    can: [worker, reviewer]
+    cost: expensive
+    note: "Gemini 4 Neon через pi (google-ai-ultra); временно до 09.01.2027, малые квоты, подмога при лимите agy; при риске GPT точный ревью — запись gemini-4-neon (agy), не эта"
+    hw_run:
+      cli: pi
+      provider: google-ai-ultra
+      quota: gemini
+      family: gemini-4-neon
+
+  - id: sonnet-claude
+    can: [worker, reviewer]
+    cost: mid
+    note: "Claude Sonnet через claude -p; воркер последнего резерва (ADR 0004)"
+    hw_run:
+      cli: claude
+      provider: anthropic
+      quota: claude
+      family: sonnet
+
+  - id: haiku-claude
+    can: [worker, reviewer]
+    cost: cheap
+    note: "Claude Haiku через claude -p; воркер последнего резерва (ADR 0004)"
+    hw_run:
+      cli: claude
+      provider: anthropic
+      quota: claude
+      family: haiku
+
+# Отрицательный тест обязателен: terra как проверяющий → отказ;
+# sol как рабочая лошадь → отказ.
+
+# Оценка связок «агент + модель + уровень» под тип задачи (tools/hw-run/hw_scores.py,
+# docs/HW_RUN_SCORES.md). Хранилище — ~/.local/state/hw-run/scores.jsonl, общее для всех реп.
+hw_run_aliases:
+  glm-5.3: glm-oc
+  glm-flash: glm-flash-oc
+  glm-pi: glm-pi
+  cursor-composer: composer-cursor
+  agy: agy
+  agy-argon: agy-argon
+  luna-pi: luna-pi
+  terra: terra-pi
+  zen-deepseek: ds-flash-free-oc
+  pi: glm-pi   # голый pi — экономный умолчатель; платный ds-flash-pi только явным id (экономный режим 09.11)
+  cursor-opus: opus-cursor
+  cursor-sonnet: sonnet-cursor
+  cursor-haiku: haiku-cursor
+  grok: grok-cursor
+  cursor-auto: auto-cursor
+
+scoring:
+  min_samples: 5          # меньше указанного числа записей — «мало данных», оценка не выдаётся
+  threshold: 0.7          # связка годна, когда взвешенная доля успехов ≥ порога
+  half_life_days: 14      # вес записи = 0.5^(возраст/14): старое забывается
+  quality_threshold: 0.7  # --prefer-speed: минимальная доля ПРИНЯТО у кандидата
+  speed_min_samples: 5    # меньше скоростных записей — «мало данных», скорость не выдаётся
+  speed_weight: 0.3       # --prefer-speed: вес скорости в балле, остальное — доля ПРИНЯТО
+  rework_margin: 1        # цена принятого результата (04.12.2026): дешёвая ступень выше порога качества
+                          # уступает следующей, только когда попыток на принятую у неё хуже на БОЛЬШЕ
+                          # этого допуска и обе цены известны; консервативный умолчатель — целая
+                          # лишняя попытка (1), меньше — только явным решением владельца
+  council_hold_days: 14   # совет оценивается по связанной работе через 14 дней после записи (#672)
+  promote_margin: 0.05    # откат подъёма версии: оценка новой ниже прежней больше этого порога
+                          # (в долях; сравнение по каждому типу задач с min_samples записей, PR-4)
+  target_shares:          # целевые доли запусков по моделям (сумма ≤ 1, дешёвая — наибольшая)
+    'family:glm-flash@pi': 0.5
+    'family:ds-flash-free@opencode2': 0.15
+    'family:argon@agy': 0.15       # второе мнение на ревью; Flash ни в одной лестнице (владелец 14.11.2026)
+    'family:terra@pi': 0.2
+  fallback:               # агент[:модель], только для датированного блока квоты; без модели — умолчание агента
+    # Воркеры claude — всегда последними и только здесь (ADR 0004): исчерпание замены и есть
+    # «последний резерв», запуск дополнительно проходит долю ≤10% (hw_scores.check_claude_worker_share).
+    code: [hydrogen-agy, composer-cursor, terra-pi, sol-pi, haiku-claude, sonnet-claude]
+    large: [orch-argon-agy, terra-pi, sol-pi, composer-cursor, haiku-claude, sonnet-claude]
+    check: [hydrogen-agy, grok-cursor, terra-pi]
+    review: [grok-cursor, sol-pi, terra-pi]
+  ladder:                 # порядок от дешёвой к сильной, только модели из hw_run.models roster
+    # 13.11.2026: единая лестница для всех оркестраторов. С TruthSource #224 (04.12.2026) канон
+    # ecc-workflow.md лестницу больше не держит: она живёт только здесь (scoring.ladder) и в
+    # docs/HW_RUN_MODELS.md («Как выбрать модель») — менять оба места вместе.
+    # check/review берут роль reviewer: GLM туда не входит (НИКОГДА не проверяющий).
+    # Модели agy — не основные (владелец 13.11.2026: «на подмоге и для второго мнения»): в
+    # лестницах code/large/check их нет; они — замена при лимите (fallback) и второй проверяющий.
+    code: ['family:glm-flash@pi', 'family:ds-flash-free@opencode2', 'family:composer@cursor-agent', 'family:auto@cursor-agent', 'family:terra@pi', 'family:sol@pi']
+    large: ['family:glm@pi', 'family:terra@pi', 'family:sol@pi']
+    check: ['family:terra@pi', 'family:haiku@cursor-agent', 'family:grok@cursor-agent']   # Cursor — малая квота, только после terra (владелец 28.10)
+    review: ['family:argon@agy', 'family:grok@cursor-agent', 'family:terra@pi']
+  advisor:
+    claude:
+      builtin: fable
+      source_vendor: claude
+      candidates: [astra-codex, astra-pi]
+    agy:
+      source_vendor: gemini
+      candidates: [astra-codex, astra-pi]
+    codex:
+      source_vendor: gpt
+      candidates: [opus-claude, opus-agy, opus-cursor, gemini-4-neon]
