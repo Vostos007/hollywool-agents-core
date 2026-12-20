@@ -1,0 +1,30 @@
+{
+  "note": "Живой экран cursor-agent полосы backlog-cursor-t1, снесённой 26.09 во время работы (events.jsonl:1320, dispatch ctx_303958e1e1fd); секретов нет.",
+  "screen_tail": [
+    "    feat/backlog-cursor-t1 --json number,url,state 2>&1 2.8s",
+    "    []",
+    "    Read .agent/artifacts/backlog-batch-pytest.log",
+    "  $ cd \"/var/lib/orca/orca/workspaces/.shopware-repository/backlog-cursor-t1\" && git status -sb && git diff --stat",
+    "    docs/backlog/DEFECTS.md 1.6s",
+    "    … 2 output lines hidden · ctrl+o to expand",
+    "     docs/backlog/DEFECTS.md | 10 ++++++++++",
+    "     1 file changed, 10 insertions(+)",
+    "  $ cd \"/var/lib/orca/orca/workspaces/.shopware-repository/backlog-cursor-t1\" && git add docs/backlog/DEFECTS.md &&",
+    "    git commit --trailer \"Co-authored-by: Cursor <cursoragent@cursor.com>\" -m \"$(cat <<'EOF'",
+    "    Бэклог: десять дефектов оркестрации и выката за 25.09 8.8s",
+    "    … 4 input + 27 output lines hidden · ctrl+o to expand",
+    "    [feat/backlog-cursor-t1 d63ab1238] Бэклог: десять дефектов оркестрации и выката за 25.09",
+    "     1 file changed, 10 insertions(+)",
+    "  $ cd \"/var/lib/orca/orca/workspaces/.shopware-repository/backlog-cursor-t1\" && git push -u origin HEAD 2>&1 1.6s",
+    " ┌─ follow-ups ─────────────────────────────────────────────────────────────────────────────────────────────────────┐",
+    " │ ○ [Pasted text #2 +1 lines]                                                                                      │",
+    " │ enter steer · ↑ select/edit · esc cancel                                                                         │",
+    " └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘",
+    " ⠘⠆ Running  32.07k tokens",
+    "    Tip: Use /config to customize Cursor settings and behavior.",
+    "  → Add a follow-up                                                                                     ctrl+c to stop",
+    "  1 task",
+    "  Composer 2.5 · 41.1%                                                                                  Run Everything",
+    "  ~/orca/workspaces/.shopware-repository/backlog-cursor-t1 · feat/backlog-cursor-t1"
+  ]
+}
