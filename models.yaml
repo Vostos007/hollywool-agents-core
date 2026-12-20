@@ -1,0 +1,825 @@
+# Канонический реестр моделей (единственный источник статуса и допустимых runtime).
+# Ключ — точный id модели. Читает orchestration/model_registry.py (hw-run, dispatch, шимы
+# потребителей); менять — тем же скриптом: --add / --enable / --disable --reason / --check / --list.
+#   runtimes:        где модель запускается (codex, pi, opencode, opencode2, cursor-agent, agy,
+#                    claude, kimi-code, api);
+#   min_version:     необязательно, нижняя граница версии модели;
+#   status:          enabled (по умолчанию) | disabled; при disabled обязателен disabled_reason;
+#   auto_pick:       false — в авто-выбор не ставится, только явный запрос (по умолчанию true);
+#   roles:           необязательно, метки ролей потребителей.
+#   cost: paid       все маршруты требуют явного разрешения оплаты;
+#   paid_runtimes:   платные маршруты; без runtime тоже требуется разрешение.
+#   route_only_runtimes: маршруты только выделенных записей ростера (свой рецепт семейства):
+#                    запуск и проверка модели работают, но программу CLI по умолчанию не
+#                    расширяют (launchable_models) — семейства pi-авторов без названной модели
+#                    от них не растут.
+# Имён моделей в коде нет: только здесь и в roster.yaml.
+models:
+  zai-coding-plan/glm-5.4:
+    runtimes: [opencode2]
+  zai-coding-plan/glm-5.3:
+    runtimes: [opencode2, opencode]
+  zai-coding-plan/glm-5.3-flash:
+    runtimes: [opencode2, opencode]
+  glm-5.3-flash:
+    runtimes: [pi]
+  composer-2.5:
+    runtimes: [cursor-agent]
+    cursor_display: "Composer 2.5"  # exact Cursor status-line name; vendor lookup, not a prefix
+  gemini-3.8-flash:
+    runtimes: [agy, api]
+  gemini-3.8-flash-high:
+    runtimes: [agy]
+  gemini-4-argon:
+    runtimes: [agy]
+  gemini-4-argon-high:
+    runtimes: [agy]
+  gpt-6-luna:
+    runtimes: [codex, pi, api]
+    cost: paid
+  gpt-6.1-terra:
+    runtimes: [pi, codex]
+    min_version: 6
+    roles: [terra_worker]
+  gpt-5.6-terra:
+    runtimes: [pi]
+  opencode/deepseek-v4.1-flash-free:
+    runtimes: [opencode2]
+  deepseek-flash:
+    runtimes: [pi]
+    cost: paid  # платный маршрут: без «платно разрешено» реестр отказывает (ревью Codex P2)
+  claude-opus-5-5:
+    runtimes: [cursor-agent, api, claude, agy]
+  claude-sonnet-5-5:
+    runtimes: [cursor-agent, api, claude, agy]
+  claude-haiku-5-5:   # 30.11.2026: id Claude Code (программа claude) семейства haiku, как claude-opus-5-5/claude-sonnet-5-5
+    runtimes: [claude]
+  haiku-5.5-thinking:
+    runtimes: [cursor-agent]
+  haiku-5.5-nothink:
+    runtimes: [cursor-agent]
+  sonnet:
+    runtimes: [claude]
+  grok-4.7:
+    runtimes: [cursor-agent]
+  grok-4.7-high:
+    runtimes: [cursor-agent]
+    cursor_display: ["Grok 4.7 256K High", "Grok 4.7 High"]  # exact Cursor status-line names; vendor lookup, not a prefix
+  gpt-6.1-sol:
+    runtimes: [codex, api, pi]
+    paid_runtimes: [api]
+  gpt-6.2-sol:   # 18.11.2026: codex с 0.170.0, pi; api не проверялся
+    runtimes: [codex, pi]
+  gpt-6-astra:
+    runtimes: [codex, pi]
+  gpt-6.2-astra:   # 18.11.2026: codex с 0.170.0, pi; api не проверялся
+    runtimes: [codex, pi]
+  gpt-6.3-astra:   # 11.12.2026: codex 0.177.1 (проба probe_ok); в каталоге pi её пока нет
+    runtimes: [codex]
+  glm-5.3:
+    runtimes: [api, pi]
+  kimi:
+    runtimes: [kimi-code]
+    status: disabled
+    disabled_reason: "модели сейчас нет"
+    auto_pick: false
+  gemini-3.8-flash-low:
+    runtimes: [agy]
+  gemini-3.8-flash-medium:
+    runtimes: [agy]
+  gemini-4-argon-low:
+    runtimes: [agy]
+  gemini-4-argon-medium:
+    runtimes: [agy]
+  claude-opus-5-5-low:
+    runtimes: [cursor-agent, agy]
+  claude-opus-5-5-medium:
+    runtimes: [cursor-agent, agy]
+  claude-opus-5-5-high:
+    runtimes: [cursor-agent, agy]
+  claude-opus-5-5-xhigh:
+    runtimes: [cursor-agent]
+  claude-opus-5-5-max:
+    runtimes: [cursor-agent]
+  claude-sonnet-5-5-low:
+    runtimes: [cursor-agent, agy]
+  claude-sonnet-5-5-medium:
+    runtimes: [cursor-agent, agy]
+    cursor_display: "Claude Sonnet 5.5 300K Medium"  # exact Cursor status-line name; vendor lookup, not a prefix
+  claude-sonnet-5-5-high:
+    runtimes: [cursor-agent, agy]
+  claude-sonnet-5-5-xhigh:
+    runtimes: [cursor-agent]
+  claude-sonnet-5-5-max:
+    runtimes: [cursor-agent]
+  claude-haiku-5-5-thinking-low:
+    runtimes: [cursor-agent]
+  claude-haiku-5-5-thinking-medium:
+    runtimes: [cursor-agent]
+  claude-haiku-5-5-thinking-high:
+    runtimes: [cursor-agent]
+  claude-haiku-5-5-thinking-xhigh:
+    runtimes: [cursor-agent]
+  claude-haiku-5-5-thinking-max:
+    runtimes: [cursor-agent]
+  claude-haiku-5-5-low:
+    runtimes: [cursor-agent]
+  claude-haiku-5-5-medium:
+    runtimes: [cursor-agent]
+  claude-haiku-5-5-high:
+    runtimes: [cursor-agent]
+  claude-haiku-5-5-xhigh:
+    runtimes: [cursor-agent]
+  claude-haiku-5-5-max:
+    runtimes: [cursor-agent]
+  grok-4.7-low:
+    runtimes: [cursor-agent]
+    cursor_display: "Grok 4.7 256K Low"  # exact Cursor status-line name; vendor lookup, not a prefix
+  grok-4.7-medium:
+    runtimes: [cursor-agent]
+  grok-4.7-xhigh:
+    runtimes: [cursor-agent]
+  gpt-5.4-mini:
+    runtimes: [api]
+    cost: paid
+  gemini-4-hydrogen:
+    runtimes: [agy, pi]
+    # pi-маршрут — через выделенные записи ростера (hydrogen-pi, google-ai-ultra): в программу
+    # pi по умолчанию не входит, семейства pi-авторов без названной модели не расширяет.
+    route_only_runtimes: [pi]
+  gemini-4-hydrogen-low:
+    runtimes: [agy]
+  gemini-4-hydrogen-medium:
+    runtimes: [agy]
+  gemini-4-hydrogen-high:
+    runtimes: [agy]
+  gemini-4-hydrogen-xhigh:
+    runtimes: [agy]
+  gemini-4-neon:
+    runtimes: [agy, pi]
+    route_only_runtimes: [pi]  # как у hydrogen выше: только запись neon-pi, программу pi не расширяет
+  gemini-4-neon-low:
+    runtimes: [agy]
+  gemini-4-neon-medium:
+    runtimes: [agy]
+  gemini-4-neon-high:
+    runtimes: [agy]
+  gemini-4-neon-xhigh:
+    runtimes: [agy]
+  gemini-4-carbon:
+    runtimes: [agy]
+  gemini-4-carbon-low:
+    runtimes: [agy]
+  gemini-4-carbon-medium:
+    runtimes: [agy]
+  gemini-4-carbon-high:
+    runtimes: [agy]
+  gemini-pro-orchestrator-argon:
+    runtimes: [agy]
+  gemini-pro-orchestrator-neon:
+    runtimes: [agy]
+  gemini-pro-orchestrator:
+    runtimes: [agy]
+  gemini-pro-orchestrator-g1-pro:
+    runtimes: [agy]
+
+# Комплекты запуска hw-run (#666): что исполнитель получает в контекст. Одна таблица,
+# программы — те же cli, что в рецептах семейств ниже. Комплект — третья часть запуска рядом
+# со школой; выбирается оркестратором явно: hw-run task --kit <имя>.
+#   full — прежнее поведение: argv без изменений, доступен каждой программе; флаги и скиллы
+#          у full не задаются (тест «план без --kit совпадает с нынешним» закрепляет это);
+#   bare — сужение контекста ради экономии токенов (ADR 0001, решение владельца 28.11):
+#          флаги сужения и скиллы — по программе, где такие есть; ради безопасности ничего
+#          не урезается (решение 19.11 в силе). У pi: без AGENTS.md/CLAUDE.md (--no-context-files),
+#          без скиллов (--no-skills), без MCP (--no-mcp); скилл ponytail едет файлом (--skill
+#          <путь>, грузится и при --no-skills) и целиком текстом в промпт, уровнем full,
+#          плюс гардрейлы (короткий текст tools/hw-run/skills/bare-guardrails.md): правила
+#          безопасности, запрет push в main, запрет удаления gbrain, приоритет правил проекта.
+# Для agy, cursor-agent и opencode2 механизма сужения нет (#668, поиск только по --help и
+# конфигам на диске 29.11.2026, без запуска модели и сети): запись — в bare.unavailable,
+# запрос bare даёт отказ с причиной (kit_entry), не тихий полный запуск.
+# Узкий комплект становится стандартом для вида работы только после замера на реальных
+# заданиях: доля возвратов с ревью не должна вырасти (ADR 0001).
+#   code, research (#667) — комплекты для pi со включёнными MCP (поле mcp — данные о составе;
+#          план task --plan-only показывает в mcp_servers верхнюю границу — что допускают
+#          флаги комплекта (--exclude-tools) и песочница ревью (MCP_ALLOW), kit_mcp_servers
+#          в hw_run.py; сервер без настройки на машине или отклонённый scrub_mcp не
+#          подключится, факт показывает живой замер) и скиллами. Источник механизма
+#          pi (проверено живым pi --help 29.11.2026, docs cli.md/skills.md): скиллы —
+#          --no-skills плюс --skill <путь или папка> для каждого включённого (у tdd — папка:
+#          рядом едут tests.md и mocking.md, на которые он ссылается); MCP — --exclude-tools
+#          со списком шаблонов mcp__<сервер>__* (denylist применяется после всех других
+#          правил выбора и снимает и MCP-инструменты, включая доступ из codemode-скриптов;
+#          --tools не подходит: он правит только объявление, не доступ). Контекстные файлы
+#          (правила проекта) остаются включёнными: --no-context-files не ставится.
+#          Вселенная MCP-серверов pi на этой машине — ~/.pi/agent/mcp.json на 29.11.2026:
+#          gbrain, serena, codegraph, graphify, rea; exclude-списки — дополнение включённых
+#          до этой вселенной. code держит кодовые serena и codegraph; research — без
+#          MCP вообще (--no-mcp, круг 3 #667): веб pi берёт встроенными инструментами
+#          (bash: curl/wget по публичным страницам); rea — инструменты обратной разработки,
+#          не веб. Tavily в pi не подключён — нужен ключ владельца (это сервер Claude,
+#          docs/HOOKS_INVENTORY.md); когда появится в конфиге pi — добавить его в mcp
+#          research и заменить у research --no-mcp на --exclude-tools со всеми прочими
+#          серверами (как у code): при --no-mcp pi не стартует ни одного сервера.
+hw_run_kits:
+  full:
+    # codex и claude — с 30.11.2026 (ADR 0004): полный комплект доступен и им; bare им не собран.
+    programs: [pi, cursor-agent, opencode2, agy, codex, claude]
+  bare:
+    programs: [pi]
+    # Результат поиска механизма сужения (#668) по каждой программе без bare: источник —
+    # --help программы (29.11.2026, codex и claude — 30.11.2026) и её конфиг на диске; механизм
+    # не найден или не проверен без запуска — комплект недоступен, запрос даёт отказ (kit_entry),
+    # не тихий полный запуск.
+    unavailable:
+      agy: "в режиме --print, который использует hw-run, разворачивание slash-команд и скиллов выключено (--disable-slash-commands, agy --help); MCP (config/mcp_config.json) и AGENTS.md флагом не отключаются, эффект --settings (сессия) без запуска не проверен; в review HOME изолирован (bwrap), MCP вычищен кроме разрешённых локальных (MCP_ALLOW)"
+      cursor-agent: "флагов сужения нет (cursor-agent --help); ~/.cursor/mcp.json и правила .cursor/rules отключаются только конфигом/оверлеем; в review HOME изолирован (bwrap), MCP вычищен кроме разрешённых локальных (MCP_ALLOW)"
+      opencode2: "флагов сужения у run нет (opencode2 run --help); конфиг читает сервер программы: в implementation общая фоновая служба, в review приватный (--standalone); review идёт в песочнице (bwrap), секция mcp конфига в review вычищается целиком"
+      codex: "флагов сужения контекста у exec нет (codex exec --help, 30.11.2026): AGENTS.md и ~/.codex/config.toml читаются; --ignore-user-config отключает только config.toml (аутентификация остаётся), --ephemeral не пишет сессию; эффект без запуска не проверен; в review HOME изолирован (bwrap), папка программы доступна через overlay"
+      claude: "механизм сужения есть (claude --help, 30.11.2026): --bare — без auto-discovery CLAUDE.md, хуков, плагинов и auto-memory, --disable-slash-commands — без скиллов и команд; --bare меняет и аутентификацию (только ANTHROPIC_API_KEY), без живого запуска не проверено — комплект не собран; в review HOME изолирован (bwrap), папка программы доступна через overlay"
+    flags:
+      pi: [--no-context-files, --no-skills, --no-mcp]
+    skills:
+      pi: [ponytail]
+    prompt: [guardrails]
+    mcp:
+      pi: []
+  code:
+    programs: [pi]
+    flags:
+      pi: [--no-skills, --exclude-tools, 'mcp__gbrain__*,mcp__graphify__*,mcp__rea__*']
+    skills:
+      pi: [ponytail, tdd]
+    prompt: [guardrails]
+    mcp:
+      pi: [serena, codegraph]
+  research:
+    programs: [pi]
+    flags:
+      pi: [--no-skills, --no-mcp]  # без MCP вообще: --no-mcp убирает и builtin:mcp, серверы не стартуют (круг 3 #667)
+    skills:
+      pi: [ponytail]
+    prompt: [guardrails]
+    mcp:
+      pi: []
+
+# Latest and native effort recipes. Speed suffixes are derived, never separate ids.
+families:
+  glm:
+    vendor: glm
+    # 23.11.2026: семейство следует за 5.4 через OC2; в pi glm-5.4 нет, поэтому рецепт pi
+    # закреплён литералом glm-5.3 (без {latest}); legacy {glm-flash} не тронут.
+    latest: glm-5.4
+    recipes:
+      opencode2:
+        default_model: zai-coding-plan/{latest}
+        models:
+          zai-coding-plan/{latest}:
+            efforts:
+              low: low
+              high: high
+              max: max
+            default_effort: high
+          # 23.11.2026 (возврат Codex): прежняя модель остаётся явно выбираемой — как
+          # legacy_models у pi; умолчание по-прежнему {latest} = 5.4, старые задания glm-oc
+          # на 5.3 продолжают оцениваться (связка agent/model/effort живёт в рецепте).
+          zai-coding-plan/glm-5.3:
+            efforts:
+              low: low
+              high: high
+              max: max
+            default_effort: high
+      pi:
+        default_model: glm-5.3
+        legacy_models: ['{glm-flash}']
+        models:
+          glm-5.3:
+            efforts:
+              low: low
+              high: high
+              max: max
+            default_effort: max
+          '{glm-flash}':
+            efforts:
+              low: low
+              high: high
+              max: max
+            default_effort: max
+  glm-flash:
+    vendor: glm
+    latest: glm-5.3-flash
+    recipes:
+      opencode2:
+        default_model: zai-coding-plan/{latest}
+        models:
+          zai-coding-plan/{latest}:
+            efforts:
+              low: low
+              high: high
+              max: max
+            default_effort: high
+      pi:
+        default_model: '{latest}'
+        models:
+          '{latest}':
+            efforts:
+              low: low
+              high: high
+              max: max
+            default_effort: max
+  composer:
+    vendor: composer
+    latest: composer-2.5
+    recipes:
+      cursor-agent:
+        default_model: '{latest}'
+        models:
+          '{latest}':
+            efforts: {}
+  gemini-flash:
+    vendor: gemini
+    latest: gemini-3.8-flash
+    recipes:
+      agy:
+        default_model: '{latest}'
+        models:
+          '{latest}':
+            efforts:
+              low: '{latest}-low'
+              medium: '{latest}-medium'
+              high: '{latest}-high'
+            default_effort: high
+  argon:
+    vendor: gemini
+    latest: gemini-4-argon
+    recipes:
+      agy:
+        default_model: '{latest}'
+        models:
+          '{latest}':
+            efforts:
+              low: '{latest}-low'
+              medium: '{latest}-medium'
+              high: '{latest}-high'
+            default_effort: high
+  hydrogen:
+    vendor: gemini
+    latest: gemini-4-hydrogen
+    recipes:
+      agy:
+        default_model: '{latest}'
+        models:
+          '{latest}':
+            efforts:
+              low: '{latest}-low'
+              medium: '{latest}-medium'
+              high: '{latest}-high'
+              xhigh: '{latest}-xhigh'
+            default_effort: high
+      # 16.12.2026: тот же Hydrogen через pi (google-ai-ultra), временно до 09.01.2027.
+      # Уровни pi — по правилу шапки roster (getSupportedThinkingLevels): берутся уровни,
+      # у которых токен провайдера совпадает с уровнем; xhigh у pi hydrogen есть.
+      pi:
+        default_model: '{latest}'
+        models:
+          '{latest}':
+            efforts:
+              low: low
+              medium: medium
+              high: high
+              xhigh: xhigh
+            default_effort: high
+  gemini-4-neon:
+    vendor: gemini
+    latest: gemini-4-neon
+    recipes:
+      agy:
+        default_model: '{latest}'
+        models:
+          '{latest}':
+            efforts:
+              low: '{latest}-low'
+              medium: '{latest}-medium'
+              high: '{latest}-high'
+              xhigh: '{latest}-xhigh'
+            default_effort: high
+      # 16.12.2026: тот же Neon через pi (google-ai-ultra), временно до 09.01.2027; уровни —
+      # как у hydrogen выше (токен провайдера pi совпадает с уровнем).
+      pi:
+        default_model: '{latest}'
+        models:
+          '{latest}':
+            efforts:
+              low: low
+              medium: medium
+              high: high
+              xhigh: xhigh
+            default_effort: high
+  gemini-4-carbon:
+    vendor: gemini
+    latest: gemini-4-carbon
+    recipes:
+      agy:
+        default_model: '{latest}'
+        models:
+          '{latest}':
+            efforts:
+              low: '{latest}-low'
+              medium: '{latest}-medium'
+              high: '{latest}-high'
+            default_effort: high
+  # Orchestrator (Argon): Argon plans and reviews, Hydrogen writes code, inside one agy turn.
+  # agy docs: --effort does not apply, so the recipe takes no levels.
+  # uses: Hydrogen пишет код, Argon планирует и проверяет внутри хода — для независимости ревьюера
+  # (ADR 0002, #671) семейства оркестратора включают оба: правку orch-argon-agy не ревьюит
+  # hydrogen-agy и agy-argon (model_registry.family_of_model).
+  orch-argon:
+    vendor: gemini
+    latest: gemini-pro-orchestrator-argon
+    uses: [hydrogen, argon]
+    recipes:
+      agy:
+        default_model: '{latest}'
+        models:
+          '{latest}':
+            efforts: {}
+          gemini-pro-orchestrator-g1-pro:
+            efforts: {}
+  orch-neon:
+    vendor: gemini
+    latest: gemini-pro-orchestrator-neon
+    uses: [gemini-4-neon]
+    recipes:
+      agy:
+        default_model: '{latest}'
+        models:
+          '{latest}':
+            efforts: {}
+  orch-carbon:
+    vendor: gemini
+    latest: gemini-pro-orchestrator
+    uses: [gemini-4-carbon]
+    recipes:
+      agy:
+        default_model: '{latest}'
+        models:
+          '{latest}':
+            efforts: {}
+  luna:
+    vendor: gpt
+    latest: gpt-6-luna
+    recipes:
+      pi:
+        default_model: '{latest}'
+        models:
+          '{latest}':
+            efforts:
+              low: low
+              medium: medium
+              high: high
+              xhigh: xhigh
+              max: max
+            default_effort: low
+      opencode2:
+        default_model: openai/{latest}
+        models:
+          openai/{latest}:
+            efforts:
+              low: low
+              medium: medium
+              high: high
+              xhigh: xhigh
+              max: max
+            default_effort: low
+      # 30.11.2026 (ADR 0004): программа codex; уровень — значение -c model_reasoning_effort
+      codex:
+        default_model: '{latest}'
+        models:
+          '{latest}':
+            efforts:
+              low: low
+              medium: medium
+              high: high
+              xhigh: xhigh
+            default_effort: low
+    speeds:
+    - fast
+    paid_runtimes:
+    - pi
+  terra:
+    vendor: gpt
+    latest: gpt-6.1-terra
+    recipes:
+      pi:
+        default_model: '{latest}'
+        models:
+          '{latest}':
+            efforts:
+              low: low
+              medium: medium
+              high: high
+              xhigh: xhigh
+              max: max
+            default_effort: low
+            implementation_default_effort: medium
+          gpt-5.6-terra:
+            efforts:
+              low: low
+              medium: medium
+              high: high
+              xhigh: xhigh
+              max: max
+            default_effort: low
+            implementation_default_effort: medium
+      opencode2:
+        default_model: openai/{latest}
+        models:
+          openai/{latest}:
+            efforts:
+              low: low
+              medium: medium
+              high: high
+              xhigh: xhigh
+              max: max
+            default_effort: low
+            implementation_default_effort: medium
+      # 30.11.2026 (ADR 0004): программа codex; уровень — значение -c model_reasoning_effort.
+      # gpt-5.6-terra заявлен только для pi — в рецепте codex его нет.
+      codex:
+        default_model: '{latest}'
+        models:
+          '{latest}':
+            efforts:
+              low: low
+              medium: medium
+              high: high
+              xhigh: xhigh
+            default_effort: low
+    speeds:
+    - fast
+  ds-flash-free:
+    vendor: deepseek
+    latest: opencode/deepseek-v4.1-flash-free
+    recipes:
+      opencode2:
+        default_model: '{latest}'
+        models:
+          '{latest}':
+            efforts:
+              low: low
+              high: high
+              max: max
+            default_effort: high
+  ds-flash:
+    vendor: deepseek
+    latest: deepseek-flash
+    recipes:
+      pi:
+        default_model: '{latest}'
+        models:
+          '{latest}':
+            efforts:
+              low: low
+              high: high
+              max: max
+            default_effort: low
+  opus:
+    vendor: claude
+    latest: claude-opus-5-5
+    recipes:
+      agy:
+        default_model: '{latest}'
+        models:
+          '{latest}':
+            efforts:
+              low: '{latest}-low'
+              medium: '{latest}-medium'
+              high: '{latest}-high'
+            default_effort: high
+      cursor-agent:
+        default_model: '{latest}'
+        models:
+          '{latest}':
+            efforts:
+              low: '{latest}-low'
+              medium: '{latest}-medium'
+              high: '{latest}-high'
+              xhigh: '{latest}-xhigh'
+              max: '{latest}-max'
+            default_effort: medium
+      # Claude JSON does not prove the applied effort.
+      claude:
+        default_model: '{latest}'
+        models:
+          '{latest}':
+            efforts: {}
+  sonnet:
+    vendor: claude
+    latest: claude-sonnet-5-5
+    recipes:
+      agy:
+        default_model: '{latest}'
+        models:
+          '{latest}':
+            efforts:
+              low: '{latest}-low'
+              medium: '{latest}-medium'
+              high: '{latest}-high'
+            default_effort: high
+      cursor-agent:
+        default_model: '{latest}'
+        models:
+          '{latest}':
+            efforts:
+              low: '{latest}-low'
+              medium: '{latest}-medium'
+              high: '{latest}-high'
+              xhigh: '{latest}-xhigh'
+              max: '{latest}-max'
+            default_effort: medium
+      claude:
+        default_model: '{latest}'
+        models:
+          '{latest}':
+            efforts: {}
+  haiku:
+    vendor: claude
+    latest: claude-haiku-5-5-thinking
+    recipes:
+      cursor-agent:
+        default_model: haiku-5.5-thinking
+        models:
+          haiku-5.5-nothink:
+            efforts:
+              low: claude-haiku-5-5-low
+              medium: claude-haiku-5-5-medium
+              high: claude-haiku-5-5-high
+              xhigh: claude-haiku-5-5-xhigh
+              max: claude-haiku-5-5-max
+            default_effort: medium
+          haiku-5.5-thinking:
+            efforts:
+              low: '{latest}-low'
+              medium: '{latest}-medium'
+              high: '{latest}-high'
+              xhigh: '{latest}-xhigh'
+              max: '{latest}-max'
+            default_effort: medium
+            id: '{latest}'
+      # id Claude Code: {latest} семейства — имя каталога cursor (thinking), для программы claude
+      # заявлен отдельный id (как claude-opus-5-5 и claude-sonnet-5-5)
+      claude:
+        default_model: claude-haiku-5-5
+        models:
+          claude-haiku-5-5:
+            efforts: {}
+  grok:
+    vendor: grok
+    latest: grok-4.7
+    recipes:
+      cursor-agent:
+        default_model: '{latest}'
+        models:
+          '{latest}':
+            efforts:
+              low: '{latest}-low'
+              medium: '{latest}-medium'
+              high: '{latest}-high'
+              xhigh: '{latest}-xhigh'
+            default_effort: high
+  sol:
+    vendor: gpt
+    latest: gpt-6.2-sol
+    recipes:
+      pi:
+        default_model: '{latest}'
+        models:
+          '{latest}':
+            efforts:
+              low: low
+              medium: medium
+              high: high
+              xhigh: xhigh
+              max: max
+            default_effort: low
+          gpt-6.1-sol:   # прежний id: совместимый явный ключ (как gpt-5.6-terra в terra)
+            efforts:
+              low: low
+              medium: medium
+              high: high
+              xhigh: xhigh
+              max: max
+            default_effort: low
+      opencode2:
+        default_model: openai/{latest}
+        models:
+          openai/{latest}:
+            efforts:
+              low: low
+              medium: medium
+              high: high
+              xhigh: xhigh
+              max: max
+            default_effort: low
+          openai/gpt-6.1-sol:
+            efforts:
+              low: low
+              medium: medium
+              high: high
+              xhigh: xhigh
+              max: max
+            default_effort: low
+      # 30.11.2026 (ADR 0004): программа codex; уровень — значение -c model_reasoning_effort.
+      # api остаётся платным маршрутом (paid_runtimes семьи): hw-run его не запускает.
+      codex:
+        default_model: '{latest}'
+        models:
+          '{latest}':
+            efforts:
+              low: low
+              medium: medium
+              high: high
+              xhigh: xhigh
+            default_effort: medium
+          gpt-6.1-sol:
+            efforts:
+              low: low
+              medium: medium
+              high: high
+              xhigh: xhigh
+            default_effort: medium
+    speeds:
+    - fast
+    - ultrafast
+  astra:
+    vendor: gpt
+    latest: gpt-6.2-astra
+    recipes:
+      pi:
+        default_model: '{latest}'
+        models:
+          '{latest}':
+            efforts:
+              low: low
+              medium: medium
+              high: high
+              xhigh: xhigh
+              max: max
+            default_effort: low
+          gpt-6-astra:
+            efforts:
+              low: low
+              medium: medium
+              high: high
+              xhigh: xhigh
+              max: max
+            default_effort: low
+      opencode2:
+        default_model: openai/{latest}
+        models:
+          openai/{latest}:
+            efforts:
+              low: low
+              medium: medium
+              high: high
+              xhigh: xhigh
+              max: max
+            default_effort: low
+          openai/gpt-6-astra:
+            efforts:
+              low: low
+              medium: medium
+              high: high
+              xhigh: xhigh
+              max: max
+            default_effort: low
+      # 30.11.2026 (ADR 0004): программа codex; уровень — значение -c model_reasoning_effort
+      codex:
+        default_model: '{latest}'
+        models:
+          '{latest}':
+            efforts:
+              low: low
+              medium: medium
+              high: high
+              xhigh: xhigh
+            default_effort: medium
+          gpt-6-astra:
+            efforts:
+              low: low
+              medium: medium
+              high: high
+              xhigh: xhigh
+            default_effort: medium
+    speeds:
+    - fast
+    - ultrafast
+  auto:
+    vendor: auto
+    latest: auto
+    recipes:
+      cursor-agent:
+        default_model: '{latest}'
+        models:
+          '{latest}':
+            efforts: {}
