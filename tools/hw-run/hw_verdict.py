@@ -106,6 +106,20 @@ VERDICT_WORD_RE = re.compile(r"вердикт|verdict", re.IGNORECASE)
 # не ASCII-имя файла; точка конца предложения после имени («см. night_verdict.py.») допустима.
 FILE_TOKEN_RE = re.compile(r"(?<![\w./-])[A-Za-z0-9_./-]*[A-Za-z0-9_-]\.[a-z0-9]{1,5}(?![\w/-]|\.[\w./-])")
 
+# Имена своих модулей, юнитов и функций со словом verdict — тоже не второй заголовок (#890, #915).
+# Закрытый список: по виду имени «final-verdict» от имени кода не отличить (три возврата #1100).
+# Новое имя добавляется сюда. Действует только в ответе с принимающим заголовком: ВОЗВРАТ из-за
+# имени в заметке не понижается.
+CODE_NAMES = ("hw-night-verdict", "night_verdict", "hw_verdict", "verdict_screen", "verdict_replay",
+              "choose_reviewer_verdict", "claim_verdict", "format_verdict", "parse_verdict", "policy_verdict",
+              "read_verdict", "reconcile_verdicts", "record_review_verdict", "screen_verdict", "text_verdict",
+              "verdict_evidence_question", "verdict_key", "verdict_of", "verdict_word", "_answer_verdict",
+              "_has_verdict", "_json_verdict", "_parse_verdict", "_review_verdicts", "_round_verdict")
+# Рядом с именем — только край строки, пробел или знак из перечня: всякий другой знак Юникода (в том
+# числе комбинируемый) может быть частью чужого имени.
+CODE_NAME_RE = re.compile(r"""(?:^|(?<=[\s`"'«(\[./]))(?:""" + "|".join(CODE_NAMES)
+                          + r""")(?=[\s`"'»()\],;:!?./]|$)(?![\w.]{0,9}\.\.)""")
+
 
 class VerdictError(RuntimeError):
     """Ответ не разбирается в вердикт: сбой модели или чужой текст, а не решение ревьюера."""
@@ -354,16 +368,15 @@ def review_last_message(last: str, earlier: list) -> str | None:
     return last
 
 
-def _poisoned(text: str) -> bool:
-    text = COMPOUND_RE.sub("", text)
-    for match in POISON_RE.finditer(text):
-        if not VERDICT_WORD_RE.fullmatch(match.group()):
-            return True
-        token = next((t for t in FILE_TOKEN_RE.finditer(text)
-                      if t.start() <= match.start() and match.end() <= t.end()), None)
-        if token is None:
-            return True
-    return False
+def _without_verdict_word(match: re.Match) -> str:
+    return VERDICT_WORD_RE.sub("x", match.group())
+
+
+def _poisoned(text: str, accepting: bool = False) -> bool:
+    if accepting:  # по исходному тексту: вычеркнутое non-blocking не должно склеить имя из списка
+        text = CODE_NAME_RE.sub(_without_verdict_word, text)
+    text = FILE_TOKEN_RE.sub(_without_verdict_word, COMPOUND_RE.sub("", text))
+    return POISON_RE.search(text) is not None
 
 
 def _starts_new(text: str) -> bool:
@@ -397,7 +410,7 @@ def _grammar(lines: list[str]) -> tuple[int | None, str | None]:
         if ITEM_RE.match(line.rstrip("\n")):  # пункт только с начала строки
             opened = True
         elif not (opened and CONT_INDENT_RE.match(line) and not CONT_FORBIDDEN_START_RE.match(text)
-                  and not _poisoned(text)):
+                  and not _poisoned(text, head.group(1) in ACCEPTING)):
             return no, None
     return None, sha.group(2) or sha.group(3)
 
@@ -426,18 +439,18 @@ def _items(rows: list[tuple[str, bool]]) -> list[list[str]]:
     return items
 
 
-def _severity(item: list[str]) -> str:
+def _severity(item: list[str], accepting: bool = False) -> str:
     """Заметка — пункт, первая строка которого в грамматике заметки и ни в одной строке которого
     нет яда; всякий другой пункт — блокирующая находка (нераспознанное принятием не становится)."""
-    if NOTE_ITEM_RE.match(item[0]) and not any(_poisoned(line) for line in item):
+    if NOTE_ITEM_RE.match(item[0]) and not any(_poisoned(line, accepting) for line in item):
         return "note"
     return "blocking"
 
 
-def _text_findings(rows: list[tuple[str, bool]]) -> list[dict]:
+def _text_findings(rows: list[tuple[str, bool]], accepting: bool) -> list[dict]:
     """Находки текста — все пункты вне закрытых блоков кода:
     {severity: blocking|note, text: первая строка пункта}."""
-    return [{"severity": _severity(item), "text": item[0]} for item in _items(rows)]
+    return [{"severity": _severity(item, accepting), "text": item[0]} for item in _items(rows)]
 
 
 def _text_form(raw: str, sha: str | None, strict: bool) -> dict | None:
@@ -455,7 +468,7 @@ def _text_form(raw: str, sha: str | None, strict: bool) -> dict | None:
         return _rejected(sha, problem)
     if word is None:
         return None
-    findings = _text_findings(rows)
+    findings = _text_findings(rows, word in ACCEPTING)
     blocking = [f for f in findings if f["severity"] == "blocking"]
     notes = [f for f in findings if f["severity"] == "note"]
     bad, given = _grammar(raw.splitlines())

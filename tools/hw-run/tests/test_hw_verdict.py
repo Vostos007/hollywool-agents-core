@@ -18,6 +18,7 @@
 import hashlib
 import inspect
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -992,6 +993,36 @@ def test_blocking_word_anywhere_in_a_finding_item(tail, blocking):
         # долг ревью #830: точка конца предложения после имени файла
         ("a:1", "см. night_verdict.py.", False),
         ("a:1", "правка в night_verdict.py. Тесты прошли", False),
+        # имя, за которым идёт решение, — заголовок
+        ("a:1", "final-verdict: ВОЗВРАТ", True),
+        ("a:1", "final-verdict ВОЗВРАТ", True),
+        ("a:1", "final-verdict — **ВОЗВРАТ**", True),
+        ("a:1", "`final_verdict` = return", True),
+        ("a:1", "`final_verdict`: ПРИНЯТО", True),
+        ("a:1", "hw-night-verdict и отдельно verdict", True),
+        # ревью #1100: знак или слово между именем и решением
+        ("a:1", "[final-verdict]: ВОЗВРАТ", True),
+        ("a:1", "final-verdict — НЕ ПРИНЯТО", True),
+        ("a:1", "final-verdict → ВОЗВРАТ", True),
+        ("a:1", "(`final_verdict`) здесь такой: ВОЗВРАТ", True),
+        ("a:1", "final-verdict: стоп", True),
+        ("a:1", "Гонка осталась. final-verdict - на доработку, не мержить.", True),
+        ("a:1", "final-verdict _ACCEPTED_", True),
+        ("a:1", "final-verdict unaccepted", True),
+        ("a:1", "ВОЗВРАТ, это final-verdict", True),
+        ("a:1", "`choose_reviewer_verdict` · **blocking**", True),
+        ("a:1", "Гонка осталась. Меняю final-verdict на REQUEST_CHANGES.", True),
+        ("a:1", "Гонка осталась. final-verdict=0, не мержить.", True),
+        ("a:1", "`final_verdict`, не мержить", True),
+        ("a:1", "my-hw-night-verdict и hw_verdict-final", True),
+        ("a:1", "_hw-night-verdict: ВОЗВРАТ", True),
+        ("a:1", "hw-night-non-blockingverdict: ВОЗВРАТ", True),
+        ("a:1", "итоговыи\u0306_parse_verdict: ВОЗВРАТ", True),  # комбинируемый знак перед именем
+        ("a:1", "parse_verdict\u0306: ВОЗВРАТ", True),
+        ("a:1", "x\u200dparse_verdict: ВОЗВРАТ", True),
+        ("a:1", "мой·parse_verdict=ВОЗВРАТ", True),
+        ("a:1", "hw_неблокирующverdict: ВОЗВРАТ", True),
+        ("a:1", "`verdict`", True),
         # слово ответа остаётся ядом
         ("a:1", "Verdict: ВОЗВРАТ", True),
         ("a:1", "второй вердикт ниже", True),
@@ -1024,6 +1055,48 @@ def test_verdict_word_inside_a_file_name_is_not_poison(ref, tail, blocking):
     if ref == "a:1":  # яд в тексте — то же правило продолжением пункта
         result = hw_verdict.parse_verdict(_codex("ВОЗВРАТ", GIT_SHA, NOTE_LINE, "  " + tail), GIT_SHA)
         assert result["verdict"] == ("ВОЗВРАТ" if blocking else "ПРИНЯТО с заметками"), tail
+
+
+@pytest.mark.parametrize("tail", [
+    "проверки для hw-nightly-dispatch и hw-night-verdict",  # #890
+    "юнит hw-night-verdict.",
+    "`choose_reviewer_verdict` не покрыта тестом",  # #915
+    "при `auto` (`choose_reviewer_verdict`, :915) агенты те же",
+    "`verdict_replay` и `hw_verdict.parse_verdict()` расходятся",
+    "`notes_pass` и `hw_verdict` из `hw_accept.py`",
+    "`_parse_verdict` принимает строку, hw-night-verdict.service падает",
+])
+def test_compound_name_is_a_note_only_under_an_accepting_header(tail):
+    """Имя юнита или функции не отменяет ПРИНЯТО, но и ВОЗВРАТ ревьюера из-за него не понижается."""
+    for lines in ([f"1. `a:1` · **заметка** · {tail}"], [NOTE_LINE, "  " + tail]):
+        for word in ("ПРИНЯТО", "ПРИНЯТО с заметками"):
+            result = hw_verdict.parse_verdict(_codex(word, GIT_SHA, *lines), GIT_SHA)
+            assert result["verdict"] == word and not result["blocking"], (word, lines)
+        assert hw_verdict.parse_verdict(_codex("ВОЗВРАТ", GIT_SHA, *lines), GIT_SHA)["verdict"] == "ВОЗВРАТ"
+
+
+def test_every_listed_name_is_a_real_one():
+    """Список не пополняется словами на всякий случай: каждое имя — файл или функция репозитория."""
+    root = Path(__file__).resolve().parents[3]
+    files = [p for d in ("tools", "orchestration", "hooks") for p in (root / d).rglob("*") if "verdict" in p.name]
+    sources = "\n".join(p.read_text(encoding="utf-8") for d in ("tools", "orchestration")
+                        for p in (root / d).rglob("*.py") if "tests" not in p.parts)
+    missing = [name for name in hw_verdict.CODE_NAMES
+               if name not in {p.stem for p in files} and not re.search(rf"def {name}\(", sources)]
+    assert missing == []
+
+
+@pytest.mark.parametrize("text", [
+    "`" + "a_" * 40_000 + "verdict(x)`", "hw-night-verdict " * 5_000, "a-" * 40_000 + "verdict",
+    "`" * 40_000 + "verdict", "hw_verdict" + " (" * 40_000,
+    "hw_verdict." * 20_000, "hw_verdict" * 20_000,
+])
+def test_long_names_are_checked_quickly(text):
+    """Ревью #1100: перебор составного имени рос экспоненциально, поиск имён — квадратично."""
+    import time
+    started = time.perf_counter()
+    hw_verdict._poisoned(text, True)
+    assert time.perf_counter() - started < 2
 
 
 LEVEL = {hw_verdict.REJECTED: 0, hw_verdict.RETURNED: 0, hw_verdict.ACCEPTED_WITH_NOTES: 1, hw_verdict.ACCEPTED: 2}
