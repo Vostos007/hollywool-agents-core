@@ -11,12 +11,14 @@ not deliberate forgery by the same local user who can write every artifact.
 Day window [07:00, 23:00) Europe/Paris: a third round for a branch with two ВОЗВРАТ receipts
 refuses before the reviewer (exit code 2); every ВОЗВРАТ receipt also leaves a mark in the
 canonical ~/.local/state/hw-review/<repo>/returns (the account's home from pwd, never the
-HOME variable), written only after the receipt itself is published, and the day count reads
+HOME variable), written just before the receipt and withdrawn if that write fails; the day count reads
 only those marks (a substituted --state hides nothing); a missing origin/main refuses the
 same way, and so does a shallow checkout. The day limit guards against an accidental third
 round in the ordinary flow; a deliberate bypass (another clone under a different directory
 name, deleted marks) is out of scope like forged receipts above. While a review runs, the checkout's git directory carries hw-review.lock held by
-an exclusive flock on an open file until the review ends or the process dies (#866).
+an exclusive flock on an open file until the review ends or the process dies (#866). The
+command reviews a separate detached checkout of the exact commit and removes it afterwards,
+so work in the author's checkout does not spoil a running review (#877).
 Run `hw-review --help` for arguments and pre-Wave-C compatibility.
 """
 
@@ -178,10 +180,11 @@ def receipt_path(state_dir: Path, repo: Path, sha: str) -> Path:
     return Path(state_dir) / repo_name(repo) / f"{sha}.json"
 
 
-def evidence_path(receipt_file: Path) -> Path:
-    """The private source evidence of a receipt: the exact CLI stream, beside it and derived
-    from the same deterministic path, so hw-merge finds it from any cwd (review712-r2)."""
-    return Path(receipt_file).with_suffix(".stream.jsonl")
+def evidence_path(receipt_file: Path, digest: str | None = None) -> Path:
+    """The private source evidence of a receipt: the exact CLI stream, beside it and derived from
+    the receipt path and the stream hash, so hw-merge finds it from any cwd (review712-r2).
+    Without a digest — the one shared name per commit that receipts before #880 used."""
+    return Path(receipt_file).with_suffix(f".{digest}.stream.jsonl" if digest else ".stream.jsonl")
 
 
 # --- дневной предел кругей и замок рабочей копии (#866) --------------------------------------------
@@ -253,8 +256,8 @@ def return_mark_path(repo: Path, sha: str) -> Path:
 
 
 def write_return_mark(repo: Path, sha: str) -> Path:
-    """Отметка дневного счёта возвратов: пишется при каждой квитанции ВОЗВРАТ после
-    успешной записи самой квитанции — упавшая публикация счёт не увеличивает, и подмена
+    """Отметка дневного счёта возвратов: пишется непосредственно перед каждой квитанцией
+    ВОЗВРАТ (_publish_receipt снимает её, если запись квитанции упала), и подмена
     --state счёт не обнуляет и не прячет (#869, круг 2; круг 3, заметка 6)."""
     folder = return_mark_path(repo, sha)
     folder.mkdir(parents=True, exist_ok=True)
@@ -418,14 +421,14 @@ def _git(repo: Path, *args: str) -> str:
 
 
 def check_unsafe_git_filters(repo: Path) -> list[str]:
-    """Check whether any external clean or process filter is configured in Git.
-    `git status` would otherwise execute the filter command when stat data changes,
-    outside the allowed read-only tools and outside the monitored stream (review712-r2).
+    """Check whether any external clean, smudge or process filter is configured in Git.
+    `git status` (clean) and `git worktree add` (smudge) would otherwise execute the filter
+    command outside the allowed read-only tools and outside the monitored stream (review712-r2).
     `--name-only` keeps arbitrary configured values out of the reason. Exit code 1 with no
     output is git's "no matching key"; any other failure means the config could not be read,
     so the filters are unknown and the launch is refused (fail closed)."""
     proc = subprocess.run(_git_argv("config", "--name-only", "--get-regexp",
-                                    r"^filter\..*\.(clean|process)$"),
+                                    r"^filter\..*\.(clean|smudge|process)$"),
                           cwd=repo, capture_output=True, text=True)
     if proc.returncode == 1 and not proc.stdout.strip():
         return []  # no matching filter configured
@@ -435,7 +438,7 @@ def check_unsafe_git_filters(repo: Path) -> list[str]:
     configured = sorted({line.strip() for line in proc.stdout.splitlines() if line.strip()})
     if not configured:
         return []
-    return [f"настроен внешний clean/process фильтр ({', '.join(configured)}): запуск отклонён до проверки чистоты"]
+    return [f"настроен внешний clean/smudge/process фильтр ({', '.join(configured)}): запуск отклонён до проверки чистоты"]
 
 
 def _tree_entries(repo: Path, head: str) -> list[tuple[str, str, str, str]]:
@@ -1417,31 +1420,18 @@ def run_claude_review(repo: Path, *, runner, state_dir: Path, head: str, text: s
         if problem:
             return None, [f"receipt not written: {problem}"]
         receipt_file = receipt_path(state_dir, repo, head)
-        stream_file = evidence_path(receipt_file)
-        stream_bytes = out.encode("utf-8")
-        try:
-            preimage = stream_file.read_bytes() if stream_file.is_file() else None
-        except OSError as exc:
-            return None, [f"receipt not written: existing evidence cannot be read: {exc}"]
+        stream_file = evidence_path(receipt_file, facts["stream_sha256"])
         try:
             # Evidence before the receipt: a receipt that names stream_sha256 never exists
-            # without the bytes it names. Read back the published bytes before writing it.
-            write_evidence(stream_file, stream_bytes)
+            # without the bytes it names. The file is named by its content, so it never replaces
+            # the evidence of another review of this commit; a failed publication leaves an
+            # unreferenced file and nothing to restore (#880).
+            write_evidence(stream_file, out.encode("utf-8"))
             if hashlib.sha256(stream_file.read_bytes()).hexdigest() != facts["stream_sha256"]:
                 raise OSError("published evidence does not hash to stream_sha256")
             _publish_receipt(repo, receipt_file, receipt)
-        except BaseException as exc:
-            # Restore the preimage only when the bytes on disk are still ours: a concurrent
-            # reviewer that already published its own evidence keeps its complete pair.
-            with contextlib.suppress(OSError):
-                if stream_file.is_file() and stream_file.read_bytes() == stream_bytes:
-                    if preimage is None:
-                        stream_file.unlink()
-                    else:
-                        write_evidence(stream_file, preimage)
-            if isinstance(exc, OSError):
-                return None, [f"receipt not written: evidence publication failed: {exc}"]
-            raise
+        except OSError as exc:
+            return None, [f"receipt not written: evidence publication failed: {exc}"]
         return receipt, []
 
 
@@ -1593,21 +1583,19 @@ def write_receipt(path: Path, receipt: dict) -> Path:
 
 
 def _publish_receipt(repo: Path, path: Path, receipt: dict) -> Path:
-    """Квитанция публикуется раньше отметки дневного счёта: при вердикте ВОЗВРАТ отметка
-    в канонической папке пишется после успешной записи квитанции — упавшая публикация
-    дневной счёт не увеличивает (#869, круг 3, заметка 6). Неудача записи отметки
-    откатывает только что записанную квитанцию: квитанция существует только вместе
-    с отметкой, и сделать каноническую папку недоступной, чтобы обнулить счёт, так
-    нельзя (#869, круг 2)."""
-    published = write_receipt(path, receipt)
-    if receipt.get("verdict") == "return":
-        try:
-            write_return_mark(repo, receipt["sha"])
-        except BaseException:
+    """Отметка дневного счёта пишется раньше квитанции ВОЗВРАТ: пока отметки нет, прежняя
+    квитанция этого коммита не тронута, а новой не бывает без отметки (#880). Упавшая
+    публикация снимает свою отметку (#869, круг 3, заметка 6). Прерывание (Ctrl+C) или смерть
+    процесса отметку не снимает: квитанция уже могла выйти, поэтому счёт бывает завышен на
+    один, но не занижен."""
+    mark = write_return_mark(repo, receipt["sha"]) if receipt.get("verdict") == "return" else None
+    try:
+        return write_receipt(path, receipt)
+    except Exception:
+        if mark is not None:
             with contextlib.suppress(OSError):
-                Path(path).unlink()
-            raise
-    return published
+                mark.unlink()
+        raise
 
 
 def write_evidence(path: Path, data: bytes) -> Path:
@@ -1813,7 +1801,12 @@ def _stream_evidence_problem(receipt: dict, *, state_dir: Path, repo: Path) -> s
     sha = receipt.get("sha")
     if not isinstance(sha, str):
         return "sha: not a string"
-    path = evidence_path(receipt_path(state_dir, repo, sha))
+    digest = reviewer.get("stream_sha256")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        return "reviewer.stream_sha256: not a sha256"
+    path = evidence_path(receipt_path(state_dir, repo, sha), digest)
+    if not path.exists():  # квитанции до #880: одно имя потока на коммит
+        path = evidence_path(receipt_path(state_dir, repo, sha))
     try:
         data = _read_regular(path)
     except OSError:
@@ -2973,6 +2966,88 @@ def _real_runner(argv, cwd, stdin, job):
     return _runtime_call(["codex", str(job), *argv], cwd, stdin)
 
 
+CHECKOUT_PREFIX = ".hw-review-"
+
+
+def _drop_checkout(repo: Path, path: Path, head: str) -> None:
+    """Удаляет копию этого ревью, если в ней никто не начал работу: нет флагов индекса, скрывающих
+    правки от git status, нет ни одного лишнего файла (и игнорируемого: `git worktree remove` его
+    не замечает), копия не занята другим hw-review и стоит без ветки на том же коммите.
+    Закреплённую git не удаляет сам. Чужие и старые копии не трогаются никогда."""
+    lock, busy = acquire_worktree_lock(path, head)
+    if busy:
+        return
+    try:
+        if (not index_flag_entries(path)
+                and not _git(path, "status", "--porcelain", "--ignored", "--untracked-files=all",
+                             "--ignore-submodules=all")
+                and _git(path, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
+                and _git(path, "rev-parse", "HEAD") == head):
+            subprocess.run(_git_argv("worktree", "remove", str(path)), cwd=repo, capture_output=True)
+    finally:
+        lock.close()
+
+
+def _leftover_checkouts(repo: Path, own: Path) -> list[Path]:
+    """Копии ревью этого репозитория, которые никто не уберёт: своя, если её пришлось оставить, и
+    копии убитых запусков. Только для напоминания: здесь ничего не удаляется."""
+    left = []
+    for line in _git(repo, "worktree", "list", "--porcelain").splitlines():
+        path = Path(line.removeprefix("worktree "))
+        pid = re.match(re.escape(CHECKOUT_PREFIX) + r"(\d+)-", path.name)
+        if not line.startswith("worktree ") or not pid or not path.exists():
+            continue
+        try:
+            os.kill(int(pid.group(1)), 0)
+            alive = True
+        except (ProcessLookupError, OverflowError):
+            alive = False
+        except OSError:  # чужой живой процесс
+            alive = True
+        if path == own or not alive:
+            left.append(path)
+    return left
+
+
+@contextlib.contextmanager
+def review_checkout(repo: Path, head: str):
+    """Отдельная рабочая копия ровно на <head> рядом с основной копией репозитория, на время
+    одного ревью (#877): коммит, переключение ветки или правка в копии автора ревью не
+    срывают. Хуки git при создании не запускаются."""
+    path = Path(git_common_dir(repo)).parent.parent / f"{CHECKOUT_PREFIX}{os.getpid()}-{head}-{uuid.uuid4().hex[:8]}"
+    # Неудачное создание git убирает за собой сам.
+    _git(repo, "-c", "core.hooksPath=/dev/null", "worktree", "add", "--quiet", "--detach", str(path), head)
+    try:
+        yield path
+    finally:
+        with contextlib.suppress(OSError, ReviewError):  # неудачная уборка не меняет итог ревью
+            _drop_checkout(repo, path, head)
+        with contextlib.suppress(OSError, ReviewError):
+            for left in _leftover_checkouts(repo, path):
+                print(f"осталась временная копия ревью, место на диске занято: {left}\n"
+                      f"  если работа в ней не нужна: git -C {repo} worktree remove {left}", file=sys.stderr)
+
+
+def run_isolated_review(repo: Path, brief: Path, **options) -> tuple[dict | None, list[str]]:
+    """run_review на отдельной копии точного коммита. Проверки копии автора (чистота, замок
+    от второго hw-review) остаются: незакоммиченная правка — отказ, а не ревью без неё."""
+    local = repo_local_git_env()
+    for key in [k for k in os.environ if _is_repo_local_git_var(k, local)]:
+        del os.environ[key]
+    repo = Path(repo).resolve()
+    head, _, _, reasons = preconditions(repo, Path(brief))
+    if reasons:
+        return None, reasons
+    lock, problem = acquire_worktree_lock(repo, head)
+    if problem:
+        return None, [problem]
+    try:
+        with review_checkout(repo, head) as checkout:
+            return run_review(checkout, brief, **options)
+    finally:
+        lock.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="независимое read-only ревью с квитанцией для точного SHA")
     parser.add_argument("--repo", required=True, type=Path)
@@ -2991,10 +3066,10 @@ def main(argv: list[str] | None = None) -> int:
     state = args.state or default_state_dir()
     try:
         runner = _claude_real_runner if args.reviewer == CLAUDE_REVIEWER else _real_runner
-        receipt, reasons = run_review(args.repo, args.brief, runner=runner, state_dir=state,
-                                      reviewer=args.reviewer, day_override=args.day_override,
-                                      owner_request=args.owner_request,
-                                      **context_args(args))
+        receipt, reasons = run_isolated_review(args.repo, args.brief, runner=runner, state_dir=state,
+                                               reviewer=args.reviewer, day_override=args.day_override,
+                                               owner_request=args.owner_request,
+                                               **context_args(args))
     except DayGateRefusal as exc:
         print(f"квитанция не записана:\n- {exc}")
         return 2

@@ -469,14 +469,18 @@ class TestCli:
     def test_cli_runs_codex_in_checked_repo_and_saves_overlay_journal(self, world, monkeypatch):
         def fake_runtime(args, cwd, stdin):
             kind, directory, *argv = args
-            assert kind == "codex" and cwd == world.repo.resolve()
+            assert kind == "codex" and cwd != world.repo.resolve()
+            assert _head(cwd) == world.head  # отдельная копия на том же коммите (#877)
+            world.journal_cwd = str(cwd)
             world.sessions = Path(directory) / "overlay" / "0" / "upper" / "sessions"
             return world.runner(argv, cwd, stdin, Path(directory))
 
         monkeypatch.setattr(hw_review, "_runtime_call", fake_runtime)
         monkeypatch.setenv("HW_REVIEW_STATE", str(world.state))
         assert hw_review.main(["--repo", str(world.repo), "--brief", str(world.brief), "--author-family", "glm"]) == 0
-        assert world.calls[0][0][:6] == ["codex", "exec", "-s", "read-only", "-C", str(world.repo)]
+        checkout = world.calls[0][1]
+        assert world.calls[0][0][:6] == ["codex", "exec", "-s", "read-only", "-C", str(checkout)]
+        assert not checkout.exists() and str(checkout) not in world.git("worktree", "list")
         assert "ВЕРДИКТ:" in world.prompt_text and "SHA: " + world.head in world.prompt_text
         receipt = hw_review.load_receipt(hw_review.receipt_path(world.state, world.repo, world.head))
         assert not world.sessions.exists()  # no dependence on temporary Codex state
@@ -1914,11 +1918,11 @@ class TestDaytimeReturnLimit:
         world.state.chmod(0o500)  # публикация квитанции падает: папка только читается
         with pytest.raises(OSError):
             world.run()
-        assert not hw_review.return_mark_path(world.repo, world.head).exists()
+        assert list(hw_review.return_mark_path(world.repo, world.head).iterdir()) == []
 
-    def test_a_failed_mark_withdraws_the_published_receipt(self, world, monkeypatch):
+    def test_a_failed_mark_stops_the_publication_of_the_receipt(self, world, monkeypatch):
         """#869, круг 3, заметка 6: квитанция ВОЗВРАТ существует только вместе с отметкой —
-        если отметку записать не удалось, только что опубликованная квитанция снимается."""
+        если отметку записать не удалось, публикация квитанции и не начинается."""
         world.answer = f"ВЕРДИКТ: ВОЗВРАТ\nSHA: {world.head}\n{RETURN_ANSWER}\n"
 
         def fail(repo, sha):
@@ -1930,7 +1934,45 @@ class TestDaytimeReturnLimit:
                             lambda path, receipt: published.append(real_write(path, receipt)) or published[-1])
         with pytest.raises(OSError):
             world.run()
-        assert len(published) == 1 and not Path(published[0]).exists()
+        assert published == []
+
+    def test_a_failed_mark_keeps_the_previous_receipt_of_the_commit(self, world, monkeypatch):
+        """#880: повторное ревью того же коммита со сбоем отметки не портит прежнюю квитанцию."""
+        assert world.run()[0]["verdict"] == "accept"
+        path = hw_review.receipt_path(world.state, world.repo, world.head)
+        before = path.read_bytes()
+        world.answer = f"ВЕРДИКТ: ВОЗВРАТ\nSHA: {world.head}\n{RETURN_ANSWER}\n"
+
+        def fail(repo, sha):
+            raise OSError("canonical state unavailable")
+        monkeypatch.setattr(hw_review, "write_return_mark", fail)
+        with pytest.raises(OSError):
+            world.run()
+        assert path.read_bytes() == before
+
+    def test_a_failed_receipt_withdraws_only_its_own_mark(self, world, monkeypatch):
+        other = hw_review.write_return_mark(world.repo, world.head)
+        world.answer = f"ВЕРДИКТ: ВОЗВРАТ\nSHA: {world.head}\n{RETURN_ANSWER}\n"
+
+        def fail(path, receipt):
+            raise OSError("no space")
+        monkeypatch.setattr(hw_review, "write_receipt", fail)
+        with pytest.raises(OSError):
+            world.run()
+        assert list(other.parent.iterdir()) == [other]
+
+    def test_an_interrupt_after_publication_keeps_the_mark(self, world, monkeypatch):
+        """Ctrl+C сразу после публикации ВОЗВРАТ не занижает дневной счёт (ревью #1101)."""
+        world.answer = f"ВЕРДИКТ: ВОЗВРАТ\nSHA: {world.head}\n{RETURN_ANSWER}\n"
+        real = hw_review.write_receipt
+
+        def interrupted(path, receipt):
+            real(path, receipt)
+            raise KeyboardInterrupt
+        monkeypatch.setattr(hw_review, "write_receipt", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            world.run()
+        assert len(list(hw_review.return_mark_path(world.repo, world.head).iterdir())) == 1
 
     def test_no_origin_main_refuses_the_daytime_launch_with_exit_2(self, world, capsys, monkeypatch):
         """#869-2: origin/main нет — днём предел не определить: отказ до ревьюера, код 2."""
@@ -1943,6 +1985,141 @@ class TestDaytimeReturnLimit:
         assert code == 2
         assert "нет origin/main: дневной предел не определить, сделай git fetch origin" \
             in capsys.readouterr().out
+
+
+def _head(cwd):
+    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=cwd, check=True, capture_output=True,
+                          text=True).stdout.strip()
+
+
+class TestSeparateCheckout:
+    """#877: ревью идёт на отдельной копии точного коммита, а не на живой копии автора."""
+
+    @staticmethod
+    def _run(world, before=lambda cwd: None):
+        def runner(argv, cwd, stdin, job):
+            before(cwd)
+            world.journal_cwd = str(cwd)
+            return world.runner(argv, cwd, stdin, job)
+        return hw_review.run_isolated_review(world.repo, world.brief, runner=runner, state_dir=world.state,
+                                             sessions_dir=world.sessions, author_families=["glm"])
+
+    def test_author_work_during_the_review_does_not_spoil_it(self, world):
+        def author(cwd):
+            world.git("switch", "-qc", "next")
+            (world.repo / "f").write_text("2\n")
+            world.git("commit", "-qam", "next step")
+            (world.repo / "g").write_text("draft\n")
+            assert _head(cwd) == world.head and (cwd / "f").read_text() == "1\n"
+        receipt, reasons = self._run(world, author)
+        assert reasons == [] and receipt["sha"] == world.head
+        assert hw_review.receipt_evidence_problem(receipt, state_dir=world.state, repo=world.repo) is None
+        assert (world.repo / "g").read_text() == "draft\n" and _head(world.repo) != world.head
+
+    def test_the_author_checkout_must_still_be_clean(self, world):
+        (world.repo / "f").write_text("uncommitted\n")
+        receipt, reasons = self._run(world)
+        assert receipt is None and world.calls == [] and "не чиста" in reasons[0]
+
+    def test_a_change_in_the_review_checkout_is_refused(self, world):
+        """И остаётся на диске: это может быть чужая работа (ревью #1101)."""
+        kept = []
+        receipt, reasons = self._run(world, lambda cwd: kept.append(cwd) or (cwd / "f").write_text("x\n"))
+        assert receipt is None and any("чистой" in reason for reason in reasons)
+        assert (kept[0] / "f").read_text() == "x\n"
+
+    def test_a_commit_made_in_the_review_checkout_is_kept(self, world):
+        kept = []
+
+        def other(cwd):
+            kept.append(cwd)
+            world.git("-C", str(cwd), "commit", "-q", "--allow-empty", "-m", "work")
+        assert self._run(world, other)[0] is None
+        assert _head(kept[0]) != world.head
+
+    def test_a_failed_cleanup_does_not_lose_the_result(self, world, monkeypatch):
+        def broken(repo, path, head):
+            raise hw_review.ReviewError("git status")
+        monkeypatch.setattr(hw_review, "_drop_checkout", broken)
+        assert self._run(world)[0]["sha"] == world.head
+
+    def test_the_checkout_is_removed_after_a_crash(self, world):
+        def crash(cwd):
+            raise RuntimeError("boom")
+        with pytest.raises(RuntimeError):
+            self._run(world, crash)
+        assert len(world.git("worktree", "list").splitlines()) == 1
+        assert list(world.repo.parent.glob(".hw-review-*")) == []
+
+    def test_a_failed_creation_removes_nothing(self, world, monkeypatch):
+        """Занятый путь (ревью #1101): git отказывает, чужая копия остаётся."""
+        monkeypatch.setattr(hw_review.uuid, "uuid4", lambda: type("U", (), {"hex": "c" * 32}))
+        path = world.repo.parent / f".hw-review-{os.getpid()}-{world.head}-{'c' * 8}"
+        path.mkdir()
+        (path / "draft").write_text("work\n")
+        with pytest.raises(hw_review.ReviewError):
+            self._run(world)
+        assert (path / "draft").read_text() == "work\n"
+
+    def test_a_checkout_locked_during_the_review_is_kept(self, world):
+        kept = []
+        receipt, _ = self._run(world, lambda cwd: kept.append(cwd) or world.git("worktree", "lock", str(cwd)))
+        assert receipt is not None and kept[0].exists()
+
+    @pytest.mark.parametrize("case", ["edited", "hidden", "ignored", "assumed", "skipped", "busy", "branch", "moved"])
+    def test_a_checkout_somebody_works_in_is_kept(self, world, case):
+        world.git("config", "status.showUntrackedFiles", "no")
+        (world.repo / ".git" / "info").mkdir(exist_ok=True)
+        (world.repo / ".git" / "info" / "exclude").write_text("*.local\n")
+        kept, locks = [], []
+        with hw_review.review_checkout(world.repo, world.head) as path:
+            kept.append(path)
+            if case in ("assumed", "skipped"):
+                world.git("-C", str(path), "update-index",
+                          "--assume-unchanged" if case == "assumed" else "--skip-worktree", "f")
+            if case in ("edited", "assumed", "skipped"):
+                (path / "f").write_text("work\n")
+            elif case in ("hidden", "ignored"):
+                (path / ("draft" if case == "hidden" else "notes.local")).write_text("work\n")
+            elif case == "busy":
+                locks.append(hw_review.acquire_worktree_lock(path, world.head)[0])
+            elif case == "branch":
+                world.git("-C", str(path), "switch", "-qc", "kept")
+            else:
+                world.git("-C", str(path), "commit", "-q", "--allow-empty", "-m", "work")
+        for lock in locks:
+            lock.close()
+        assert kept[0].exists()
+
+    def test_checkouts_of_other_runs_are_reported_not_touched(self, world, capsys):
+        gone = subprocess.Popen(["true"])
+        gone.wait()
+        left = world.repo.parent / f".hw-review-{gone.pid}-{world.head}-{'a' * 8}"
+        world.git("worktree", "add", "-q", "--detach", str(left))
+        busy = world.repo.parent / f".hw-review-{os.getpid()}-{world.head}-{'b' * 8}"  # живой запуск
+        world.git("worktree", "add", "-q", "--detach", str(busy))
+        assert self._run(world)[1] == [] and left.exists() and busy.exists()
+        err = capsys.readouterr().err
+        assert f"worktree remove {left}" in err and str(busy) not in err
+        world.git("worktree", "remove", str(left))
+        assert self._run(world)[1] == [] and capsys.readouterr().err == ""
+
+    def test_a_broken_stderr_does_not_lose_the_result(self, world, monkeypatch):
+        """Напоминание о закреплённой копии не должно отменить опубликованную квитанцию (ревью #1101)."""
+        class Broken:
+            def write(self, text):
+                raise BrokenPipeError
+        monkeypatch.setattr(sys, "stderr", Broken())
+        receipt, reasons = self._run(world, lambda cwd: world.git("worktree", "lock", str(cwd)))
+        assert reasons == [] and receipt["sha"] == world.head
+
+    def test_checkout_does_not_run_repository_hooks(self, world):
+        hook = world.repo / ".git" / "hooks" / "post-checkout"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text(f"#!/bin/sh\ntouch {world.repo.parent}/hook-ran\n")
+        hook.chmod(0o755)
+        assert self._run(world)[1] == []
+        assert not (world.repo.parent / "hook-ran").exists()
 
 
 class TestWeakeningSignal:

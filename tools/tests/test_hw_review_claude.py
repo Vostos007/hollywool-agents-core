@@ -537,8 +537,9 @@ class TestLaunch:
         path = hw_review.receipt_path(world.state, world.repo, world.head)
         assert json.loads(path.read_text(encoding="utf-8")) == receipt
         assert stat.S_IMODE(path.stat().st_mode) == 0o600 and stat.S_IMODE(path.parent.stat().st_mode) == 0o700
-        assert set(path.parent.iterdir()) == {path, path.with_suffix(".stream.jsonl")}
-        assert path.with_suffix(".stream.jsonl").read_bytes() == world.streams[0].encode("utf-8")
+        stream = path.with_suffix(f".{reviewer['stream_sha256']}.stream.jsonl")
+        assert set(path.parent.iterdir()) == {path, stream}
+        assert stream.read_bytes() == world.streams[0].encode("utf-8")
 
     def test_a_review_that_called_a_tool_names_the_tool(self, world):
         """The real tool exchange inside the run: the receipt names the tool and stays valid."""
@@ -866,7 +867,8 @@ class TestCli:
                              "--reviewer", "claude-opus", "--author-family", "gpt"])
         assert rc == 0, capsys.readouterr().out
         receipt_file = hw_review.receipt_path(world.state, world.repo, world.head)
-        assert receipt_file.is_file() and hw_review.evidence_path(receipt_file).is_file()
+        digest = json.loads(receipt_file.read_text())["reviewer"]["stream_sha256"]
+        assert hw_review.evidence_path(receipt_file, digest).is_file()
         monkeypatch.chdir(tmp_path)
         receipt = json.loads(receipt_file.read_text(encoding="utf-8"))
         assert hw_review.receipt_evidence_problem(receipt, state_dir=world.state, repo=world.repo) is None
@@ -899,13 +901,16 @@ class TestFilterGuard:
         world.git("config", "filter.bad.clean", "cat")
         receipt, reasons = world.run()
         assert receipt is None and world.calls == []
-        assert any("настроен внешний clean/process фильтр (filter.bad.clean)" in r for r in reasons)
+        assert any("настроен внешний clean/smudge/process фильтр (filter.bad.clean)" in r for r in reasons)
 
     def test_process_filter_refuses_before_status(self, world):
+        world.git("config", "filter.bad.smudge", "cat")
+        assert any("(filter.bad.smudge)" in r for r in hw_review.check_unsafe_git_filters(world.repo))
+        world.git("config", "--unset", "filter.bad.smudge")
         world.git("config", "filter.bad.process", "cat")
         receipt, reasons = world.run()
         assert receipt is None and world.calls == []
-        assert any("настроен внешний clean/process фильтр (filter.bad.process)" in r for r in reasons)
+        assert any("настроен внешний clean/smudge/process фильтр (filter.bad.process)" in r for r in reasons)
 
     def test_no_filter_is_an_empty_answer_not_an_error(self, world):
         assert hw_review.check_unsafe_git_filters(world.repo) == []
@@ -1099,7 +1104,7 @@ class TestEvidencePublication:
         real_write_receipt = hw_review.write_receipt
 
         def checked(path, receipt):
-            stream = hw_review.evidence_path(path)
+            stream = hw_review.evidence_path(path, receipt["reviewer"]["stream_sha256"])
             assert stream.is_file()
             assert hashlib.sha256(stream.read_bytes()).hexdigest() == receipt["reviewer"]["stream_sha256"]
             return real_write_receipt(path, receipt)
@@ -1108,43 +1113,70 @@ class TestEvidencePublication:
         receipt, reasons = world.run()
         assert reasons == [] and receipt is not None
 
-    def test_a_failed_receipt_write_restores_the_previous_evidence(self, world, monkeypatch):
-        receipt_file = hw_review.receipt_path(world.state, world.repo, world.head)
-        stream_file = hw_review.evidence_path(receipt_file)
-        hw_review.write_evidence(stream_file, b"previous evidence\n")
-
+    def test_a_failed_first_publication_leaves_no_receipt(self, world, monkeypatch):
         def failing(path, receipt):
             raise OSError("disk full")
-
         monkeypatch.setattr(hw_review, "write_receipt", failing)
         receipt, reasons = world.run()
-        assert receipt is None and reasons and "evidence publication failed" in reasons[0]
-        assert stream_file.read_bytes() == b"previous evidence\n"
-        assert not receipt_file.exists()
+        assert receipt is None and "evidence publication failed" in reasons[0]
+        assert not hw_review.receipt_path(world.state, world.repo, world.head).exists()
 
-    def test_a_failed_first_publication_leaves_no_evidence_and_no_receipt(self, world, monkeypatch):
+    @pytest.mark.parametrize("error", [OSError("disk full"), KeyboardInterrupt()])
+    def test_a_failed_publication_keeps_the_previous_pair_valid(self, world, monkeypatch, error):
+        """#880: повторное ревью того же коммита со сбоем не портит прежнюю пару."""
+        first, _ = world.run()
+        receipt_file = hw_review.receipt_path(world.state, world.repo, world.head)
+        before = receipt_file.read_bytes()
+
         def failing(path, receipt):
-            raise OSError("disk full")
+            raise error
 
         monkeypatch.setattr(hw_review, "write_receipt", failing)
-        receipt, reasons = world.run()
-        assert receipt is None and reasons
-        receipt_file = hw_review.receipt_path(world.state, world.repo, world.head)
-        assert not hw_review.evidence_path(receipt_file).exists()
-        assert not receipt_file.exists()
+        if isinstance(error, OSError):
+            receipt, reasons = world.run()
+            assert receipt is None and "evidence publication failed" in reasons[0]
+        else:
+            with pytest.raises(KeyboardInterrupt):
+                world.run()
+        assert receipt_file.read_bytes() == before
+        assert hw_review.receipt_evidence_problem(first, state_dir=world.state, repo=world.repo) is None
 
-    def test_a_concurrent_evidence_writer_is_not_clobbered_by_the_rollback(self, world, monkeypatch):
-        """A second reviewer that published its own complete pair must keep it when the first
-        one fails: the rollback touches only the bytes this run wrote."""
-        receipt_file = hw_review.receipt_path(world.state, world.repo, world.head)
-        stream_file = hw_review.evidence_path(receipt_file)
-        concurrent = b"another reviewer's complete evidence\n"
+    def test_an_interrupt_after_publication_keeps_the_new_pair_valid(self, world, monkeypatch):
+        """Ревью #1101: Ctrl+C сразу после записи квитанции не лишает её доказательства."""
+        real = hw_review.write_receipt
 
-        def racing(path, receipt):
-            hw_review.write_evidence(stream_file, concurrent)
-            raise OSError("disk full")
+        def interrupted(path, receipt):
+            real(path, receipt)
+            raise KeyboardInterrupt
 
-        monkeypatch.setattr(hw_review, "write_receipt", racing)
-        receipt, reasons = world.run()
-        assert receipt is None and reasons
-        assert stream_file.read_bytes() == concurrent
+        monkeypatch.setattr(hw_review, "write_receipt", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            world.run()
+        receipt = hw_review.load_receipt(hw_review.receipt_path(world.state, world.repo, world.head))
+        assert hw_review.receipt_evidence_problem(receipt, state_dir=world.state, repo=world.repo) is None
+
+    def test_a_second_review_does_not_break_the_published_first_one(self, world, monkeypatch):
+        """hw-merge, читающий прежнюю квитанцию, пока новая ещё не записана, видит её целой."""
+        first, _ = world.run()
+        real = hw_review.write_receipt
+        seen = []
+
+        def checked(path, receipt):
+            seen.append(hw_review.receipt_evidence_problem(first, state_dir=world.state, repo=world.repo))
+            return real(path, receipt)
+
+        monkeypatch.setattr(hw_review, "write_receipt", checked)
+        assert world.run()[1] == [] and seen == [None]
+
+    def test_receipts_with_the_old_shared_stream_name_stay_valid(self, world):
+        receipt, _ = world.run()
+        path = hw_review.receipt_path(world.state, world.repo, world.head)
+        digest = receipt["reviewer"]["stream_sha256"]
+        hw_review.evidence_path(path, digest).rename(hw_review.evidence_path(path))
+        assert hw_review.receipt_evidence_problem(receipt, state_dir=world.state, repo=world.repo) is None
+
+    @pytest.mark.parametrize("digest", [None, "", "../x", "A" * 64])
+    def test_a_malformed_digest_is_refused(self, world, digest):
+        receipt, _ = world.run()
+        receipt["reviewer"]["stream_sha256"] = digest
+        assert "sha256" in hw_review.receipt_evidence_problem(receipt, state_dir=world.state, repo=world.repo)
