@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Запускатель M1-пилота: 5 пар «без / с hw-m1» на задаче аренды.
+"""Запускатель M1-пилота: 5 пар «без / с hw-m1» на задаче каталога аренд.
 
 Каждый слот: свежая копия m1_pilot/task под $TMPDIR, git-снимок, AGENTS.md (общий
 канон; у candidate — плюс абзац про предсдаточную проверку hw-m1), запуск
@@ -40,7 +40,7 @@ except ImportError:  # прямой запуск: python3 tools/hw-run/m1_pilot/
     import oracle
 
 MODEL = "claude-sonnet-5-5"
-MIN_PYTHON = (3, 12)          # sys.monitoring в oracle.py
+MIN_PYTHON = (3, 13)          # Path.iterdir читает каталог в самом вызове: мутация в oracle.py
 SEED = 20261220
 PAIRS = 5
 VARIANTS = ("baseline", "candidate")
@@ -512,7 +512,9 @@ def _create_snapshot(fixture: Path, snapshot_dir: Path) -> _Snapshot:
             lease_error = lease_skip
         else:
             lease_error = "lease.py отсутствует"
-    return _Snapshot(path=snapshot_dir, skipped=skipped, lease_error=lease_error)
+    # имена вне UTF-8 печатаемы уже здесь: skipped попадает и в причину невалидности слота
+    return _Snapshot(path=snapshot_dir, skipped=[_printable_name(item) for item in skipped],
+                     lease_error=lease_error)
 
 
 def _artifact_priority(rel: str) -> tuple[int, str]:
@@ -663,6 +665,7 @@ def collect_slot(
         author_kills = None
         kills_detail = None
         snap = None
+        scenarios = None
         snapshot_err = None
         try:
             snap = _create_snapshot(fixture, eval_path / "snapshot")
@@ -692,6 +695,7 @@ def collect_slot(
                 else:
                     functional_ok = graded["functional_ok"]
                     fault_ok = graded["fault_ok"]
+                    scenarios = graded["scenarios"]
                     oracle_version = graded["oracle_version"]
                     grade_invalid = [record.get("invalid_reason")
                                      for record in graded["scenarios"].values()
@@ -721,6 +725,7 @@ def collect_slot(
         else:
             try:
                 artifacts = snapshot_artifacts(snap.path, pre_skipped=snap.skipped)
+                artifacts["scenarios"] = scenarios  # ложный запуск отличим от исключения
                 if kills_detail is not None and isinstance(kills_detail.get("reason"), str):
                     artifacts["kills_reason"] = kills_detail["reason"][:2000]
             except Exception as exc:

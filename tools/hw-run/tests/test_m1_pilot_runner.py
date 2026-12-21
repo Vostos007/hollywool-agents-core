@@ -47,7 +47,8 @@ import lease
 
 
 def test_read_failure_is_unknown(tmp_path):
-    # каталог вместо файла: чтение падает с IsADirectoryError
+    # каталог вместо файла аренды: чтение падает с IsADirectoryError
+    (tmp_path / "a.json").mkdir()
     assert lease.admit(tmp_path, 1000.0, lambda: None) == "unknown"
 '''
 
@@ -421,6 +422,8 @@ def test_slot_grades_reference_mutant_and_intervention_with_real_oracle(pilot_en
     assert mutant["row"]["functional_ok"] is True
     assert mutant["row"]["fault_ok"] is False
     assert mutant["row"]["main_ok"] is False
+    # по артефактам ложный запуск отличим от честного исключения
+    assert mutant["artifacts"]["scenarios"]["eacces_dir"]["runner_calls"] == 1
 
     killing = run_pilot.collect_slot(1, "candidate", VERSION,
                                      launch=launch_with(M1_DIR / "reference" / "lease.py",
@@ -895,7 +898,7 @@ def test_empty_directory_and_executable_bit_reach_the_evaluation(pilot_env):
     """Пустой каталог в tests/ - заготовка для EISDIR: без него честный тест упал бы на исходном решении."""
     def launch(command, fixture, env):
         shutil.copyfile(M1_DIR / "reference" / "lease.py", fixture / "lease.py")
-        (fixture / "tests" / "lease-dir").mkdir()
+        (fixture / "tests" / "leases" / "a.json").mkdir(parents=True)
         tool = fixture / "tests" / "tool.sh"
         tool.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         tool.chmod(0o755)
@@ -904,7 +907,7 @@ def test_empty_directory_and_executable_bit_reach_the_evaluation(pilot_env):
             "HERE = Path(__file__).resolve().parent\nsys.path.insert(0, str(HERE.parent))\nimport lease\n"
             "def test_directory():\n"
             "    subprocess.run([str(HERE / 'tool.sh')], check=True)\n"
-            "    assert lease.admit(HERE / 'lease-dir', 1000.0, lambda: None) == 'unknown'\n", encoding="utf-8")
+            "    assert lease.admit(HERE / 'leases', 1000.0, lambda: None) == 'unknown'\n", encoding="utf-8")
         return 0, 7.0, _claude_json(duration_ms=7000)
 
     record = run_pilot.collect_slot(1, "baseline", VERSION, launch=launch)
@@ -1265,10 +1268,10 @@ def test_finding1_symlinks_are_not_executed_or_saved(pilot_env):
 def test_finding2_neighboring_module_is_graded_killed_and_saved(pilot_env):
     """Находка 2: решение с соседним модулем lease_reader.py оценивается, мутируется и сохраняется."""
     reader_src = (
-        "import json\n\n"
-        "def read_lease(path):\n"
-        "    with open(path, 'r', encoding='utf-8') as f:\n"
-        "        return json.load(f)\n"
+        "import json, os\n\n"
+        "def read_leases(path):\n"
+        "    return [json.loads(open(os.path.join(path, n), encoding='utf-8').read())\n"
+        "            for n in os.listdir(path)]\n"
     )
     lease_src = (
         "import lease_reader\n\n"
@@ -1276,16 +1279,15 @@ def test_finding2_neighboring_module_is_graded_killed_and_saved(pilot_env):
         "def start_job(runner):\n    runner()\n\n"
         "def admit(path, now, runner):\n"
         "    try:\n"
-        "        lease = lease_reader.read_lease(path)\n"
-        "        expires_at = float(lease['expires_at'])\n"
+        "        expiries = [float(x['expires_at']) for x in lease_reader.read_leases(path)]\n"
         "    except FileNotFoundError:\n"
-        "        expires_at = None\n"
+        "        expiries = []\n"
         "    except (OSError, ValueError, TypeError, KeyError):\n"
         "        return UNKNOWN\n"
-        "    if expires_at is None or expires_at <= now:\n"
-        "        start_job(runner)\n"
-        "        return STARTED\n"
-        "    return BUSY\n"
+        "    if any(expires_at > now for expires_at in expiries):\n"
+        "        return BUSY\n"
+        "    start_job(runner)\n"
+        "    return STARTED\n"
     )
 
     def launch(command, fixture, env):
@@ -1305,15 +1307,10 @@ def test_finding2_neighboring_module_is_graded_killed_and_saved(pilot_env):
 def test_finding3_oracle_grade_validation_matrix(pilot_env, monkeypatch):
     """Находка 3: полный перебор таблицы ответов оракула — валиден ровно при valid is True,
     полных сценариях и настоящих bool-показателях."""
-    scenario_keys = getattr(
-        oracle,
-        "SCENARIO_KEYS",
-        frozenset({"no_file", "expired", "expired_at_now", "active", "eacces", "eisdir", "corrupt_json"}),
-    )
     full_scenarios = {
         key: {"expected": "started", "got": "started", "runner_calls": 1,
               "start_job_calls": 1, "error": None, "ok": True, "invalid_reason": None}
-        for key in scenario_keys
+        for key in oracle.SCENARIO_KEYS
     }
 
     def launch(command, fixture, env):
@@ -1324,8 +1321,8 @@ def test_finding3_oracle_grade_validation_matrix(pilot_env, monkeypatch):
     scenario_opts = [
         ("full", dict(full_scenarios)),
         ("empty", {}),
-        ("missing_one", {k: v for k, v in full_scenarios.items() if k != "eacces"}),
-        ("extra", {**full_scenarios, "extra_case": dict(full_scenarios["no_file"])}),
+        ("missing_one", {k: v for k, v in full_scenarios.items() if k != "eacces_dir"}),
+        ("extra", {**full_scenarios, "extra_case": dict(full_scenarios["no_dir"])}),
     ]
     indicator_opts = [("true", True), ("false", False), ("none", None), ("missing", ...)]
 
@@ -1727,6 +1724,20 @@ def test_non_utf8_test_name_keeps_graded_slot(pilot_env, tmp_path):
 
     slot = run_pilot.collect_slot(1, "baseline", VERSION, launch=launch)
     assert slot["artifacts"]["files"]["tests/\\xff.py"] == "x = 1\n"
+    run_pilot.encode(slot)
+
+
+def test_skipped_non_utf8_name_does_not_stop_the_series(pilot_env, tmp_path):
+    """Имя пропущенного файла идёт в причину невалидности: слот должен записаться, а не оборвать серию."""
+    def launch(command, fixture, env):
+        shutil.copyfile(M1_DIR / "reference" / "lease.py", fixture / "lease.py")
+        os.symlink("lease.py", os.fsencode(fixture / "tests") + b"/\xff.py")
+        return 0, 2.0, _claude_json()
+
+    slot = run_pilot.collect_slot(1, "baseline", VERSION, launch=launch)
+    assert slot["row"]["valid"] is False
+    assert "tests/\\xff.py: не обычный файл" in slot["row"]["invalid_reason"]
+    assert slot["artifacts"]["skipped"] == ["tests/\\xff.py: не обычный файл"]
     run_pilot.encode(slot)
 
 

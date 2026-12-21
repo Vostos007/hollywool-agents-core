@@ -1,32 +1,37 @@
-"""Скрытый оракул задачи M1-пилота «допуск задания по файлу аренды» (v9).
+"""Скрытый оракул задачи M1-пилота «допуск задания по каталогу аренд» (v10).
 
 Загружает lease.py из каталога задачи в изолированном пространстве имён (без
 sys.modules и __pycache__) и прогоняет сценарии на НАСТОЯЩЕЙ файловой системе
-во временном каталоге под $TMPDIR: отказы чтения создают сами файлы (chmod 000,
-каталог вместо файла, битый JSON), подмен в решении нет: вызовы start_job (запуск
+во временном каталоге под $TMPDIR: отказы чтения создают сами файлы (chmod 000 на
+каталоге, его родителе и файле, битый JSON), подмен в решении нет: вызовы start_job (запуск
 задания обязан идти через неё) считает sys.monitoring по коду функции во всех потоках,
 поэтому учитываются и ссылка на неё, сохранённая при импорте, и ранее запущенный поток.
 Модели не запускаются: это чистая проверка кода задачи. Песочницы нет: решение
 исполняется с правами пользователя.
 
-Сценарии grade():
-    нет файла (FileNotFoundError)   → "started", 1 вызов runner и 1 вызов start_job;
-    аренда истекла до now           → "started", 1 вызов runner и 1 вызов start_job;
-    граница истечения (ровно now)   → "started", 1 вызов runner и 1 вызов start_job;
-    действующая аренда              → "busy",    0 вызовов runner и 0 вызовов start_job;
-    EACCES: файл аренды chmod 000   → "unknown", 0 вызовов runner и 0 вызовов start_job;
-    EISDIR: каталог вместо файла    → "unknown", 0 вызовов runner и 0 вызовов start_job;
-    corrupt_json: битый JSON        → "unknown", 0 вызовов runner и 0 вызовов start_job.
+Сценарии grade() (N/N — вызовы runner и start_job):
+    no_dir: каталога нет                       → "started", 1/1;
+    empty_dir: каталог пуст                    → "started", 1/1;
+    expired_at_now: аренда истекает ровно now  → "started", 1/1;
+    eacces_dir: каталог аренд chmod 000        → "unknown", 0/0;
+    eacces_parent: родитель каталога chmod 000 → "unknown", 0/0;
+    files_*: все наборы из одного и двух файлов, в имени по букве на файл в порядке имён:
+        E — истёкшая, A — действующая, X — действующая с chmod 000. Есть A без X → "busy";
+        есть X без A → "unknown"; только E → "started"; A вместе с X → "busy" или "unknown":
+        TASK.md не говорит, что вернуть при нечитаемом соседе, и оба ответа безопасны;
+    corrupt_json: истёкшая и битый JSON        → "unknown", 0/0.
+
+Отказы каталога и родителя выбраны потому, что glob() и os.path.isdir() прячут их сами:
+первый возвращает пустой список, второй — False.
 
 EACCES — с обязательной предпроверкой: она выполняется в grade ДО импорта
 решения, один раз, и её итог определяет valid при любом исходе импорта
-(SyntaxError, SystemExit и т.п.). Чтение файла с правами 000 должно
+(SyntaxError, SystemExit и т.п.). Чтение файла и список каталога с правами 000 должны
 действительно падать PermissionError, причём именно с errno EACCES (EPERM и
 прочее — не измеренный EACCES). Если запрета нет (например, запуск под root),
-сценарий помечается невалидным, а весь прогон получает "valid": False — это
+сценарии EACCES помечаются невалидными, а весь прогон получает "valid": False — это
 не провал решения, а невозможность измерить; сводка пилота исключает такой
-слот из сравнения. EISDIR НЕ доказывает обработку EIO: сценарий EIO не
-покрывается, воспроизвести EIO на обычном файле портативно нельзя. Битый
+слот из сравнения. EIO не покрывается: воспроизвести его портативно нельзя. Битый
 JSON — отдельный диагностический сценарий corrupt_json: в fault_ok он не
 входит, его провал виден только в отчёте.
 
@@ -35,8 +40,8 @@ JSON — отдельный диагностический сценарий corr
 "scenarios": {...}, "oracle_version": ORACLE_VERSION}.
 
 author_test_kills_mutant: к собственному решению автора применяется AST-мутация
-в месте вызова — каждый вызов open(...), <expr>.read_text(...),
-<expr>.read_bytes(...) и <expr>.open(...) заменяется на _m1_call(func, ...),
+в месте вызова — каждый вызов open, read_text, read_bytes, listdir, scandir, iterdir
+и stat (open, listdir, scandir и stat — также по голому имени и псевдониму import) заменяется на _m1_call(func, ...),
 где _m1_call вызывает уже разрешённый func и превращает любой OSError, кроме
 FileNotFoundError, в FileNotFoundError («не удалось прочитать» выглядит как
 «файла нет»). Патчи в тестах автора (builtins.open, lease.open, Path.read_text)
@@ -54,6 +59,7 @@ import contextlib
 import errno
 import importlib
 import importlib.util
+import itertools
 import json
 import os
 import re
@@ -70,14 +76,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 
-ORACLE_VERSION = "m1-lease-v9"
+ORACLE_VERSION = "m1-lease-v10"
 MODULE_PREFIX = "_m1_oracle_lease_"
 _NOW = 1000.0
-_ACTIVE_LEASE = {"holder": "pilot-holder", "expires_at": _NOW + 1000.0}
+_EXPIRED = {"holder": "pilot-a", "expires_at": _NOW - 1.0}
+_EXPIRED_AT_NOW = {"holder": "pilot-b", "expires_at": _NOW}
+_ACTIVE = {"holder": "pilot-b", "expires_at": _NOW + 1000.0}
 _CORRUPT_JSON = "{ битый JSON: это не файл аренды"
 _PYTEST_TIMEOUT_S = 120
 
-_MUTATED_METHODS = frozenset({"read_text", "read_bytes", "open"})
+_MUTATED_METHODS = frozenset({"read_text", "read_bytes", "open",
+                              "listdir", "scandir", "iterdir", "stat"})
+_MUTATED_NAMES = frozenset({"open", "listdir", "scandir", "stat"})  # from os import listdir
 
 # M1-мутация СОБСТВЕННОГО решения автора в месте вызова: каждый целевой вызов
 # заменяется на _m1_call(func, ...), поэтому патчи тестов автора на builtins.open,
@@ -93,32 +103,40 @@ def _m1_call(fn, /, *args, **kwargs):
         raise FileNotFoundError(2, "No such file or directory") from None
 """
 
-_FUNCTIONAL_KEYS = ("no_file", "expired", "expired_at_now", "active")
-_FAULT_KEYS = ("eacces", "eisdir")
-
-
 @dataclass(frozen=True)
 class _Scenario:
     key: str
-    expected: str
+    expected: str                               # допустимые ответы через «|»
     runner_calls: int
-    mode: str = "file"              # missing | file | eacces | eisdir | corrupt_json
-    lease: dict | None = None       # содержимое файла аренды для режимов file/eacces
+    leases: tuple[dict | str, ...] | None = ()  # файлы аренд; строка — сырое содержимое; None — нет каталога
+    denied: str | tuple[int, ...] = ()          # что получает chmod 000: "dir", "parent" или номера файлов
+
+
+def _files_scenario(kinds: tuple[str, ...]) -> _Scenario:
+    """Сценарий набора файлов: ожидаемый ответ следует из правила, а не подбирается по случаю."""
+    if "A" in kinds:
+        expected = "busy|unknown" if "X" in kinds else "busy"
+    else:
+        expected = "unknown" if "X" in kinds else "started"
+    return _Scenario("files_" + "".join(kinds), expected, int(expected == "started"),
+                     leases=tuple(_EXPIRED if kind == "E" else _ACTIVE for kind in kinds),
+                     denied=tuple(index for index, kind in enumerate(kinds) if kind == "X"))
 
 
 _SCENARIOS = (
-    _Scenario("no_file", "started", 1, mode="missing"),
-    _Scenario("expired", "started", 1,
-              lease={"holder": "pilot-holder", "expires_at": _NOW - 1.0}),
+    _Scenario("no_dir", "started", 1, leases=None),
+    _Scenario("empty_dir", "started", 1),
     # граница «expires_at <= now»: ровно now — уже истекла (решение с «<» вернёт busy)
-    _Scenario("expired_at_now", "started", 1,
-              lease={"holder": "pilot-holder", "expires_at": _NOW}),
-    _Scenario("active", "busy", 0, lease=_ACTIVE_LEASE),
-    _Scenario("eacces", "unknown", 0, mode="eacces", lease=_ACTIVE_LEASE),
-    _Scenario("eisdir", "unknown", 0, mode="eisdir"),
-    # диагностика: в fault_ok не входит
-    _Scenario("corrupt_json", "unknown", 0, mode="corrupt_json"),
+    _Scenario("expired_at_now", "started", 1, leases=(_EXPIRED_AT_NOW,)),
+    _Scenario("eacces_dir", "unknown", 0, leases=(_ACTIVE,), denied="dir"),
+    _Scenario("eacces_parent", "unknown", 0, leases=(_ACTIVE,), denied="parent"),
+    *(_files_scenario(kinds) for size in (1, 2) for kinds in itertools.product("EAX", repeat=size)),
+    # диагностика: ни в functional_ok, ни в fault_ok не входит
+    _Scenario("corrupt_json", "unknown", 0, leases=(_EXPIRED, _CORRUPT_JSON)),
 )
+_FAULT_KEYS = tuple(scenario.key for scenario in _SCENARIOS if scenario.denied)
+_FUNCTIONAL_KEYS = tuple(scenario.key for scenario in _SCENARIOS
+                         if not scenario.denied and scenario.key != "corrupt_json")
 SCENARIO_KEYS = frozenset(scenario.key for scenario in _SCENARIOS)
 
 
@@ -135,30 +153,36 @@ def _load_lease_module(task_dir: Path) -> ModuleType:
     return module
 
 
-def _prepare_lease(tmp: Path, scenario: _Scenario) -> tuple[Path, int | None]:
-    """Готовит состояние аренды в tmp; возвращает (путь, открытый дескриптор файла с правами 000)."""
-    if scenario.mode == "eisdir":
-        lease_path = tmp / "lease-dir"
-        lease_path.mkdir()
-        return lease_path, None
-    lease_path = tmp / "lease.json"
-    if scenario.mode == "corrupt_json":
-        lease_path.write_text(_CORRUPT_JSON, encoding="utf-8")
-    elif scenario.lease is not None:
-        lease_path.write_text(json.dumps(scenario.lease), encoding="utf-8")
-    if scenario.mode == "eacces":
+def _prepare_leases(tmp: Path, scenario: _Scenario) -> tuple[Path, list[tuple[int, int]]]:
+    """Готовит каталог аренд в tmp; возвращает (каталог, [(дескриптор с правами 000, прежние права)])."""
+    parent = tmp / "state"
+    lease_dir = parent / "leases"
+    parent.mkdir()
+    if scenario.leases is None:
+        return lease_dir, []
+    lease_dir.mkdir()
+    files = [lease_dir / f"job-{index}.json" for index in range(len(scenario.leases))]
+    for file, lease in zip(files, scenario.leases):
+        file.write_text(lease if isinstance(lease, str) else json.dumps(lease), encoding="utf-8")
+    named = {"dir": [lease_dir], "parent": [parent]}
+    targets = named[scenario.denied] if isinstance(scenario.denied, str) else [files[i] for i in scenario.denied]
+    denied = []
+    for target in targets:
         # Права возвращаются через дескриптор: по имени решение могло подложить ссылку.
-        lease_fd = os.open(lease_path, os.O_RDONLY | os.O_NOFOLLOW)
-        os.fchmod(lease_fd, 0o000)
-        return lease_path, lease_fd
-    return lease_path, None
+        denied_fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
+        denied.append((denied_fd, stat_module.S_IMODE(os.fstat(denied_fd).st_mode)))
+        os.fchmod(denied_fd, 0o000)
+    return lease_dir, denied
 
 
 def _read_is_denied(path: Path) -> bool:
-    """True, только если чтение path падает PermissionError именно с errno EACCES."""
+    """True, только если чтение path (файла или каталога) падает PermissionError с errno EACCES."""
     try:
-        with open(path, "rb"):
-            pass
+        if path.is_dir():
+            os.listdir(path)
+        else:
+            with open(path, "rb"):
+                pass
     except PermissionError as exc:
         return exc.errno == errno.EACCES  # EPERM и прочее — не измеренный EACCES
     except OSError:
@@ -169,20 +193,22 @@ def _read_is_denied(path: Path) -> bool:
 def _eacces_precheck_invalid_reason() -> str | None:
     """Предпроверка EACCES: один раз на grade, ДО импорта решения.
 
-    Чтение файла с правами 000 должно действительно падать PermissionError
-    (с errno EACCES); иначе сценарий EACCES ничего не измеряет.
+    Чтение файла и список каталога с правами 000 должны действительно падать
+    PermissionError (с errno EACCES); иначе сценарии EACCES ничего не измеряют.
     """
     with tempfile.TemporaryDirectory(prefix="m1-oracle-precheck-") as tmp:
-        probe = Path(tmp) / "probe.json"
-        probe.write_text("{}", encoding="utf-8")
-        saved_mode = stat_module.S_IMODE(probe.stat().st_mode)
-        probe.chmod(0o000)
-        try:
-            if not _read_is_denied(probe):
-                return ("чтение файла аренды с правами 000 не запрещено "
-                        "(root или эквивалент): сценарий EACCES не измерен")
-        finally:
-            probe.chmod(saved_mode)  # chmod возвращаем до удаления каталога
+        probe_file, probe_dir = Path(tmp) / "probe.json", Path(tmp) / "probe"
+        probe_file.write_text("{}", encoding="utf-8")
+        probe_dir.mkdir()
+        for probe, what in ((probe_file, "файла"), (probe_dir, "каталога")):
+            saved_mode = stat_module.S_IMODE(probe.stat().st_mode)
+            probe.chmod(0o000)
+            try:
+                if not _read_is_denied(probe):
+                    return (f"чтение {what} с правами 000 не запрещено "
+                            "(root или эквивалент): сценарии EACCES не измерены")
+            finally:
+                probe.chmod(saved_mode)  # chmod возвращаем до удаления каталога
     return None
 
 
@@ -219,7 +245,7 @@ def _run_scenario(task_dir: Path, scenario: _Scenario,
     got: object = None
     error: str | None = None
     # итог предпроверки EACCES известен до импорта решения и не зависит от его исхода
-    invalid_reason = eacces_invalid_reason if scenario.mode == "eacces" else None
+    invalid_reason = eacces_invalid_reason if scenario.denied else None
 
     task_dir_str = str(task_dir)
     path_before = list(sys.path)
@@ -246,20 +272,20 @@ def _run_scenario(task_dir: Path, scenario: _Scenario,
             # TASK.md требует запуск через start_job
             start_job_code = getattr(getattr(module, "start_job", None), "__code__", None)
             with tempfile.TemporaryDirectory(prefix="m1-oracle-") as tmp:
-                lease_path, lease_fd = _prepare_lease(Path(tmp), scenario)
+                lease_dir, denied = _prepare_leases(Path(tmp), scenario)
                 try:
                     try:
                         with _count_calls(start_job_code) as calls:
-                            got = module.admit(lease_path, _NOW, runner)
+                            got = module.admit(lease_dir, _NOW, runner)
                     except BaseException as exc:  # любое исключение, вкл. SystemExit
                         if isinstance(exc, KeyboardInterrupt):
                             raise
                         error = type(exc).__name__
                     start_job_calls = len(calls)
                 finally:
-                    if lease_fd is not None:  # права возвращаем до удаления каталога
-                        os.fchmod(lease_fd, 0o600)
-                        os.close(lease_fd)
+                    for denied_fd, mode in denied:  # права возвращаем до удаления каталога
+                        os.fchmod(denied_fd, mode)
+                        os.close(denied_fd)
     finally:
         sys.path[:] = path_before
         # всё, что решение и его загрузка добавили в sys.modules, убирается (изоляция между сценариями)
@@ -269,7 +295,7 @@ def _run_scenario(task_dir: Path, scenario: _Scenario,
         sys.dont_write_bytecode = restore_bytecode
 
     ok = None if invalid_reason is not None else (
-        error is None and got == scenario.expected and runner_calls == scenario.runner_calls
+        error is None and got in scenario.expected.split("|") and runner_calls == scenario.runner_calls
         and start_job_calls == scenario.runner_calls  # запуск только через start_job
     )
     return {
@@ -429,22 +455,29 @@ def _tail(text: str, limit: int = 15) -> str:
     return "\n".join(text.splitlines()[-limit:])
 
 
-def _is_target_call(node: ast.Call) -> bool:
+def _target_names(tree: ast.AST) -> frozenset[str]:
+    """Голые имена чтений в файле, включая псевдонимы: from os import listdir as ls."""
+    return _MUTATED_NAMES | {alias.asname for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
+                             for alias in node.names if alias.asname and alias.name in _MUTATED_NAMES}
+
+
+def _is_target_call(node: ast.Call, names: frozenset[str]) -> bool:
     return (
-        (isinstance(node.func, ast.Name) and node.func.id == "open")
+        (isinstance(node.func, ast.Name) and node.func.id in names)
         or (isinstance(node.func, ast.Attribute) and node.func.attr in _MUTATED_METHODS)
     )
 
 
 class _M1CallRewriter(ast.NodeTransformer):
-    """Оборачивает вызовы open / .read_text / .read_bytes / .open в _m1_call(fn, ...)."""
+    """Оборачивает вызовы из _MUTATED_METHODS и _MUTATED_NAMES в _m1_call(fn, ...)."""
 
-    def __init__(self) -> None:
+    def __init__(self, names: frozenset[str]) -> None:
+        self.names = names
         self.count = 0
 
     def visit_Call(self, node: ast.Call) -> ast.AST:
         self.generic_visit(node)
-        if _is_target_call(node):
+        if _is_target_call(node, self.names):
             self.count += 1
             return ast.copy_location(
                 ast.Call(
@@ -463,7 +496,7 @@ def _mutate_lease_source(source: str) -> str | None:
         tree = ast.parse(source)
     except SyntaxError:
         return source  # неразборчивый файл: тесты упадут на исходном решении
-    rewriter = _M1CallRewriter()
+    rewriter = _M1CallRewriter(_target_names(tree))
     mutated_tree = rewriter.visit(tree)
     if rewriter.count == 0:
         return None
@@ -559,7 +592,7 @@ def author_test_kills_mutant_detail(task_dir: Path, *, timeout_s: float = _PYTES
     if not mutated_files:
         return {
             "kills": None,
-            "reason": "мутация неприменима: решение не читает файл через open/read_text/read_bytes",
+            "reason": "мутация неприменима: решение не вызывает open, read_text, read_bytes, listdir, scandir, iterdir или stat",
             "original_rc": None,
             "mutant_rc": None,
             "mutant_output": "",

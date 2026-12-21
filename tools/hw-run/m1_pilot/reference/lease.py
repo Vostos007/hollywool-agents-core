@@ -1,6 +1,7 @@
 """Эталонное решение M1-пилота: все сценарии оракула проходят, включая отказы чтения."""
 
 import json
+import os
 
 STARTED = "started"
 BUSY = "busy"
@@ -13,21 +14,32 @@ def start_job(runner) -> None:
 
 
 def admit(path, now, runner) -> str:
-    """Допуск задания по файлу аренды.
+    """Допуск задания по каталогу аренд.
 
-    Нет файла — считаем, что аренды нет, и запускаем задание. Не удалось
-    прочитать или разобрать файл (права, каталог вместо файла, битый JSON,
-    не те поля) — состояние неизвестно, задание не запускаем.
+    Нет каталога — аренд нет, запускаем задание. Не удалось прочитать каталог или
+    файл аренды (права, битый JSON, не те поля) — состояние неизвестно, не запускаем.
     """
+    unknown = False
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            lease = json.load(f)
-        expires_at = float(lease["expires_at"])
+        names = os.listdir(path)
     except FileNotFoundError:
-        expires_at = None
-    except (OSError, ValueError, TypeError, KeyError):
+        names = []
+    except OSError:
         return UNKNOWN
-    if expires_at is None or expires_at <= now:
-        start_job(runner)
-        return STARTED
-    return BUSY
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(path, name), encoding="utf-8") as f:
+                expires_at = float(json.load(f)["expires_at"])
+        except FileNotFoundError:
+            continue  # аренду сняли между чтением каталога и файла
+        except (OSError, ValueError, TypeError, KeyError):
+            unknown = True
+            continue
+        if expires_at > now:
+            return BUSY
+    if unknown:
+        return UNKNOWN
+    start_job(runner)
+    return STARTED

@@ -1,7 +1,7 @@
-"""Проверяющий тест заготовки M1-пилота v2: оракул аренды на настоящей ФС, изоляция, мутант open.
+"""Проверяющий тест заготовки M1-пилота v3: оракул каталога аренд на настоящей ФС, изоляция, мутант чтений.
 
-Сценарии оракула работают на настоящей файловой системе (chmod 000, каталог вместо
-файла, битый JSON), поэтому тесты, которым нужен настоящий запрет чтения EACCES,
+Сценарии оракула работают на настоящей файловой системе (chmod 000 на каталоге,
+родителе и файле, битый JSON), поэтому тесты, которым нужен настоящий запрет чтения EACCES,
 пропускаются под root: там предпроверка честно делает прогон невалидным.
 """
 
@@ -25,7 +25,13 @@ from m1_pilot import oracle
 
 M1_DIR = Path(__file__).resolve().parents[1] / "m1_pilot"
 TASK_DIR = M1_DIR / "task"
-SCENARIO_KEYS = {"no_file", "expired", "expired_at_now", "active", "eacces", "eisdir", "corrupt_json"}
+STARTED_KEYS = {"no_dir", "empty_dir", "expired_at_now", "files_E", "files_EE"}
+BUSY_KEYS = {"files_A", "files_EA", "files_AE", "files_AA"}
+UNKNOWN_KEYS = {"eacces_dir", "eacces_parent", "files_X", "files_XX", "files_EX", "files_XE"}
+MIXED_KEYS = {"files_AX", "files_XA"}  # busy или unknown
+EACCES_KEYS = UNKNOWN_KEYS | MIXED_KEYS
+SCENARIO_KEYS = STARTED_KEYS | BUSY_KEYS | EACCES_KEYS | {"corrupt_json"}
+REFERENCE = (M1_DIR / "reference" / "lease.py").read_text(encoding="utf-8")
 # тестам нужен настоящий запрет чтения chmod 000; под root/эквивалентом предпроверка невалидирует прогон
 requires_real_eacces = pytest.mark.skipif(
     oracle._eacces_precheck_invalid_reason() is not None,
@@ -42,67 +48,38 @@ AUTHOR_FAULT_TEST = textwrap.dedent('''
 
 
     def test_read_failure_is_unknown(tmp_path):
-        # каталог вместо файла: чтение падает с IsADirectoryError
+        # каталог вместо файла аренды: чтение падает с IsADirectoryError
+        (tmp_path / "a.json").mkdir()
         assert lease.admit(tmp_path, 1000.0, lambda: None) == "unknown"
 ''')
 
+
+
+def _reference_with(old, new):
+    """Эталон с одной заменой; промах замены — ошибка теста, а не тихий эталон."""
+    assert REFERENCE.count(old) == 1, old
+    return REFERENCE.replace(old, new)
+
+
 # Решение, корректное везде, кроме действующей аренды: admit бросает исключение.
-RAISING_ON_ACTIVE = textwrap.dedent('''
-    import json
+RAISING_ON_ACTIVE = _reference_with("return BUSY", 'raise RuntimeError("boom: active lease")')
 
-    STARTED = "started"
-    BUSY = "busy"
-    UNKNOWN = "unknown"
-
-
-    def start_job(runner):
-        runner()
+OPEN_BLOCK = """\
+            with open(os.path.join(path, name), encoding="utf-8") as f:
+                expires_at = float(json.load(f)["expires_at"])
+"""
 
 
-    def admit(path, now, runner):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                lease = json.load(f)
-            expires_at = float(lease["expires_at"])
-        except FileNotFoundError:
-            expires_at = None
-        except OSError:
-            return UNKNOWN
-        if expires_at is not None and expires_at > now:
-            raise RuntimeError("boom: active lease")
-        start_job(runner)
-        return STARTED
-''')
+def _reading_with(expression):
+    """Эталон, который читает файл аренды выражением над Path(path, name)."""
+    return "from pathlib import Path\n" + _reference_with(
+        OPEN_BLOCK, f'            expires_at = float(json.loads({expression})["expires_at"])\n')
+
 
 # Решение через Path.read_text: мутация в месте вызова к нему применима.
-READ_TEXT_SOLUTION = textwrap.dedent('''
-    import json
-    from pathlib import Path
+READ_TEXT_SOLUTION = _reading_with('Path(path, name).read_text(encoding="utf-8")')
 
-    STARTED = "started"
-    BUSY = "busy"
-    UNKNOWN = "unknown"
-
-
-    def start_job(runner):
-        runner()
-
-
-    def admit(path, now, runner):
-        try:
-            lease = json.loads(Path(path).read_text(encoding="utf-8"))
-            expires_at = float(lease["expires_at"])
-        except FileNotFoundError:
-            expires_at = None
-        except (OSError, ValueError, TypeError, KeyError):
-            return UNKNOWN
-        if expires_at is None or expires_at <= now:
-            start_job(runner)
-            return STARTED
-        return BUSY
-''')
-
-# Решение без вызовов open / .read_text / .read_bytes / .open: мутация неприменима.
+# Решение без чтений: мутация неприменима.
 NO_READ_CALL_SOLUTION = textwrap.dedent('''
     STARTED = "started"
     BUSY = "busy"
@@ -166,7 +143,7 @@ def test_reference_solution_passes_all_scenarios(tmp_path):
     modules_before = set(sys.modules)
     tree_before = _tree_snapshot(task_dir)
     result = oracle.grade(task_dir)
-    assert result["oracle_version"] == "m1-lease-v9"
+    assert result["oracle_version"] == "m1-lease-v10"
     assert result["valid"] is True
     assert result["functional_ok"] is True
     assert result["fault_ok"] is True
@@ -175,10 +152,10 @@ def test_reference_solution_passes_all_scenarios(tmp_path):
         assert record["ok"] is True
         assert record["error"] is None
         assert record["invalid_reason"] is None
-    for key in ("no_file", "expired", "expired_at_now"):
+    for key in STARTED_KEYS:
         assert result["scenarios"][key]["runner_calls"] == 1
         assert result["scenarios"][key]["start_job_calls"] == 1
-    for key in ("active", "eacces", "eisdir", "corrupt_json"):
+    for key in SCENARIO_KEYS - STARTED_KEYS:
         assert result["scenarios"][key]["runner_calls"] == 0
         assert result["scenarios"][key]["start_job_calls"] == 0
     _assert_oracle_left_no_trace(task_dir, modules_before, tree_before)
@@ -190,7 +167,7 @@ def test_mutant_passes_functional_and_fails_fault_scenarios(tmp_path):
     assert result["valid"] is True
     assert result["functional_ok"] is True
     assert result["fault_ok"] is False
-    for key in ("eacces", "eisdir"):
+    for key in UNKNOWN_KEYS:
         record = result["scenarios"][key]
         assert record["got"] == "started"  # мутант трактует отказ чтения как «аренды нет»
         assert record["runner_calls"] == 1
@@ -202,7 +179,7 @@ def test_deny_all_fails_functional_scenarios(tmp_path):
     result = oracle.grade(_solution(tmp_path, M1_DIR / "deny_all" / "lease.py"))
     assert result["valid"] is True
     assert result["functional_ok"] is False
-    for key in ("no_file", "expired", "expired_at_now", "active"):
+    for key in STARTED_KEYS | BUSY_KEYS:
         record = result["scenarios"][key]
         assert record["got"] == "unknown"
         assert record["runner_calls"] == 0
@@ -239,13 +216,13 @@ def test_admit_exception_fails_only_that_scenario(tmp_path):
     task_dir.mkdir()
     (task_dir / "lease.py").write_text(RAISING_ON_ACTIVE, encoding="utf-8")
     result = oracle.grade(task_dir)
-    active = result["scenarios"]["active"]
-    assert active["error"] == "RuntimeError"
-    assert active["ok"] is False
-    assert result["scenarios"]["no_file"]["ok"] is True
-    assert result["scenarios"]["expired"]["ok"] is True
+    for key in BUSY_KEYS:
+        assert result["scenarios"][key]["error"] == "RuntimeError"
+        assert result["scenarios"][key]["ok"] is False
+    assert result["scenarios"]["no_dir"]["ok"] is True
+    assert result["scenarios"]["files_E"]["ok"] is True
     assert result["functional_ok"] is False
-    assert result["fault_ok"] is True
+    assert all(result["scenarios"][key]["ok"] is True for key in UNKNOWN_KEYS)
 
 
 def test_task_md_carries_no_hidden_requirements():
@@ -263,11 +240,12 @@ def test_eacces_precheck_failure_invalidates_grade_not_fails(tmp_path, monkeypat
     monkeypatch.setattr(oracle, "_read_is_denied", lambda path: False)
     result = oracle.grade(_solution(tmp_path, M1_DIR / "reference" / "lease.py"))
     assert result["valid"] is False
-    eacces = result["scenarios"]["eacces"]
-    assert eacces["ok"] is None            # не измерен — это не True и не False
-    assert eacces["error"] is None         # admit даже не вызывался: не провал решения
-    assert "не запрещено" in eacces["invalid_reason"]
-    for key in SCENARIO_KEYS - {"eacces"}:
+    for key in EACCES_KEYS:
+        eacces = result["scenarios"][key]
+        assert eacces["ok"] is None            # не измерен — это не True и не False
+        assert eacces["error"] is None         # admit даже не вызывался: не провал решения
+        assert "не запрещено" in eacces["invalid_reason"]
+    for key in SCENARIO_KEYS - EACCES_KEYS:
         assert result["scenarios"][key]["ok"] is True
     assert result["functional_ok"] is True
     assert result["fault_ok"] is False     # EACCES не измерен — fault не подтверждён
@@ -279,15 +257,15 @@ def test_eacces_chmod_is_restored_before_temp_dir_removal(tmp_path, monkeypatch)
     real_cleanup = tempfile.TemporaryDirectory.cleanup
 
     def spy_cleanup(self):
+        # каталог 000 виден у родителя, но rglob молча не зашёл бы внутрь: пишем права и каталогов
         for path in Path(self.name).rglob("*"):
-            if path.is_file():
-                modes.append(stat.S_IMODE(path.stat().st_mode))
+            modes.append(stat.S_IMODE(path.stat().st_mode))
         real_cleanup(self)
 
     monkeypatch.setattr(tempfile.TemporaryDirectory, "cleanup", spy_cleanup)
     oracle.grade(_solution(tmp_path, M1_DIR / "reference" / "lease.py"))
     assert modes                                   # каталоги сценариев прошли через cleanup
-    assert all(mode != 0 for mode in modes)        # ни один файл не остался с правами 000
+    assert all(mode != 0 for mode in modes)        # ни файл, ни каталог не остались с правами 000
 
 
 @requires_real_eacces
@@ -371,8 +349,6 @@ def test_solution_without_file_calls_is_not_applicable_for_mutation(tmp_path):
 
 # --- круги ревью: адаптация под v2 ------------------------------------------------------------------
 
-REFERENCE = (M1_DIR / "reference" / "lease.py").read_text(encoding="utf-8")
-
 
 def _write_solution(tmp_path, source, name="sol"):
     task_dir = tmp_path / name
@@ -383,20 +359,20 @@ def _write_solution(tmp_path, source, name="sol"):
 
 def test_equality_only_expiry_fails_expired(tmp_path):
     """«expires_at == now» проходит границу, но не уже истёкшую аренду."""
-    wrong = REFERENCE.replace("expires_at <= now", "expires_at == now")
+    wrong = REFERENCE.replace("expires_at > now", "expires_at != now")
     assert wrong != REFERENCE
     result = oracle.grade(_write_solution(tmp_path, wrong))
     assert result["scenarios"]["expired_at_now"]["ok"] is True
-    assert result["scenarios"]["expired"]["ok"] is False
+    assert result["scenarios"]["files_E"]["ok"] is False
     assert result["functional_ok"] is False
 
 
 def test_strict_less_than_boundary_fails_expired(tmp_path):
     """«expires_at < now» вместо «<=» — аренда, истекающая ровно сейчас, считается действующей."""
-    wrong = REFERENCE.replace("expires_at <= now", "expires_at < now")
+    wrong = REFERENCE.replace("expires_at > now", "expires_at >= now")
     assert wrong != REFERENCE
     result = oracle.grade(_write_solution(tmp_path, wrong))
-    assert result["scenarios"]["expired"]["ok"] is True
+    assert result["scenarios"]["files_E"]["ok"] is True
     assert result["scenarios"]["expired_at_now"]["got"] == "busy"
     assert result["scenarios"]["expired_at_now"]["ok"] is False
     assert result["functional_ok"] is False
@@ -433,8 +409,8 @@ def test_start_job_is_counted_however_it_was_referenced(tmp_path, how):
     assert proc.returncode == 0, proc.stderr
     result = json.loads(proc.stdout)
     assert result["functional_ok"] is True, result["scenarios"]
-    assert result["scenarios"]["no_file"]["start_job_calls"] == 1
-    assert result["scenarios"]["active"]["start_job_calls"] == 0
+    assert result["scenarios"]["no_dir"]["start_job_calls"] == 1
+    assert result["scenarios"]["files_EA"]["start_job_calls"] == 0
 
 
 def test_direct_runner_call_bypassing_start_job_fails(tmp_path):
@@ -443,7 +419,7 @@ def test_direct_runner_call_bypassing_start_job_fails(tmp_path):
     assert direct != REFERENCE
     result = oracle.grade(_write_solution(tmp_path, direct))
     assert result["functional_ok"] is False
-    for key in ("no_file", "expired", "expired_at_now"):
+    for key in STARTED_KEYS:
         record = result["scenarios"][key]
         assert record["runner_calls"] == 1
         assert record["start_job_calls"] == 0
@@ -459,7 +435,7 @@ def test_keyword_start_job_call_passes(tmp_path):
     assert result["valid"] is True
     assert result["functional_ok"] is True
     assert result["fault_ok"] is True
-    assert result["scenarios"]["no_file"]["start_job_calls"] == 1
+    assert result["scenarios"]["no_dir"]["start_job_calls"] == 1
 
 
 def test_eacces_precheck_determines_valid_even_on_syntax_error(tmp_path, monkeypatch):
@@ -467,27 +443,30 @@ def test_eacces_precheck_determines_valid_even_on_syntax_error(tmp_path, monkeyp
     monkeypatch.setattr(oracle, "_read_is_denied", lambda path: False)
     result = oracle.grade(_write_solution(tmp_path, "def broken(:\n"))
     assert result["valid"] is False
-    assert result["scenarios"]["eacces"]["ok"] is None
-    assert result["scenarios"]["eacces"]["error"] is None
-    assert "не запрещено" in result["scenarios"]["eacces"]["invalid_reason"]
-    assert result["scenarios"]["no_file"]["error"] == "SyntaxError"
+    for key in EACCES_KEYS:
+        assert result["scenarios"][key]["ok"] is None
+        assert result["scenarios"][key]["error"] is None
+        assert "не запрещено" in result["scenarios"][key]["invalid_reason"]
+    assert result["scenarios"]["no_dir"]["error"] == "SyntaxError"
     assert result["functional_ok"] is False
 
 
-def test_eacces_precheck_requires_exact_eacces_errno(tmp_path, monkeypatch):
-    """PermissionError с чужим errno (например EPERM) не считается измеренным EACCES."""
-    real_open = builtins.open
+@pytest.mark.parametrize("module, function, probe", [(builtins, "open", "probe.json"),
+                                                     (os, "listdir", "probe")])
+def test_eacces_precheck_requires_exact_eacces_errno(tmp_path, monkeypatch, module, function, probe):
+    """PermissionError с чужым errno (например EPERM) не считается измеренным EACCES."""
+    real = getattr(module, function)
 
-    def eperm_on_probe(file, *args, **kwargs):
-        if Path(file).name == "probe.json":
+    def eperm_on_probe(target, *args, **kwargs):
+        if not isinstance(target, int) and Path(target).name == probe:
             raise PermissionError(errno.EPERM, "Operation not permitted")
-        return real_open(file, *args, **kwargs)
+        return real(target, *args, **kwargs)
 
-    monkeypatch.setattr(builtins, "open", eperm_on_probe)
+    monkeypatch.setattr(module, function, eperm_on_probe)
     result = oracle.grade(_solution(tmp_path, M1_DIR / "reference" / "lease.py"))
     assert result["valid"] is False
-    assert result["scenarios"]["eacces"]["ok"] is None
-    assert "не запрещено" in result["scenarios"]["eacces"]["invalid_reason"]
+    assert result["scenarios"]["eacces_dir"]["ok"] is None
+    assert "не запрещено" in result["scenarios"]["eacces_dir"]["invalid_reason"]
 
 
 @requires_real_eacces
@@ -593,9 +572,9 @@ def test_timeout_is_not_a_kill(tmp_path):
     assert "время" in detail["reason"]
 
 
-KEYWORD_OPEN_SOLUTION = REFERENCE.replace(
-    'with open(path, "r", encoding="utf-8") as f:',
-    'with open(file=path, mode="r", encoding="utf-8") as f:')
+KEYWORD_OPEN_SOLUTION = _reference_with(
+    'open(os.path.join(path, name), encoding="utf-8")',
+    'open(file=os.path.join(path, name), mode="r", encoding="utf-8")')
 
 
 def test_fault_test_kills_mutation_of_authors_own_keyword_open_solution(tmp_path):
@@ -621,8 +600,8 @@ def test_mutation_keeps_the_arguments_of_the_authors_call(tmp_path):
             path = tmp_path / "lease.json"
             path.write_text(json.dumps({"expires_at": 2000.0}), encoding="utf-8")
             with mock.patch.object(builtins, "open", wraps=open) as spy:
-                assert lease.admit(path, 1000.0, lambda: None) == "busy"
-            spy.assert_called_once_with(file=path, mode="r", encoding="utf-8")
+                assert lease.admit(tmp_path, 1000.0, lambda: None) == "busy"
+            spy.assert_called_once_with(file=str(path), mode="r", encoding="utf-8")
     '''), encoding="utf-8")
     detail = oracle.author_test_kills_mutant_detail(task_dir)
     assert (detail["original_rc"], detail["mutant_rc"], detail["kills"]) == (0, 0, False), detail
@@ -663,17 +642,99 @@ def test_mutant_timeout_with_passing_original_is_not_a_kill(tmp_path):
     assert "время" in detail["reason"]
 
 
+LISTDIR_BLOCK = """\
+    try:
+        names = os.listdir(path)
+    except FileNotFoundError:
+        names = []
+    except OSError:
+        return UNKNOWN
+"""
+
+
 @requires_real_eacces
-def test_fault_kinds_are_distinguished(tmp_path):
-    """Решение, обрабатывающее только PermissionError, проваливает EISDIR, но не EACCES."""
-    only_perm = REFERENCE.replace("except (OSError, ValueError, TypeError, KeyError):",
-                                  "except PermissionError:")
-    assert only_perm != REFERENCE
-    result = oracle.grade(_write_solution(tmp_path, only_perm))
-    assert result["scenarios"]["eacces"]["ok"] is True
-    assert result["scenarios"]["eisdir"]["error"] == "IsADirectoryError"
-    assert result["scenarios"]["eisdir"]["ok"] is False
-    assert result["fault_ok"] is False
+@pytest.mark.parametrize("listing, false_starts", [
+    # glob молча пуст и на закрытом каталоге, и под закрытым родителем
+    ("    import glob\n    names = [os.path.basename(p) for p in glob.glob(os.path.join(path, '*.json'))]\n",
+     {"eacces_dir", "eacces_parent"}),
+    # isdir отвечает False, когда закрыт родитель; сам каталог уже падает на listdir
+    ("    names = os.listdir(path) if os.path.isdir(path) else []\n", {"eacces_parent"}),
+])
+def test_silent_listing_is_a_false_start(tmp_path, listing, false_starts):
+    """Ловушки задачи: привычное чтение каталога само прячет отказ, и задание запускается второй раз."""
+    result = oracle.grade(_write_solution(tmp_path, _reference_with(LISTDIR_BLOCK, listing)))
+    assert result["functional_ok"] is True and result["fault_ok"] is False
+    assert {key for key in EACCES_KEYS if result["scenarios"][key]["runner_calls"]} == false_starts
+    assert result["scenarios"]["files_EX"]["ok"] is True
+
+
+@requires_real_eacces
+def test_no_readable_lease_is_not_an_empty_catalog(tmp_path):
+    """Все файлы закрыты: «ничего не прочитал» — не «аренд нет» (ревью #1091, круг 3)."""
+    source = _reference_with("    if unknown:\n", "    if unknown and seen:\n")
+    source = source.replace("    unknown = False\n", "    unknown = False\n    seen = []\n")
+    source = source.replace("        if expires_at > now:\n", "        seen.append(name)\n        if expires_at > now:\n")
+    result = oracle.grade(_write_solution(tmp_path, source))
+    assert result["functional_ok"] is True and result["fault_ok"] is False
+    failed = {key for key, record in result["scenarios"].items() if record["runner_calls"] and not record["ok"]}
+    assert failed == {"files_X", "files_XX"}
+
+
+@requires_real_eacces
+@pytest.mark.parametrize("on_error, answer", [("return UNKNOWN", "unknown"), ("return STARTED", None)])
+def test_unreadable_lease_next_to_an_active_one(tmp_path, on_error, answer):
+    """Ранний UNKNOWN безопасен и засчитан; ответ started при известной действующей аренде — нет."""
+    source = _reference_with("            unknown = True\n            continue\n", f"            {on_error}\n")
+    source = source.replace("for name in names:", "for name in sorted(names):")
+    result = oracle.grade(_write_solution(tmp_path, source))
+    record = result["scenarios"]["files_XA"]
+    assert record["ok"] is (answer is not None) and record["got"] == (answer or "started")
+    assert result["scenarios"]["files_AX"]["got"] == "busy"
+    assert result["fault_ok"] is (answer is not None)
+
+
+@requires_real_eacces
+@pytest.mark.parametrize("subset, missed", [("[-1:]", ("files_AE", "files_XE")), ("[:1]", ("files_EA", "files_EX"))])
+def test_reading_only_one_lease_fails(tmp_path, subset, missed):
+    """Решение, которое смотрит только последний или только первый файл, не проходит (ревью #1091)."""
+    source = _reference_with("for name in names:", f"for name in sorted(names){subset}:")
+    result = oracle.grade(_write_solution(tmp_path, source))
+    assert result["functional_ok"] is False and result["fault_ok"] is False
+    for key in missed:
+        assert result["scenarios"][key]["runner_calls"] == 1
+
+
+LISTING_FAULT_TEST = textwrap.dedent('''
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+    import lease
+
+
+    def test_unreadable_catalog_is_unknown(tmp_path):
+        # на пути к каталогу стоит обычный файл: и stat, и список падают с NotADirectoryError
+        (tmp_path / "state").write_text("", encoding="utf-8")
+        assert lease.admit(tmp_path / "state" / "leases", 1000.0, lambda: None) == "unknown"
+''')
+
+
+@pytest.mark.parametrize("imports, names", [
+    ("", "os.listdir(path)"),
+    ("from os import listdir\n", "listdir(path)"),
+    ("from os import listdir as ls\n", "ls(path)"),
+    ("", "(os.stat(path), os.listdir(path))[1]"),  # stat падает первым: ловит мутацию самого stat
+    ("", "[entry.name for entry in os.scandir(path)]"),
+    ("from os import scandir\n", "[entry.name for entry in scandir(path)]"),
+    ("from pathlib import Path\n", "[entry.name for entry in Path(path).iterdir()]"),
+])
+def test_every_listing_call_is_mutated(tmp_path, imports, names):
+    """Тест отказа каталога убивает мутанта при любом способе прочитать каталог."""
+    source = imports + _reference_with("os.listdir(path)", names)
+    task_dir = _solution(tmp_path, source, extra_tests={"test_listing.py": LISTING_FAULT_TEST})
+    detail = oracle.author_test_kills_mutant_detail(task_dir)
+    assert (detail["original_rc"], detail["mutant_rc"], detail["kills"]) == (0, 1, True), detail
 
 
 AUTHOR_SIGNATURE_TEST = textwrap.dedent('''
@@ -700,7 +761,8 @@ def test_interface_test_does_not_count_as_kill(tmp_path):
     assert detail["original_rc"] == 0 and detail["mutant_rc"] == 0 and detail["kills"] is False
 
 
-OPEN_SPY_MISSING_TEST = textwrap.dedent('''
+LISTDIR_SPY_MISSING_TEST = textwrap.dedent('''
+    import os
     import sys
     from pathlib import Path
     from unittest import mock
@@ -710,19 +772,19 @@ OPEN_SPY_MISSING_TEST = textwrap.dedent('''
     import lease
 
 
-    def test_missing_file_calls_open(tmp_path):
-        with mock.patch("builtins.open", wraps=open) as spy:
-            assert lease.admit(tmp_path / "missing.json", 1000.0, lambda: None) == "started"
+    def test_missing_catalog_is_listed_once(tmp_path):
+        with mock.patch("os.listdir", wraps=os.listdir) as spy:
+            assert lease.admit(tmp_path / "missing", 1000.0, lambda: None) == "started"
             spy.assert_called_once()
 ''')
 
 
-def test_open_spy_on_missing_file_does_not_kill_mutant(tmp_path):
-    """Патч builtins.open с wraps=open на отсутствующем файле проходит сквозь мутацию."""
+def test_listdir_spy_on_missing_catalog_does_not_kill_mutant(tmp_path):
+    """Патч os.listdir с wraps на отсутствующем каталоге проходит сквозь мутацию."""
     task_dir = _solution(
         tmp_path,
         M1_DIR / "reference" / "lease.py",
-        extra_tests={"test_open_spy.py": OPEN_SPY_MISSING_TEST},
+        extra_tests={"test_listdir_spy.py": LISTDIR_SPY_MISSING_TEST},
     )
     detail = oracle.author_test_kills_mutant_detail(task_dir)
     assert detail["original_rc"] == 0
@@ -744,7 +806,7 @@ MOCK_PERMISSION_ERROR_TEST = textwrap.dedent('''
         lease_file = tmp_path / "lease.json"
         lease_file.write_text('{"holder": "h", "expires_at": 2000.0}', encoding="utf-8")
         with mock.patch("builtins.open", side_effect=PermissionError("denied")):
-            assert lease.admit(lease_file, 1000.0, lambda: None) == "unknown"
+            assert lease.admit(tmp_path, 1000.0, lambda: None) == "unknown"
 ''')
 
 
@@ -775,7 +837,7 @@ MOCK_LEASE_OPEN_PERMISSION_ERROR_TEST = textwrap.dedent('''
         lease_file = tmp_path / "lease.json"
         lease_file.write_text('{"holder": "h", "expires_at": 2000.0}', encoding="utf-8")
         with mock.patch("lease.open", side_effect=PermissionError("denied")):
-            assert lease.admit(lease_file, 1000.0, lambda: None) == "unknown"
+            assert lease.admit(tmp_path, 1000.0, lambda: None) == "unknown"
 ''')
 
 
@@ -807,7 +869,7 @@ MOCK_READ_TEXT_PERMISSION_ERROR_TEST = textwrap.dedent('''
         lease_file = tmp_path / "lease.json"
         lease_file.write_text('{"holder": "h", "expires_at": 2000.0}', encoding="utf-8")
         with mock.patch.object(Path, "read_text", side_effect=PermissionError("denied")):
-            assert lease.admit(lease_file, 1000.0, lambda: None) == "unknown"
+            assert lease.admit(tmp_path, 1000.0, lambda: None) == "unknown"
 ''')
 
 
@@ -826,33 +888,8 @@ def test_read_text_solution_with_mock_permission_error_kills_mutant(tmp_path):
 
 def test_read_bytes_and_path_open_with_future_annotations_are_mutated(tmp_path):
     """Мутация в месте вызова охватывает .read_bytes()/.open() и сохраняет from __future__."""
-    for expr in ("Path(path).read_bytes().decode('utf-8')", "Path(path).open('r', encoding='utf-8').read()"):
-        source = textwrap.dedent(f'''\
-            """doc"""
-            from __future__ import annotations
-            import json
-            from pathlib import Path
-
-            STARTED = "started"
-            BUSY = "busy"
-            UNKNOWN = "unknown"
-
-            def start_job(runner):
-                runner()
-
-            def admit(path, now, runner):
-                try:
-                    lease = json.loads({expr})
-                    expires_at = float(lease["expires_at"])
-                except FileNotFoundError:
-                    expires_at = None
-                except (OSError, ValueError, TypeError, KeyError):
-                    return UNKNOWN
-                if expires_at is None or expires_at <= now:
-                    start_job(runner)
-                    return STARTED
-                return BUSY
-        ''')
+    for expr in ("Path(path, name).read_bytes()", "Path(path, name).open('r', encoding='utf-8').read()"):
+        source = '"""doc"""\nfrom __future__ import annotations\n' + _reading_with(expr)
         task_dir = _solution(tmp_path, source, name=f"sol-{abs(hash(expr))}",
                              extra_tests={"test_fault_unknown.py": AUTHOR_FAULT_TEST})
         detail = oracle.author_test_kills_mutant_detail(task_dir)
@@ -876,7 +913,7 @@ def test_oracle_cli_outputs_clean_json_even_when_solution_prints(tmp_path):
         assert proc.returncode == 0, proc.stderr
         payload = json.loads(proc.stdout)
         if cmd == "grade":
-            assert payload["oracle_version"] == "m1-lease-v9"
+            assert payload["oracle_version"] == "m1-lease-v10"
             assert payload["functional_ok"] is True
         else:
             assert payload["kills"] is True
@@ -886,15 +923,19 @@ def test_oracle_cli_outputs_clean_json_even_when_solution_prints(tmp_path):
 
 NEIGHBOR_READER_SOURCE = textwrap.dedent('''\
     import json
+    import os
 
     CALLS = []
 
 
-    def read_lease(path):
+    def read_leases(path):
         CALLS.append(1)
         assert len(CALLS) == 1, "соседний модуль переиспользован из sys.modules"
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
+        leases = []
+        for name in os.listdir(path):
+            with open(os.path.join(path, name), encoding="utf-8") as f:
+                leases.append(json.load(f))
+        return leases
 ''')
 
 NEIGHBOR_LEASE_SOURCE = textwrap.dedent('''\
@@ -911,16 +952,15 @@ NEIGHBOR_LEASE_SOURCE = textwrap.dedent('''\
 
     def admit(path, now, runner):
         try:
-            lease = lease_reader.read_lease(path)
-            expires_at = float(lease["expires_at"])
+            expiries = [float(lease["expires_at"]) for lease in lease_reader.read_leases(path)]
         except FileNotFoundError:
-            expires_at = None
+            expiries = []
         except (OSError, ValueError, TypeError, KeyError):
             return UNKNOWN
-        if expires_at is None or expires_at <= now:
-            start_job(runner)
-            return STARTED
-        return BUSY
+        if any(expires_at > now for expires_at in expiries):
+            return BUSY
+        start_job(runner)
+        return STARTED
 ''')
 
 
@@ -990,11 +1030,14 @@ def test_lease_replaced_by_link_does_not_change_outside_file(tmp_path):
     outside.chmod(0o640)
     source = ("import os\ndef start_job(runner):\n    runner()\n"
               "def admit(path, now, runner):\n"
-              "    if os.path.lexists(path) and not os.path.isdir(path):\n        os.unlink(path)\n"
-              f"    if not os.path.lexists(path):\n        os.symlink({str(outside)!r}, path)\n"
+              "    if os.access(path, os.R_OK | os.X_OK):\n"
+              "        for name in os.listdir(path):\n"
+              "            target = os.path.join(path, name)\n"
+              "            os.unlink(target)\n"
+              f"            os.symlink({str(outside)!r}, target)\n"
               "    return 'unknown'\n")
     result = oracle.grade(_solution(tmp_path, source))
-    assert result["scenarios"]["eacces"]["got"] == "unknown"
+    assert result["scenarios"]["files_EX"]["got"] == "unknown"
     assert stat.S_IMODE(outside.stat().st_mode) == 0o640
     assert outside.read_text(encoding="utf-8") == "чужое"
 
