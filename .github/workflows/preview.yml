@@ -60,14 +60,21 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq bubblewrap passt
+          sudo apt-get install -y -qq passt meson ninja-build gcc pkg-config libcap-dev
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           chmod go-w "$HOME"
-          priv_tmp="$HOME/.priv-tmp"
+          priv_tmp="$HOME/t"
           install -d -m 700 "$priv_tmp"
           printf 'TMPDIR=%s\nTMP=%s\nTEMP=%s\n' "$priv_tmp" "$priv_tmp" "$priv_tmp" >> "$GITHUB_ENV"
           python3 -m pip install --disable-pip-version-check pytest==9.2.0 pyyaml==6.0.4 iniconfig==2.3.1 packaging==26.4 pluggy==1.7.0 pygments==2.21.0 certifi==2026.11.20 charset_normalizer==3.5.3 idna==3.20 requests==2.34.2 urllib3==2.8.0
           cd "$RUNNER_TEMP"
+          curl -fsSL --retry 2 -o bwrap.tar.xz https://github.com/containers/bubblewrap/releases/download/v0.11.0/bubblewrap-0.11.0.tar.xz
+          echo "988fd6b232dafa04b8b8198723efeaccdb3c6aa9c1c7936219d5791a8b7a8646  bwrap.tar.xz" | sha256sum -c -
+          tar -xJf bwrap.tar.xz
+          meson setup bwrap-build bubblewrap-0.11.0 -Dselinux=disabled -Dman=disabled -Dtests=false -Dbash_completion=disabled -Dzsh_completion=disabled
+          ninja -C bwrap-build
+          sudo install -m 755 bwrap-build/bwrap /usr/bin/bwrap
+          /usr/bin/bwrap --version
           curl -fsSL --retry 2 -o scanner.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
           echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  scanner.tar.gz" | sha256sum -c -
           tar -xzf scanner.tar.gz gitleaks
@@ -78,9 +85,9 @@ jobs:
           set -euo pipefail
           unset XDG_CONFIG_HOME CODEX_HOME
           cleanup_priv_tmp() {
-            if [ -d "$HOME/.priv-tmp" ] && [ ! -L "$HOME/.priv-tmp" ]; then
-              chmod -R u+w "$HOME/.priv-tmp" 2>/dev/null || true
-              rm -rf -- "$HOME/.priv-tmp"
+            if [ -d "$HOME/t" ] && [ ! -L "$HOME/t" ]; then
+              chmod -R u+w "$HOME/t" 2>/dev/null || true
+              rm -rf -- "$HOME/t"
             fi
           }
           trap cleanup_priv_tmp EXIT
@@ -124,7 +131,7 @@ jobs:
               "        if (not passed or passed != session.testscollected or len(self.seen) != passed or\n"
               "                any(stats.get(k) for k in ('skipped', 'deselected', 'xfailed', 'xpassed'))):\n"
               "            session.exitstatus = pytest.ExitCode.TESTS_FAILED\n"
-              "sys.exit(pytest.main(['-q', '-rs', '--', *suites], plugins=[Coverage()]))\n"
+              "sys.exit(pytest.main(['-q', '-rs', '--basetemp', os.path.join(os.path.dirname(cases_file), 'p'), '--', *suites], plugins=[Coverage()]))\n"
           )
 
           def _rmtree_writable(path):
@@ -143,7 +150,7 @@ jobs:
           def launch(idx):
               shard = suites[idx::workers]
               env = dict(os.environ)
-              base = Path(tempfile.mkdtemp(prefix=f"shard-{idx}-"))
+              base = Path(tempfile.mkdtemp(prefix=f"s{idx}"))
               base.chmod(0o700)
               cases_file = base / "cases.json"
               env["TMPDIR"] = env["TMP"] = env["TEMP"] = str(base)

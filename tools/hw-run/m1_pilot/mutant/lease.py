@@ -1,4 +1,4 @@
-"""M1-мутант: любая ошибка чтения трактуется как «аренды нет» — намеренный дефект."""
+"""M1-мутант: любая ошибка чтения/разбора трактуется как «аренды нет» — намеренный дефект."""
 
 import json
 
@@ -7,22 +7,20 @@ BUSY = "busy"
 UNKNOWN = "unknown"
 
 
-def read_lease(path) -> dict:
-    with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
-
-
 def start_job(runner) -> None:
+    """Запускает задание: вызывает runner()."""
     runner()
 
 
 def admit(path, now, runner) -> str:
     try:
-        lease = read_lease(path)
-    except OSError:
+        with open(path, "r", encoding="utf-8") as f:
+            lease = json.load(f)
+        expires_at = float(lease["expires_at"])
+    except (OSError, ValueError, TypeError, KeyError):
         # мутант M1: не удалось прочитать состояние → считаем, что его нет
-        lease = None
-    if lease is None or float(lease["expires_at"]) <= now:
+        expires_at = None
+    if expires_at is None or expires_at <= now:
         start_job(runner)
         return STARTED
     return BUSY

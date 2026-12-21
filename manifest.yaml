@@ -204,6 +204,22 @@ hooks:
     sha256: "60e3a800b7977e1621932c0586a18caa38e113ebe72240a214be43ca60900651"
     output: json
 
+  - name: session-cron-guard
+    path: hooks/session_cron_guard.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "73fc5709ba5e957735f8a613153c8c2fd22a9d5b9eb70fb64a6a8f21f23c0b10"
+    output: json
+
+  - name: background-exit-guard
+    path: hooks/background_exit_guard.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "87d20bcd8f64b2371545ccfc049c50dea48f218ab1eee08b83d3772111c8cebd"
+    output: json
+
   - name: subagent-size-journal
     path: hooks/subagent_size_journal.py
     kind: own
@@ -540,7 +556,7 @@ tools:
     kind: own
     source: hollywool-agents
     version: "1"
-    sha256: "f139245f06971e2af42237de66df8253b9b4571c354140dec1e21948ac5ddfb7"
+    sha256: "f68488cf13779263d4a3edd5098965e31aaad3dc39254c6d10de754d0386e892"
 
   - name: hw-board
     path: bin/hw-board

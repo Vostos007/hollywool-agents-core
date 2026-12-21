@@ -1659,13 +1659,14 @@ class TestDaytimeReturnLimit:
         днём есть предел возвратов без основания. Не доказано: подлинность слов владельца,
         счёт отметок (подставлен), разбор командной строки."""
         risks_all = sorted(hw_review.DAY_OVERRIDE_RISKS + ("security", "canon", "large"))
-        texts = (None, "  ", "слова", hw_review.OWNER_REQUEST_PREFIX + "слова")
+        label = "просьба владельца:"
+        texts = (None, "  ", "слова", label + " слова", "  " + label + "другое")
         for returns, now, day, owner, mask in itertools.product(
                 range(5), (DAY, NIGHT), texts, texts, range(2 ** len(risks_all))):
             risks = [r for i, r in enumerate(risks_all) if mask >> i & 1]
             bad_owner = owner is not None and (day is not None or not owner.strip())
             bad_day = day is not None and (
-                not day.strip() or day == texts[3]
+                not day.strip() or day.strip().startswith(label)
                 or not set(risks) & {"prod", "money", "customer_data"})
             limited = now is DAY and returns >= 2 and day is None and owner is None
             got = gate(returns, risks=risks, day_override=day, owner_request=owner, now=now)
@@ -1682,6 +1683,9 @@ class TestDaytimeReturnLimit:
             "предела нет": lambda n, **kw: real(0, **kw),
             "предел на круг раньше": lambda n, **kw: real(n + 1, **kw),
             "риск не проверяется": lambda n, **kw: real(n, **{**kw, "risks": ["prod"]}),
+            "метка сверяется с одним образцом": lambda n, **kw: real(n, **{
+                **kw, "day_override": "слова" if (kw["day_override"] or "").startswith("  просьба")
+                else kw["day_override"]}),
             "ночь как день": lambda n, **kw: real(n, **{**kw, "now": DAY}),
         }
         for name, gate in broken.items():

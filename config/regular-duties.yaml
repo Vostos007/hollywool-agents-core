@@ -9,7 +9,8 @@
 # накопитель — имя ДРУГОГО дела реестра, которое его читает), limit {path, max_bytes и/или
 # max_files} (для накопителей; ~ раскрывается), once_per_night (для every: 1d
 # одно выполнение в окне 23:00–06:00 Paris), prod (тревога будит владельца
-# ночью), timeout_s. Реестр с накопителем без потребителя, с потребителем вне
+# ночью), timeout_s, findings (true: stdout успешного дела — находка, её текст
+# уходит тревогой утром). Реестр с накопителем без потребителя, с потребителем вне
 # имён реестра или с потребителем — самим делом не загружается.
 # Накопители (верхний ключ accumulators) — журналы, очереди и долги, которые не
 # являются выходом дела. Поля записи: name (уникально и не совпадает с именами
@@ -123,6 +124,19 @@ duties:
     expect:
       rc: 0
     output: разбор — $XDG_STATE_HOME/hw-run/observation-archive/last.md (рядом last.json)
+    timeout_s: 600
+    prod: false
+  # Службы с постоянным таймером, которые не работают дольше суток (решение владельца
+  # 21.12.2026: «делай сейчас»). Только чтение systemd и журнала; текст уходит тревогой
+  # утром, новый набор служб — новая тревога, неизменный напоминает раз в неделю.
+  - name: failed-services
+    every: 1d
+    once_per_night: true  # каждую ночь: по every ночь пропускалась бы при раннем старте
+    command: [python3, tools/hw-run/failed_services.py]
+    findings: true
+    expect:
+      rc: 0
+    output: тревога found в карточке Orca hollywool-agents; пусто — все службы работают
     timeout_s: 600
     prod: false
   # The existing nightly loop runs at most two isolated fixture sessions per duty invocation.

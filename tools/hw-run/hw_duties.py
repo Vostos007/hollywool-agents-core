@@ -11,7 +11,9 @@ overdue (успеха нет дольше every + запас, включая «�
 уровня), consumer_missing (потребитель не найден или накопитель заявлен без
 потребителя; загрузчик такие реестры не пускает — проверки в check остаются
 на случай правки состояния мимо загрузчика), state_unreadable (файл состояния дела
-есть, но не прочитан — вместо ложных overdue/failed).
+есть, но не прочитан — вместо ложных overdue/failed), found (дело с findings: true
+отработало и напечатало находку: текст stdout и есть тревога; другой текст - новая
+тревога, даже если прежняя ещё не закрыта).
 
 Накопители — верхний ключ accumulators реестра: журналы, очереди и долги,
 которые не являются выходом дела (задача TruthSource #193). У записи имя
@@ -50,6 +52,7 @@ DEFAULT_TIMEOUT_S), каталог запуска — корень этого ч
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -60,6 +63,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -76,6 +80,8 @@ MIN_EVERY_S = 3600                    # реестр — для дел от ча
 MAX_EVERY_S = 365 * SPAN_UNITS["d"]
 OVERDUE_GRACE_S = SPAN_UNITS["d"]     # запас сверх every: один пропущенный ночной цикл не тревожит
 DEFAULT_TIMEOUT_S = 900.0
+FINDING_MAX = 6000                    # знаков находки в тревоге (карточка держит 10000)
+FINDING_READ_MAX = 1024 * 1024        # байт stdout, по которым считается ключ находки
 MAX_TIMEOUT_S = 6 * 3600
 SINK_TIMEOUT_S = 60.0
 SINK_LOCK_TIMEOUT_S = 10.0          # ожидание замка стока: дольше — отказ доставки
@@ -90,7 +96,7 @@ NIGHT_START_HOUR, NIGHT_END_HOUR = 22, 7
 ALERTS_FILE = "alerts.json"
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 DUTY_KEYS = {"name", "every", "command", "expect", "output", "consumer", "limit", "timeout_s",
-             "prod", "once_per_night"}
+             "prod", "once_per_night", "findings"}
 EXPECT_KEYS = {"rc", "receipt"}
 SINK_KEYS = {"cmd", "worktree"}
 LIMIT_KEYS = {"path", "max_bytes", "max_files"}
@@ -187,6 +193,9 @@ def _load_duty(raw, index: int) -> dict:
     once_per_night = raw.get("once_per_night", False)
     if not isinstance(once_per_night, bool) or (once_per_night and every_s != SPAN_UNITS["d"]):
         raise DutiesError(f"{where}: once_per_night — булево, true требует every: 1d")
+    findings = raw.get("findings", False)
+    if not isinstance(findings, bool):
+        raise DutiesError(f"{where}: findings — булево")
     limit = raw.get("limit")
     if limit is not None:
         if not isinstance(limit, dict):
@@ -218,6 +227,7 @@ def _load_duty(raw, index: int) -> dict:
         "timeout_s": float(timeout_s),
         "prod": prod,
         "once_per_night": once_per_night,
+        "findings": findings,
     }
 
 
@@ -403,7 +413,7 @@ def _write_json(path: Path, data: dict) -> None:
 
 
 UNREADABLE_KEY = "_unreadable"  # служебный ключ load_state: файл состояния дела не прочитан
-STATE_BOUND_KINDS = frozenset({"overdue", "failed"})  # тревоги, выводимые из состояния дела
+STATE_BOUND_KINDS = frozenset({"overdue", "failed", "found"})  # тревоги, выводимые из состояния дела
 
 
 def load_state(state_dir: Path) -> dict:
@@ -564,6 +574,13 @@ def check(registry: dict, state: dict, now: float) -> list[dict]:
             miss = st.get("last_miss")
             add("failed", "последний запуск неуспешен: "
                           + (miss or f"код {st.get('last_rc')}"))
+        finding = st.get("last_finding")
+        if duty.get("findings") and isinstance(finding, str) and finding:
+            # Последняя состоявшаяся проверка; сбой самой проверки находку не закрывает.
+            # Все находки идут в одну карточку: предел делится между такими делами.
+            share = FINDING_MAX // sum(bool(d.get("findings")) for d in registry["duties"])
+            add("found", _cut_finding(finding, share))
+            alerts[-1]["key"] += f":{st.get('last_finding_hash')}"
         limit = duty.get("limit")
         if limit:
             alerts.extend(_over_limit_alerts(duty["name"], limit, duty["prod"]))
@@ -584,6 +601,11 @@ def check(registry: dict, state: dict, now: float) -> list[dict]:
 # --- выполнение созревших дел --------------------------------------------------------------------
 
 
+def _cut_finding(text: str, limit: int) -> str:
+    cut = "… (список обрезан)"
+    return text if len(text) <= limit else text[:limit - len(cut)] + cut
+
+
 def _duty_path(path: str) -> Path:
     """Относительные пути реестра — от корня чекаута, как и cwd запускаемой команды:
     квитанцию пишет дело там, там же её ищет сторож, из любого каталога вызова."""
@@ -598,17 +620,42 @@ def _execute(duty: dict, runner=None) -> dict:
     try:
         # Своя группа процессов: по таймауту гасится всё дерево дела, а не только прямой
         # потомок (внук не переживает таймаут).
-        proc = subprocess.Popen(duty["command"], cwd=str(REPO_ROOT), stdin=subprocess.DEVNULL,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                start_new_session=True)
+        # Файл, а не канал: болтливое дело не встанет на заполненном канале.
+        with tempfile.TemporaryFile() if duty.get("findings") else contextlib.nullcontext() as out:
+            proc = subprocess.Popen(duty["command"], cwd=str(REPO_ROOT), stdin=subprocess.DEVNULL,
+                                    stdout=out or subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, start_new_session=True)
+            try:
+                rc = _wait_bounded(proc, duty["timeout_s"], out)
+            except subprocess.TimeoutExpired:
+                _kill_group(proc)
+                return {"rc": None, "timeout": True}
+            if rc is None:
+                _kill_group(proc)
+                return {"rc": None, "overflow": True}
+            if out is None:
+                return {"rc": rc}
+            out.seek(0)
+            stdout = out.read(FINDING_READ_MAX + 1)
+            return {"rc": rc, "overflow": len(stdout) > FINDING_READ_MAX,
+                    "stdout": stdout[:FINDING_READ_MAX].decode("utf-8", "replace")}
     except OSError as exc:
         return {"rc": None, "error": exc.strerror or type(exc).__name__}
-    try:
-        rc = proc.wait(timeout=duty["timeout_s"])
-    except subprocess.TimeoutExpired:
-        _kill_group(proc)
-        return {"rc": None, "timeout": True}
-    return {"rc": rc}
+
+
+def _wait_bounded(proc: subprocess.Popen, timeout_s: float, out) -> int | None:
+    """Код выхода; None - вывод перерос предел, и ждать дальше значит заполнять диск."""
+    if out is None:
+        return proc.wait(timeout=timeout_s)
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            return proc.wait(timeout=max(0.0, min(0.2, deadline - time.monotonic())))
+        except subprocess.TimeoutExpired:
+            if os.fstat(out.fileno()).st_size > FINDING_READ_MAX:
+                return None
+            if time.monotonic() >= deadline:
+                raise
 
 
 def _kill_group(proc: subprocess.Popen) -> None:
@@ -628,6 +675,8 @@ def _evaluate(duty: dict, result: dict) -> tuple[bool, str | None, str | None]:
     """(успех, причина неуспеха, хеш квитанции) по expect дела."""
     if result.get("timeout"):
         return False, f"таймаут после {duty['timeout_s']:g} с", None
+    if result.get("overflow"):  # хвост не прочитан: находка могла остаться в нём
+        return False, f"вывод больше {FINDING_READ_MAX} байт", None
     rc = result.get("rc")
     if rc is None:
         return False, f"запуск не состоялся: {result.get('error') or 'неизвестно'}", None
@@ -662,6 +711,11 @@ def run_due(registry: dict, state: dict, now: float, *, state_dir: Path, runner=
             "last_miss": miss,
             "last_success": now if ok else prev.get("last_success"),
         }
+        if ok and duty.get("findings"):
+            finding = _one_line(result.get("stdout") or "")
+            # Ключ - от полного текста: замена службы за краем обрезки видна как новый набор.
+            record["last_finding_hash"] = hashlib.sha256(finding.encode()).hexdigest()[:12]
+            record["last_finding"] = _cut_finding(finding, FINDING_MAX)
         if ok:
             record["last_receipt_hash"] = receipt_hash
         elif prev.get("last_receipt_hash") is not None:
@@ -677,7 +731,7 @@ def run_due(registry: dict, state: dict, now: float, *, state_dir: Path, runner=
 
 
 def _one_line(text) -> str:
-    return " ".join(str(text).split())
+    return " ".join(str(text).replace("\0", " ").split())  # NUL нельзя передать аргументом стока
 
 
 def format_message(alerts: list[dict]) -> str:
@@ -904,12 +958,16 @@ def cmd_check(registry_path=None, state_dir=None, sink_cmd: str | None = None,
         # отметки sent/pending сохраняются, иначе после восстановления чтения та же
         # неисправность ушла бы повторно (заметка ревью #837)
         unknown = {name for name, st in state.items() if isinstance(st, dict) and st.get(UNREADABLE_KEY)}
+        # состояние потеряно, а новая проверка ещё не удалась: прежняя находка не снята
+        no_finding = {duty["name"] for duty in registry["duties"] if duty.get("findings")
+                      and "last_finding" not in (state.get(duty["name"]) or {})}
 
         def state_bound(key: str) -> bool:
             """Ключ overdue/failed дела, чьё состояние не прочитано: только они зависят от
             состояния; over_limit и consumer_missing проверяются независимо от него."""
             name, _, kind = key.partition(":")
-            return name in unknown and kind in STATE_BOUND_KINDS
+            kind = kind.partition(":")[0]
+            return (name in unknown and kind in STATE_BOUND_KINDS) or (name in no_finding and kind == "found")
 
         def kept(key: str) -> bool:
             return key in current or state_bound(key)

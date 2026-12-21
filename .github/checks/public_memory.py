@@ -59,7 +59,7 @@ WRAPPER_INPUTS = (
 FULL_WORKFLOW = "70c46b1f38c710228c50080ce5c72d58ff5b79d2"
 
 
-REUSE_WORKFLOW = "0972ee4104835d6dc106deb769293fb52510afad"
+REUSE_WORKFLOW = "e2e322fa5657afc6ca52ba467d243f68ca1bac04"
 REUSE_WORKFLOWS = ("d20f6210b2398d9751924ee0fd17f027f015e013", "160c289fb6b7e16c5d602638d1d84c7fd38522ab", REUSE_WORKFLOW)
 
 # Separate reviewed pins because sibling fixtures differ in the public snapshot.

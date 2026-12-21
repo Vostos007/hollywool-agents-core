@@ -38,11 +38,13 @@ HOOK_NOISE = ROOT / "hooks" / "noise_rewrite.py"
 HOOK_GH_HINT = ROOT / "hooks" / "gh_watch_hint.py"
 HOOK_GUARD = ROOT / "hooks" / "no_hidden_agents.py"
 HOOK_NO_NAMED = ROOT / "hooks" / "no_named_subagents.py"
+HOOK_CRON = ROOT / "hooks" / "session_cron_guard.py"
+HOOK_BG_EXIT = ROOT / "hooks" / "background_exit_guard.py"
 HOOK_COMPACT = ROOT / "hooks" / "compact_after_dispatch.py"
 HOOK_DENY = ROOT / "hooks" / "deny-dangerous.sh"
 HOOK_OWNER = ROOT / "hooks" / "owner_question_gate.py"
 HOOK_ROLE = ROOT / "hooks" / "orchestrator_role_guard.py"
-OWNED_HOOKS = (HOOK_INSTRUCTIONS, HOOK_NOISE, HOOK_GH_HINT, HOOK_GUARD, HOOK_NO_NAMED, HOOK_COMPACT, HOOK_DENY, HOOK_OWNER, HOOK_ROLE)
+OWNED_HOOKS = (HOOK_INSTRUCTIONS, HOOK_NOISE, HOOK_GH_HINT, HOOK_GUARD, HOOK_NO_NAMED, HOOK_CRON, HOOK_BG_EXIT, HOOK_COMPACT, HOOK_DENY, HOOK_OWNER, HOOK_ROLE)
 # Хуки полос сняты 28.10.2026: переустановка убирает их записи из настроек, где бы они ни лежали.
 RETIRED_HOOK_NAMES = (
     "relay_kill_guard.py", "lane_thread_guard.py", "coordinator_card_after_compact.py",
@@ -149,6 +151,13 @@ def get_expected_entries() -> list[tuple[str, dict]]:
         ),
         ("PreToolUse", {"matcher": "Bash", "hooks": [{"type": "command", "command": hook_command(HOOK_GH_HINT), "timeout": 5}]}),
         ("PreToolUse", {"matcher": "Agent", "hooks": [{"type": "command", "command": hook_command(HOOK_NO_NAMED), "timeout": 5}]}),
+        # CronCreate дальше 2 часов не срабатывает (замер 21.12.2026):
+        # отказ с заменой на systemd-run. Только Claude - у Codex и AGY
+        # инструмента CronCreate нет, в их настройки запись не ставится.
+        ("PreToolUse", {"matcher": "CronCreate", "hooks": [{"type": "command", "command": hook_command(HOOK_CRON), "timeout": 5}]}),
+        # Фоновая команда с хвостом `; echo rc=$?` прячет код работы (замер 21.12.2026).
+        # Только Claude: поле run_in_background есть у его Bash.
+        ("PreToolUse", {"matcher": "Bash", "hooks": [{"type": "command", "command": hook_command(HOOK_BG_EXIT), "timeout": 5}]}),
         ("PreToolUse", {"matcher": "Bash", "hooks": [{"type": "command", "command": sh_hook_command(HOOK_DENY), "timeout": 5}]}),
         ("PreToolUse", {"matcher": "AskUserQuestion|ExitPlanMode", "hooks": [{"type": "command", "command": hook_command(HOOK_OWNER), "timeout": 5}]}),
         ("PreToolUse", {"matcher": "Write|Edit|MultiEdit|NotebookEdit", "hooks": [{"type": "command", "command": hook_command(HOOK_ROLE), "timeout": 5}]}),

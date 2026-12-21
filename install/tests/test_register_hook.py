@@ -382,3 +382,43 @@ def test_register_hook_removes_retired_lane_hooks_from_claude_and_codex(tmp_path
         assert "deny-dangerous.sh" in text
     assert "SessionStart" not in json.loads(sp.read_text(encoding="utf-8"))["hooks"]
     assert merge(tmp_path)["already"] is True
+
+
+def test_cron_guard_registered_once_idempotent_and_restored(tmp_path):
+    """Сторож разового CronCreate: PreToolUse с matcher CronCreate, только Claude."""
+    merge(tmp_path)
+    data = json.loads(settings_path(tmp_path).read_text(encoding="utf-8"))
+    groups = [g for g in data["hooks"]["PreToolUse"] if g.get("matcher") == "CronCreate"]
+    assert len(groups) == 1, "группа CronCreate одна"
+    assert len(groups[0]["hooks"]) == 1, "запись хука одна"
+    entry = groups[0]["hooks"][0]
+    assert entry["timeout"] == 5
+    assert "session_cron_guard.py" in entry["command"]
+    # у Codex и AGY инструмента CronCreate нет - записи быть не должно
+    assert "session_cron_guard" not in codex_settings_path(tmp_path).read_text(encoding="utf-8")
+    agy = tmp_path / ".gemini" / "config" / "hooks.json"
+    assert "session_cron_guard" not in agy.read_text(encoding="utf-8")
+    # повторная регистрация ничего не меняет
+    before = settings_path(tmp_path).read_text(encoding="utf-8")
+    assert merge(tmp_path)["already"] is True
+    assert settings_path(tmp_path).read_text(encoding="utf-8") == before
+    assert len([g for g in json.loads(before)["hooks"]["PreToolUse"]
+                if g.get("matcher") == "CronCreate" for h in g["hooks"]
+                if "session_cron_guard.py" in h["command"]]) == 1
+    # restore убирает запись
+    restore(tmp_path)
+    assert "session_cron_guard" not in settings_path(tmp_path).read_text(encoding="utf-8")
+
+
+def test_background_exit_guard_registered_once_for_claude_only(tmp_path, monkeypatch):
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    assert merge(tmp_path)["ok"]
+    name = "background_exit_guard.py"
+    groups = json.loads(settings_path(tmp_path).read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
+    assert [(g.get("matcher"), h["timeout"]) for g in groups for h in g["hooks"]
+            if name in h["command"]] == [("Bash", 5)]
+    assert name not in codex_settings_path(tmp_path).read_text(encoding="utf-8")
+    assert name not in (tmp_path / ".gemini/config/hooks.json").read_text(encoding="utf-8")
+    assert merge(tmp_path)["already"] is True
+    restore(tmp_path)
+    assert name not in settings_path(tmp_path).read_text(encoding="utf-8")

@@ -1346,3 +1346,150 @@ def test_unreadable_state_keeps_only_state_bound_sent_keys(tmp_path):
     sent = alerts_state(tmp_path)["sent"]
     assert "alpha:failed" in sent
     assert "alpha:over_limit" not in sent and "alpha:consumer_missing" not in sent
+
+
+# --- находки дел (findings: true) -----------------------------------------------------------------
+
+
+def _finding_run(tmp_path, text, now, rc=0):
+    reg = hw_duties.load_registry(write_registry(tmp_path, [duty(findings=True, every="1h")]))
+    state = hw_duties.load_state(tmp_path / "sd")
+    hw_duties.run_due(reg, state, now, state_dir=tmp_path / "sd",
+                      runner=lambda command, timeout_s: {"rc": rc, "stdout": text})
+    hw_duties.cmd_check(reg["path"], tmp_path / "sd", sink_cmd=sink_script(tmp_path), now=now)
+    return sink_lines(tmp_path)
+
+
+def test_finding_is_sent_once_and_changed_set_is_a_new_alert(tmp_path):
+    assert _finding_run(tmp_path, "", NOON) == []
+    lines = _finding_run(tmp_path, "упала a\n", NOON + 2 * HOUR)
+    assert len(lines) == 1 and "[alpha] found: упала a" in lines[0]
+    assert len(_finding_run(tmp_path, "упала a\n", NOON + 4 * HOUR)) == 1  # тот же набор молчит
+    lines = _finding_run(tmp_path, "упали a, b", NOON + 6 * HOUR)
+    assert len(lines) == 2 and "упали a, b" in lines[1]  # прежняя ещё открыта, новая дошла
+    assert len(_finding_run(tmp_path, "", NOON + 8 * HOUR)) == 2
+    assert len(_finding_run(tmp_path, "упала a", NOON + 9 * HOUR)) == 3  # вернулась после починки
+
+
+def test_failed_probe_reports_failure_and_keeps_the_finding(tmp_path):
+    _finding_run(tmp_path, "упала a", NOON)
+    lines = _finding_run(tmp_path, "мусор", NOON + 2 * HOUR, rc=2)
+    assert len(lines) == 2 and "[alpha] failed: " in lines[1] and "мусор" not in lines[1]
+    assert json.loads((tmp_path / "sd" / "alpha.json").read_text())["last_finding"] == "упала a"
+
+
+def test_night_finding_waits_for_morning(tmp_path):
+    night = ts(2026, 12, 2, 0, 0)
+    assert _finding_run(tmp_path, "упала a", night) == []
+    reg = hw_duties.load_registry(tmp_path / "duties.yaml")
+    hw_duties.cmd_check(reg["path"], tmp_path / "sd", sink_cmd=sink_script(tmp_path),
+                        now=night + 7 * HOUR + 300)
+    assert len(sink_lines(tmp_path)) == 1
+
+
+def test_unreadable_state_keeps_sent_finding(tmp_path):
+    _finding_run(tmp_path, "упала a", NOON)
+    path = tmp_path / "sd" / "alpha.json"
+    good = path.read_text()
+    path.write_text("{битое")
+    reg = hw_duties.load_registry(tmp_path / "duties.yaml")
+    sink = sink_script(tmp_path)
+    hw_duties.cmd_check(reg["path"], tmp_path / "sd", sink_cmd=sink, now=NOON + 60)
+    path.write_text(good)
+    hw_duties.cmd_check(reg["path"], tmp_path / "sd", sink_cmd=sink, now=NOON + 120)
+    assert sum("found" in line for line in sink_lines(tmp_path)) == 1
+
+
+def test_execute_captures_large_stdout_only_for_findings():
+    command = [sys.executable, "-c", "print('я' * 300000)"]
+    for findings in (True, False):
+        out = hw_duties._execute({"command": command, "timeout_s": 30, "findings": findings})
+        assert out["rc"] == 0 and ("stdout" in out) is findings
+        assert len(out.get("stdout", "")) <= hw_duties.FINDING_READ_MAX
+
+
+def test_oversized_output_is_a_failed_check_and_keeps_the_alert(tmp_path, monkeypatch):
+    monkeypatch.setattr(hw_duties, "FINDING_READ_MAX", 100)
+    reg = hw_duties.load_registry(write_registry(tmp_path, [duty(findings=True, every="1h")]))
+    for size, ok in ((100, True), (101, False)):
+        reg["duties"][0]["command"] = [sys.executable, "-c", f"print('x' + ' ' * {size - 2})"]
+        result = hw_duties._execute(reg["duties"][0])
+        assert hw_duties._evaluate(reg["duties"][0], result)[0] is ok, size
+    # весь путь: прежняя находка остаётся, а сбой проверки - отдельная тревога
+    _finding_run(tmp_path, "упала a", NOON)
+    before = json.loads((tmp_path / "sd" / "alpha.json").read_text())
+    hw_duties.run_due(reg, hw_duties.load_state(tmp_path / "sd"), NOON + 2 * HOUR, state_dir=tmp_path / "sd")
+    alerts = {a["kind"]: a["detail"] for a in hw_duties.check(
+        reg, hw_duties.load_state(tmp_path / "sd"), NOON + 2 * HOUR)}
+    assert before["last_finding"] == alerts["found"] == "упала a"
+    assert "вывод больше" in alerts["failed"]
+
+
+@pytest.mark.parametrize("count", [1, 2, 3, 5])
+def test_long_findings_of_several_duties_all_fit_the_card(tmp_path, count):
+    names = [f"duty{i}" for i in range(count)]
+    reg = hw_duties.load_registry(write_registry(
+        tmp_path, [duty(name=name, findings=True, every="1h") for name in names]))
+    hw_duties.run_due(reg, {}, NOON, state_dir=tmp_path / "sd",
+                      runner=lambda command, timeout_s: {"rc": 0, "stdout": "упала " + "x" * 50_000})
+    message = hw_duties.format_message(hw_duties.check(reg, hw_duties.load_state(tmp_path / "sd"), NOON))
+    assert len(message) < hw_duties.CARD_COMMENT_MAX
+    assert all(f"[{name}] found: упала" in message for name in names)
+
+
+def test_endless_output_is_stopped_before_the_timeout():
+    command = [sys.executable, "-c", "import sys\nwhile True: sys.stdout.write('x' * 65536)"]
+    started = time.monotonic()
+    result = hw_duties._execute({"command": command, "timeout_s": 60, "findings": True})
+    assert result == {"rc": None, "overflow": True} and time.monotonic() - started < 20
+    assert "вывод больше" in hw_duties._evaluate({"timeout_s": 60, "expect_rc": 0}, result)[1]
+
+
+def test_silent_duty_with_findings_still_times_out():
+    command = [sys.executable, "-c", "import time; time.sleep(30)"]
+    assert hw_duties._execute({"command": command, "timeout_s": 0.5, "findings": True}) == {
+        "rc": None, "timeout": True}
+
+
+def test_duty_without_findings_needs_no_temporary_file(monkeypatch):
+    def broken(*args, **kwargs):
+        raise OSError(28, "нет места")
+    monkeypatch.setattr(hw_duties.tempfile, "TemporaryFile", broken)
+    assert hw_duties._execute({"command": ["true"], "timeout_s": 30}) == {"rc": 0}
+    assert hw_duties._execute({"command": ["true"], "timeout_s": 30, "findings": True})["rc"] is None
+
+
+def test_nul_byte_in_finding_is_delivered(tmp_path):
+    lines = _finding_run(tmp_path, "упала a\0b", NOON)
+    assert len(lines) == 1 and "упала a b" in lines[0]
+
+
+def test_replacement_beyond_the_cut_is_a_new_alert(tmp_path):
+    head = "упали: " + "x" * hw_duties.FINDING_MAX
+    assert len(_finding_run(tmp_path, head + " a", NOON)) == 1
+    lines = _finding_run(tmp_path, head + " b", NOON + 2 * HOUR)
+    assert len(lines) == 2 and "список обрезан" in lines[1]
+
+
+def test_lost_state_and_failed_probe_do_not_resend_the_finding(tmp_path):
+    _finding_run(tmp_path, "упала a", NOON)
+    (tmp_path / "sd" / "alpha.json").write_text("{битое")
+    _finding_run(tmp_path, "", NOON + 2 * HOUR, rc=2)
+    lines = _finding_run(tmp_path, "упала a", NOON + 4 * HOUR)
+    assert sum("found" in line for line in lines) == 1
+
+
+def test_findings_must_be_boolean(tmp_path):
+    with pytest.raises(hw_duties.DutiesError, match="findings"):
+        hw_duties.load_registry(write_registry(tmp_path, [duty(findings="yes")]))
+
+
+def test_real_registry_has_failed_services_duty():
+    reg = hw_duties.load_registry()
+    entry = next(d for d in reg["duties"] if d["name"] == "failed-services")
+    assert entry["findings"] is True and entry["prod"] is False
+    yesterday, today = ts(2026, 12, 21, 0, 2), ts(2026, 12, 22, 0, 1)  # меньше суток
+    state = st("failed-services", last_started=yesterday, last_success=yesterday)
+    assert entry in hw_duties.due(reg, state, today)
+    assert entry not in hw_duties.due(reg, state, yesterday + HOUR)
+    assert (Path(hw_duties.__file__).parents[2] / entry["command"][1]).is_file()

@@ -212,6 +212,30 @@ def _resolve_worktree_path(worktree_id: str, deadline: float, cli: str,
 
 
 _NOT_A_REPO = "fatal: not a git repository (or any of the parent directories): .git"
+_NOT_A_REPO_BOUNDARY_PREFIX = "fatal: not a git repository (or any parent up to mount point "
+_NOT_A_REPO_BOUNDARY_LINE2 = "Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set)."
+
+
+def _is_not_a_git_repo(stderr_text: str) -> bool:
+    """Точное доказательство git, что путь не внутри репозитория: либо однострочный
+    ответ до корня ФС, либо двухстрочный ответ при остановке на границе монтирования
+    (например, отдельный tmpfs на /tmp). Ровно один необязательный завершающий LF,
+    без лишних пустых строк и прочих разделителей строк (VT/FF/CR/U+2028)."""
+    if any(ch in stderr_text for ch in ("\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029", "\x00")):
+        return False
+    body = stderr_text[:-1] if stderr_text.endswith("\n") else stderr_text
+    if body == _NOT_A_REPO:
+        return True
+    lines = body.split("\n")
+    if (
+        len(lines) == 2
+        and lines[0].startswith(_NOT_A_REPO_BOUNDARY_PREFIX)
+        and lines[0].endswith(")")
+        and lines[1] == _NOT_A_REPO_BOUNDARY_LINE2
+    ):
+        mount = lines[0][len(_NOT_A_REPO_BOUNDARY_PREFIX):-1]
+        return mount.startswith("/")
+    return False
 
 
 def _candidate_common_dir(path: str, timeout_s: float) -> str:
@@ -220,9 +244,9 @@ def _candidate_common_dir(path: str, timeout_s: float) -> str:
     repository». Любой другой исход (таймаут, отказ в доступе, прочая
     ошибка) — CapError("record_unchecked"): кандидат не проверен, список
     неполный (круг 9). Доказательства (круг 10): lstat — именно
-    FileNotFoundError (EACCES и прочее — не проверен); git — stderr
-    ровно из одной строки _NOT_A_REPO (путь в тексте других ошибок не
-    принимается за диагноз)."""
+    FileNotFoundError (EACCES и прочее — не проверен); git — точный
+    ответ _is_not_a_git_repo (путь в тексте других ошибок не принимается
+    за диагноз)."""
     try:
         os.lstat(path)
     except FileNotFoundError:
@@ -244,7 +268,7 @@ def _candidate_common_dir(path: str, timeout_s: float) -> str:
         out = res.stdout[:-1] if res.stdout.endswith(b"\n") else res.stdout
         if res.returncode == 0 and out:
             return str(Path(os.fsdecode(out)).resolve())
-        not_a_repo = res.stderr.decode("utf-8", "replace").strip() == _NOT_A_REPO
+        not_a_repo = _is_not_a_git_repo(res.stderr.decode("utf-8", "replace"))
     except (OSError, ValueError, TypeError, AttributeError, RuntimeError) as exc:
         raise CapError("record_unchecked") from exc
     if res.returncode == 128 and not_a_repo:

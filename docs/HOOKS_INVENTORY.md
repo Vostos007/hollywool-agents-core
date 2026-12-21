@@ -47,6 +47,8 @@ stdin и печатают ответ (синтетический JSON на stdin
 | PreToolUse | Write\|Edit\|NotebookEdit | `~/.claude/hooks/orchestrator_role_guard.py` | default | сторож роли координатора («работы руками исполнителей») | ECC |
 | PreToolUse / PostToolUse | Edit\|Write\|MultiEdit\|NotebookEdit | прямой `python3 ~/.config/hollywool-agents/home/hooks/subagent_code_cap.py` (→ main-tools; не через обёртку) | 10 | потолок кода субагента по фактическим строкам | ECC |
 | PreToolUse | Agent | guarded `hooks/no_named_subagents.py` | 5 | отказ Agent с непустым `name` (teammate-зависание) | ECC (жизненный цикл субагентов) |
+| PreToolUse | CronCreate | guarded `hooks/session_cron_guard.py` | 5 | отказ CronCreate, который не сработает в пределах 120 минут — расписание в памяти чата живёт только при простое (замер 21.12.2026: пропали 20 из 55 разовых и 4 из 5 повторяющихся с первым запуском ≥2 ч); замена — systemd-run или реестр регулярных дел | ECC (verification) |
+| PreToolUse | Bash | guarded `hooks/background_exit_guard.py` | 5 | отказ фоновой команды с хвостом `; echo rc=$?`: код работы скрыт, уведомление всегда «успех» (замер 21.12.2026: такой хвост у 101 из 1857; однозначные случаи, 83 на архиве, получают отказ, сомнительные пропускаются) | ECC (verification) |
 | SessionStart | — | `~/.claude/hooks/sync_plugin_cache.py` | default | досыпает кэш включённым плагинам | нет |
 | SessionStart | — | `~/.claude/hooks/task_observer_session.sh` | default | активация task-observer, additionalContext | нет |
 | SessionStart, SubagentStart | — | `~/.codex/code-index/navigation.py session` | 30 | жизненный цикл codegraph/serena MCP | нет |
