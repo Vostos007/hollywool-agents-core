@@ -194,6 +194,8 @@ DAY_START_HOUR = 7
 DAY_END_HOUR = 23
 DAY_RETURN_LIMIT = 2
 DAY_OVERRIDE_RISKS = ("prod", "money", "customer_data")
+# Метка в поле day_override квитанции: основание — прямая просьба владельца, а не риск.
+OWNER_REQUEST_PREFIX = "просьба владельца: "
 NIGHT_WINDOW_TEXT = "23:00–07:00 Paris"
 NO_ORIGIN_MAIN_TEXT = "нет origin/main: дневной предел не определить, сделай git fetch origin"
 SHALLOW_TEXT = "копия неполная (shallow): дневной предел не определить, сделай git fetch --unshallow"
@@ -294,6 +296,7 @@ def count_branch_returns(repo: Path) -> int:
 
 
 def daytime_return_problem(repo: Path, *, risks=(), day_override: str | None = None,
+                           owner_request: str | None = None,
                            now: datetime | None = None) -> str | None:
     """Почему ревью нельзя запускать сейчас (#866, п. 2; #869-2; #869, круг 2), или None.
     Днём [07:00, 23:00) Europe/Paris третий и следующие круги ревью ветки не запускаются:
@@ -301,7 +304,15 @@ def daytime_return_problem(repo: Path, *, risks=(), day_override: str | None = N
     отказывает до вызова ревьюера; нет origin/main — тот же отказ (DayGateRefusal,
     код 2): предел не определён. Ночью предела нет. --day-override ПРИЧИНА снимает предел
     только вместе с --review-risk из prod/money/customer_data; причина затем пишется
-    в квитанцию (поле day_override)."""
+    в квитанцию (поле day_override). --owner-request СЛОВА снимает предел при любом риске:
+    владелец сам попросил дневной круг (решение владельца 21.12.2026); слова пишутся туда же
+    с меткой OWNER_REQUEST_PREFIX. Подлинность слов здесь не проверяется."""
+    if owner_request is not None and day_override is not None:
+        return "--owner-request и --day-override вместе не задаются: назови одно основание"
+    if owner_request is not None and not owner_request.strip():
+        return "--owner-request: приведи слова владельца"
+    if day_override is not None and day_override.strip().startswith(OWNER_REQUEST_PREFIX.strip()):
+        return "--day-override не принимает метку просьбы владельца: используй --owner-request"
     if day_override is not None and not day_override.strip():
         return "--day-override: укажи причину дневного третьего круга"
     if day_override is not None and not any(risk in DAY_OVERRIDE_RISKS for risk in risks):
@@ -310,7 +321,7 @@ def daytime_return_problem(repo: Path, *, risks=(), day_override: str | None = N
     if not is_daytime(now):
         return None
     returns = count_branch_returns(repo)
-    if returns < DAY_RETURN_LIMIT or day_override is not None:
+    if returns < DAY_RETURN_LIMIT or day_override is not None or owner_request is not None:
         return None
     word = "возврата" if returns % 10 in (2, 3, 4) and returns % 100 not in (12, 13, 14) else "возвратов"
     return (f"дневной предел кругей ревью: на ветке уже {returns} {word} — "
@@ -2775,7 +2786,7 @@ def m1_hint(repo: Path, head: str, *, script: Path | None = None, timeout: float
 
 def run_review(repo: Path, brief: Path, *, runner, state_dir: Path, sessions_dir: Path | None = None,
                reviewer: str = CODEX_REVIEWER, day_override: str | None = None,
-               **authorship) -> tuple[dict | None, list[str]]:
+               owner_request: str | None = None, **authorship) -> tuple[dict | None, list[str]]:
     """Ревью одного чекаута. Дневной предел кругей и неверное --day-override поднимают
     DayGateRefusal (main() отвечает кодом 2, #866, п. 2); на время ревью в git-каталоге
     копии стоит hw-review.lock (#866, п. 3)."""
@@ -2812,8 +2823,10 @@ def run_review(repo: Path, brief: Path, *, runner, state_dir: Path, sessions_dir
         # счёт возвратов — под замком: возврат, опубликованный соседним ревью этой копии
         # между проверкой и захватом, не проходит мимо предела (#869, круг 4, находка 3)
         if problem := daytime_return_problem(repo, risks=context["declared_risks"],
-                                             day_override=day_override):
+                                             day_override=day_override, owner_request=owner_request):
             raise DayGateRefusal(problem)
+        if owner_request is not None:
+            day_override = OWNER_REQUEST_PREFIX + owner_request.strip()
         if reviewer == CLAUDE_REVIEWER:
             return run_claude_review(repo, runner=runner, state_dir=state_dir, head=head, text=text,
                                      brief_sha256=brief_sha256, context=context, day_override=day_override)
@@ -2967,6 +2980,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--day-override", metavar="REASON", default=None,
                         help="причина дневного третьего круга ревью: только вместе с --review-risk "
                              "из prod/money/customer_data; пишется в квитанцию (#866)")
+    parser.add_argument("--owner-request", metavar="WORDS", default=None,
+                        help="дословная просьба владельца провести этот круг днём (любой риск); "
+                             "только если владелец попросил сам; пишется в квитанцию")
     add_author_args(parser)
     args = parser.parse_args(argv)
     state = args.state or default_state_dir()
@@ -2974,6 +2990,7 @@ def main(argv: list[str] | None = None) -> int:
         runner = _claude_real_runner if args.reviewer == CLAUDE_REVIEWER else _real_runner
         receipt, reasons = run_review(args.repo, args.brief, runner=runner, state_dir=state,
                                       reviewer=args.reviewer, day_override=args.day_override,
+                                      owner_request=args.owner_request,
                                       **context_args(args))
     except DayGateRefusal as exc:
         print(f"квитанция не записана:\n- {exc}")

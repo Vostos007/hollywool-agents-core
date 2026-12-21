@@ -39,6 +39,7 @@ def test_preview_is_read_only_and_hosted():
     ("import pytest\n@pytest.mark.skip(reason='skip')\ndef test_skip(): pass", False),
     ("import pytest\n@pytest.mark.xfail\ndef test_expected(): assert False", False),
     ("import pytest\n@pytest.mark.xfail\ndef test_unexpected(): pass", False),
+    ("import os\nos._exit(0)", False),
     ("def test_broken(:", False),
 ])
 def test_exported_command(tmp_path, body, ok):
@@ -50,7 +51,8 @@ def test_exported_command(tmp_path, body, ok):
         (tmp_path / "test_sample.py").write_text(body)
         (tmp_path / "other_test.py").write_text("def test_also_runs(): pass")
         subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
-    env = {"PATH": f"{Path(sys.executable).parent}:{os.defpath}", "HOME": str(tmp_path), "PYTHONPATH": os.pathsep.join(sys.path),
+    pypath = os.pathsep.join(dict.fromkeys(p for p in sys.path if p and not p.startswith(("/tmp", str(tmp_path.parent)))))
+    env = {"PATH": f"{Path(sys.executable).parent}:{os.defpath}", "HOME": str(tmp_path), "PYTHONPATH": pypath,
            "RUNNER_TEMP": str(tmp_path), "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
     result = subprocess.run(["bash", "-c", JOB["steps"][-1]["run"]], env=env, cwd=tmp_path,
                             capture_output=True, text=True, check=False)
@@ -71,11 +73,84 @@ def test_nightly_scope(tmp_path, duplicate):
     if duplicate:
         (tmp_path / "conftest.py").write_text("def pytest_collection_modifyitems(items): items.append(items[0])")
     subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    pypath = os.pathsep.join(dict.fromkeys(p for p in sys.path if p and not p.startswith(("/tmp", str(tmp_path.parent)))))
     env = {"PATH": f"{Path(sys.executable).parent}:{os.defpath}", "HOME": str(tmp_path),
-           "PYTHONPATH": os.pathsep.join(sys.path), "GITHUB_EVENT_NAME": "schedule",
+           "PYTHONPATH": pypath, "GITHUB_EVENT_NAME": "schedule",
            "RUNNER_TEMP": str(tmp_path), "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
     result = subprocess.run(["bash", "-c", JOB["steps"][-1]["run"]], env=env, cwd=tmp_path,
                             capture_output=True, text=True, check=False)
     assert result.returncode == int(duplicate), result.stdout + result.stderr
     assert ("Duplicate test" in result.stdout + result.stderr) == duplicate
     assert result.stdout.count("CASE ") == 2
+
+
+@pytest.mark.parametrize(("mode", "ok", "needle"), [
+    ("ok", True, "TOTAL_UNIQUE_CASES=10"),
+    ("unicode_sep", True, "TOTAL_UNIQUE_CASES=10"),
+    ("missing_report", False, "no verified case report"),
+    ("skip", False, ""),
+    ("cross_shard_dup", False, "Duplicate test across shards"),
+])
+def test_parallel_shards_verify_reports_and_nodeids(tmp_path, mode, ok, needle):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    for i in range(10):
+        name = f"test_shard_{i:02d}.py"
+        body = f"def test_ok_{i}(): pass\n"
+        if mode == "unicode_sep" and i in (1, 2):
+            name = f"test_u\u2028{i}.py"
+        elif mode == "missing_report" and i == 0:
+            body = "import os\nos._exit(0)\n"
+        elif mode == "skip" and i == 3:
+            body = "import pytest\n@pytest.mark.skip(reason='skip')\ndef test_s(): pass\n"
+        (tmp_path / name).write_text(body, encoding="utf-8")
+    if mode == "cross_shard_dup":
+        (tmp_path / "conftest.py").write_text(
+            "def pytest_collection_modifyitems(items):\n"
+            "    for item in items:\n"
+            "        if item.name in ('test_ok_0', 'test_ok_1'):\n"
+            "            if hasattr(item, '_id'):\n"
+            "                item._id = 'shared::test_dup'\n"
+            "            item._nodeid = 'shared::test_dup'\n",
+            encoding="utf-8",
+        )
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    pypath = os.pathsep.join(dict.fromkeys(p for p in sys.path if p and not p.startswith(("/tmp", str(tmp_path.parent)))))
+    env = {"PATH": f"{Path(sys.executable).parent}:{os.defpath}", "HOME": str(tmp_path), "PYTHONPATH": pypath,
+           "RUNNER_TEMP": str(tmp_path), "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
+    result = subprocess.run(["bash", "-c", JOB["steps"][-1]["run"]], env=env, cwd=tmp_path,
+                            capture_output=True, text=True, check=False)
+    assert (result.returncode == 0) == ok, result.stdout + result.stderr
+    if needle:
+        assert needle in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("mode", [0o500, 0o400, 0o000])
+def test_shard_cleanup_handles_unreadable_dirs_without_following_symlinks(tmp_path, mode):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    victim = outside / "keep.txt"
+    victim.write_text("safe", encoding="utf-8")
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    (repo / "test_perm.py").write_text(
+        "import os\n"
+        "from pathlib import Path\n"
+        "def test_makes_locked_dir():\n"
+        "    root = Path(os.environ['TMPDIR']) / 'locked'\n"
+        "    child = root / 'sub'\n"
+        "    child.mkdir(parents=True)\n"
+        "    (child / 'f').write_text('x')\n"
+        f"    (root / 'link').symlink_to({str(outside)!r})\n"
+        f"    child.chmod({mode:#o})\n"
+        f"    root.chmod({mode:#o})\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    pypath = os.pathsep.join(dict.fromkeys(p for p in sys.path if p and not p.startswith(("/tmp", str(tmp_path.parent)))))
+    env = {"PATH": f"{Path(sys.executable).parent}:{os.defpath}", "HOME": str(tmp_path), "PYTHONPATH": pypath,
+           "RUNNER_TEMP": str(tmp_path), "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
+    result = subprocess.run(["bash", "-c", JOB["steps"][-1]["run"]], env=env, cwd=repo,
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert victim.read_text(encoding="utf-8") == "safe"

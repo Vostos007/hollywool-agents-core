@@ -59,6 +59,13 @@ jobs:
         if: steps.recent.outputs.reuse != 'true'
         run: |
           set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap passt
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          chmod go-w "$HOME"
+          priv_tmp="$HOME/.priv-tmp"
+          install -d -m 700 "$priv_tmp"
+          printf 'TMPDIR=%s\nTMP=%s\nTEMP=%s\n' "$priv_tmp" "$priv_tmp" "$priv_tmp" >> "$GITHUB_ENV"
           python3 -m pip install --disable-pip-version-check pytest==9.2.0 pyyaml==6.0.4 iniconfig==2.3.1 packaging==26.4 pluggy==1.7.0 pygments==2.21.0 certifi==2026.11.20 charset_normalizer==3.5.3 idna==3.20 requests==2.34.2 urllib3==2.8.0
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 2 -o scanner.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
@@ -69,16 +76,27 @@ jobs:
         if: steps.recent.outputs.reuse != 'true'
         run: |
           set -euo pipefail
+          unset XDG_CONFIG_HOME CODEX_HOME
+          cleanup_priv_tmp() {
+            if [ -d "$HOME/.priv-tmp" ] && [ ! -L "$HOME/.priv-tmp" ]; then
+              chmod -R u+w "$HOME/.priv-tmp" 2>/dev/null || true
+              rm -rf -- "$HOME/.priv-tmp"
+            fi
+          }
+          trap cleanup_priv_tmp EXIT
           export REPO_SPLIT_TEST_GITLEAKS="$RUNNER_TEMP/gitleaks"
           python3 - <<'PY'
+          import concurrent.futures
+          import json
           import os
+          import shutil
           import subprocess
           import sys
+          import tempfile
           from pathlib import Path
-          import pytest
 
           paths = subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0")
-          suites = [p for p in paths if Path(p).name.startswith("test_") and p.endswith(".py") or p.endswith("_test.py")]
+          suites = sorted(p for p in paths if Path(p).name.startswith("test_") and p.endswith(".py") or p.endswith("_test.py"))
           if os.environ.get("GITHUB_EVENT_NAME") == "schedule":
               nightly = ["tools/memory/tests/test_memclean.py", "tools/memory/tests/test_obsarchive.py"]
               if not set(nightly).issubset(suites):
@@ -87,23 +105,82 @@ jobs:
           if not suites:
               sys.exit("No exported tests")
 
-          class Coverage:
-              def __init__(self):
-                  self.seen = set()
+          workers = 1 if len(suites) <= 8 else min(4, max(1, os.cpu_count() or 1))
+          script = (
+              "import json, os, sys, pytest\n"
+              "cases_file, *suites = sys.argv[1:]\n"
+              "class Coverage:\n"
+              "    def __init__(self): self.seen = set()\n"
+              "    @pytest.hookimpl(tryfirst=True)\n"
+              "    def pytest_runtest_logstart(self, nodeid, location):\n"
+              "        if nodeid in self.seen: pytest.exit('Duplicate test', returncode=1)\n"
+              "        self.seen.add(nodeid)\n"
+              "        print('CASE', nodeid, flush=True)\n"
+              "    def pytest_sessionfinish(self, session, exitstatus):\n"
+              "        stats = session.config.pluginmanager.getplugin('terminalreporter').stats\n"
+              "        passed = len(stats.get('passed', []))\n"
+              "        with open(cases_file, 'w', encoding='utf-8') as fh:\n"
+              "            json.dump(sorted(self.seen), fh, ensure_ascii=False)\n"
+              "        if (not passed or passed != session.testscollected or len(self.seen) != passed or\n"
+              "                any(stats.get(k) for k in ('skipped', 'deselected', 'xfailed', 'xpassed'))):\n"
+              "            session.exitstatus = pytest.ExitCode.TESTS_FAILED\n"
+              "sys.exit(pytest.main(['-q', '-rs', '--', *suites], plugins=[Coverage()]))\n"
+          )
 
-              @pytest.hookimpl(tryfirst=True)
-              def pytest_runtest_logstart(self, nodeid, location):
-                  if nodeid in self.seen:
-                      pytest.exit("Duplicate test", returncode=1)
-                  self.seen.add(nodeid)
-                  print("CASE", nodeid, flush=True)
+          def _rmtree_writable(path):
+              stack = [str(path)]
+              while stack:
+                  cur = stack.pop()
+                  if os.path.islink(cur) or not os.path.isdir(cur):
+                      continue
+                  os.chmod(cur, 0o700)
+                  with os.scandir(cur) as it:
+                      for entry in it:
+                          if not entry.is_symlink() and entry.is_dir(follow_symlinks=False):
+                              stack.append(entry.path)
+              shutil.rmtree(path)
 
-              def pytest_sessionfinish(self, session, exitstatus):
-                  stats = session.config.pluginmanager.getplugin("terminalreporter").stats
-                  passed = len(stats.get("passed", []))
-                  if (not passed or passed != session.testscollected or len(self.seen) != passed or
-                          any(stats.get(key) for key in ("skipped", "deselected", "xfailed", "xpassed"))):
-                      session.exitstatus = pytest.ExitCode.TESTS_FAILED
+          def launch(idx):
+              shard = suites[idx::workers]
+              env = dict(os.environ)
+              base = Path(tempfile.mkdtemp(prefix=f"shard-{idx}-"))
+              base.chmod(0o700)
+              cases_file = base / "cases.json"
+              env["TMPDIR"] = env["TMP"] = env["TEMP"] = str(base)
+              try:
+                  proc = subprocess.run([sys.executable, "-c", script, str(cases_file), *shard], env=env, capture_output=True, text=True)
+                  cases = None
+                  if cases_file.is_file():
+                      try:
+                          parsed = json.loads(cases_file.read_text(encoding="utf-8"))
+                          if isinstance(parsed, list) and all(isinstance(item, str) for item in parsed):
+                              cases = parsed
+                      except Exception:
+                          cases = None
+              finally:
+                  _rmtree_writable(base)
+              return idx, proc.returncode, proc.stdout, proc.stderr, cases
 
-          sys.exit(pytest.main(["-q", "-rs", "--", *suites], plugins=[Coverage()]))
+          failed = False
+          seen = set()
+          with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+              for idx, rc, out, err, cases in pool.map(launch, range(workers)):
+                  if out:
+                      print(out, end="" if out.endswith("\n") else "\n")
+                  if err:
+                      print(err, file=sys.stderr, end="" if err.endswith("\n") else "\n")
+                  if not cases:
+                      print(f"Shard {idx + 1}/{workers} produced no verified case report", file=sys.stderr)
+                      failed = True
+                  else:
+                      for nodeid in cases:
+                          if nodeid in seen:
+                              print(f"Duplicate test across shards: {nodeid}", file=sys.stderr)
+                              failed = True
+                          seen.add(nodeid)
+                  if rc != 0:
+                      print(f"Shard {idx + 1}/{workers} failed with rc={rc}", file=sys.stderr)
+                      failed = True
+          print(f"TOTAL_UNIQUE_CASES={len(seen)}", flush=True)
+          sys.exit(1 if failed or not seen else 0)
           PY

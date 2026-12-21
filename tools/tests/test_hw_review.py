@@ -1,6 +1,7 @@
 """П9: квитанции Codex по журналу, машинному stdout и HEAD. Все запуски подставные."""
 import hashlib
 import io
+import itertools
 import json
 import stat
 import os
@@ -1651,6 +1652,61 @@ class TestDaytimeReturnLimit:
                                                 day_override="прод упал, ждать ночи нельзя")
         assert receipt is not None and reasons == []
         assert receipt["day_override"] == "прод упал, ждать ночи нельзя"
+
+    @staticmethod
+    def _check_gate(gate):
+        """Полный перебор входов решения: отказ ровно тогда, когда основание неверно или
+        днём есть предел возвратов без основания. Не доказано: подлинность слов владельца,
+        счёт отметок (подставлен), разбор командной строки."""
+        risks_all = sorted(hw_review.DAY_OVERRIDE_RISKS + ("security", "canon", "large"))
+        texts = (None, "  ", "слова", hw_review.OWNER_REQUEST_PREFIX + "слова")
+        for returns, now, day, owner, mask in itertools.product(
+                range(5), (DAY, NIGHT), texts, texts, range(2 ** len(risks_all))):
+            risks = [r for i, r in enumerate(risks_all) if mask >> i & 1]
+            bad_owner = owner is not None and (day is not None or not owner.strip())
+            bad_day = day is not None and (
+                not day.strip() or day == texts[3]
+                or not set(risks) & {"prod", "money", "customer_data"})
+            limited = now is DAY and returns >= 2 and day is None and owner is None
+            got = gate(returns, risks=risks, day_override=day, owner_request=owner, now=now)
+            assert (got is not None) == (bad_owner or bad_day or limited), (
+                returns, now, day, owner, risks, got)
+
+    def test_gate_holds_for_every_input_and_the_check_rejects_broken_gates(self, monkeypatch):
+        def real(returns, **kw):
+            monkeypatch.setattr(hw_review, "count_branch_returns", lambda repo: returns)
+            return hw_review.daytime_return_problem(Path("."), **kw)
+        self._check_gate(real)
+        broken = {
+            "просьба не действует": lambda n, **kw: real(n, **{**kw, "owner_request": None}),
+            "предела нет": lambda n, **kw: real(0, **kw),
+            "предел на круг раньше": lambda n, **kw: real(n + 1, **kw),
+            "риск не проверяется": lambda n, **kw: real(n, **{**kw, "risks": ["prod"]}),
+            "ночь как день": lambda n, **kw: real(n, **{**kw, "now": DAY}),
+        }
+        for name, gate in broken.items():
+            with pytest.raises(AssertionError):
+                self._check_gate(gate)
+                pytest.fail(f"проверка пропустила сломанный вариант: {name}", pytrace=False)
+
+    def test_owner_request_runs_the_third_daytime_round_and_is_recorded(self, world, monkeypatch):
+        _branch_with_returns(world)
+        monkeypatch.setattr(hw_review, "is_daytime", lambda now=None: True)
+        monkeypatch.setenv("HW_REVIEW_STATE", str(world.state))
+        receipt, reasons = hw_review.run_review(world.repo, world.brief, runner=world.runner,
+                                                state_dir=world.state, sessions_dir=world.sessions,
+                                                author_families=["glm"], owner_request=" ревью сейчас ")
+        assert receipt is not None and reasons == [] and len(world.calls) == 1
+        assert receipt["day_override"] == "просьба владельца: ревью сейчас"
+
+    def test_cli_exit_2_for_empty_owner_request(self, world, capsys, monkeypatch):
+        _branch_with_returns(world)
+        monkeypatch.setattr(hw_review, "is_daytime", lambda now=None: True)
+        monkeypatch.setenv("HW_REVIEW_STATE", str(world.state))
+        code = hw_review.main(["--repo", str(world.repo), "--brief", str(world.brief),
+                               "--author-family", "glm", "--owner-request", " "])
+        assert code == 2 and world.calls == []
+        assert "слова владельца" in capsys.readouterr().out
 
     def test_cli_refuses_the_third_round_with_exit_2(self, world, capsys, monkeypatch):
         _branch_with_returns(world)
