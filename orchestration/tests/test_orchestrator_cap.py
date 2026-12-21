@@ -339,12 +339,14 @@ def test_ordering_working_first_then_freshest_done(repos, fake_orca):
     assert [record["orca_id"] for record in records] == ["s-work", "done-new", "done-old"]
 
 
-def test_open_sessions_errors_raise_cap_error(repos, tmp_path, monkeypatch):
+def test_open_sessions_errors_raise_cap_error(repos, tmp_path, monkeypatch, fake_orca):
     repo, _, _ = repos
+    fake_orca([])
     # не репозиторий: git common dir не определён
     with pytest.raises(orchestrator_cap.CapError, match="no_common_dir"):
         orchestrator_cap.open_sessions("codex", str(tmp_path / "not-a-repo"))
     # нет CLI: Orca недоступна
+    monkeypatch.delenv("ORCA_CLI_COMMAND", raising=False)
     monkeypatch.setattr(hw_peers, "_find_orca_cli", lambda: "")
     monkeypatch.setattr(orchestrator_cap.shutil, "which", lambda name: None)
     with pytest.raises(orchestrator_cap.CapError, match="orca_cli_unavailable"):
@@ -462,10 +464,11 @@ def test_cap_decision_no_family_is_free(repos):
     assert orchestrator_cap.cap_decision("", str(repo), "") == {"decision": "free"}
 
 
-def test_cap_decision_truncated_snapshot_with_only_self_is_not_only_me(repos):
+def test_cap_decision_truncated_snapshot_with_only_self_is_not_only_me(repos, fake_orca):
     """Круг 7: снимок с truncated:true и единственным видимым совпадением —
     сам отправитель: busy, но «только я» не утверждается."""
     repo, _, _ = repos
+    fake_orca([])
     snapshot = {"result": {"agents": [_agent("me", "codex", "working", str(repo))],
                            "truncated": True}}
     decision = orchestrator_cap.cap_decision("codex", str(repo), "me", snapshot=snapshot)

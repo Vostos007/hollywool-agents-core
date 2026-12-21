@@ -19,7 +19,8 @@ import hw_permit  # noqa: E402
 PARIS_TZ = ZoneInfo("Europe/Paris")
 TEST_DIRS = (
     "install/tests", "orchestration/tests", "tests",
-    "tools/tests", "tools/hw-run/tests", "tools/memory/tests", "tools/scanner", "tools/repo-split/tests",
+    "tools/tests", "tools/hw-run/tests", "tools/hw-run/m1_pilot/task/tests",
+    "tools/memory/tests", "tools/scanner", "tools/repo-split/tests",
 )
 
 

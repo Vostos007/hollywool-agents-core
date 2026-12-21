@@ -1,1 +1,1 @@
-required = ["tests", "guards"]
+required = ["tests", "guards", "export-guard", "public-ci"]
