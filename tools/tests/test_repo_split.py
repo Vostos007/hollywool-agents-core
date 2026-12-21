@@ -378,6 +378,63 @@ def test_install_renders_and_is_idempotent(tmp_path):
     assert rs("status", str(repo)).returncode == 0
 
 
+def _preview_jobs(text):
+    yaml = pytest.importorskip("yaml")
+    return yaml.safe_load(text)["jobs"]
+
+
+def _check_split_wait(jobs, key, wait):
+    push, waiting, ci = jobs["push-preview"], jobs["wait-preview"], jobs["public-ci"]
+    assert push["runs-on"] == ci["runs-on"] == ["self-hosted", key]
+    assert waiting["runs-on"] == ["self-hosted", wait]
+    # no job on the runner with the key waits for the public run
+    for name, job in jobs.items():
+        if name != "wait-preview":
+            assert "actions/runs" not in str(job) and "sleep" not in str(job) and job["timeout-minutes"] <= 15
+    # the waiting job has neither the key nor code
+    assert "secrets." not in str(waiting) and "uses" not in {k for s in waiting["steps"] for k in s}
+    # skipped counts as passed: the required job runs whenever a preview is due, whatever came before
+    assert set(ci["needs"]) == {"export-guard", "push-preview", "wait-preview"}
+    assert ci["if"] == "always() && " + push["if"] and waiting["if"] == push["if"]
+    assert "cancelled()" not in str(ci["if"]) and "continue-on-error" not in str(jobs)
+
+
+def test_install_puts_the_wait_on_its_own_runner(tmp_path):
+    cases = ((("--wait-label", "demo-wait"), "demo-wait"), ((), "demo-key"))
+    for i, (extra, wait) in enumerate(cases):
+        repo = tmp_path / str(i)
+        repo.mkdir()
+        git(repo, "init", "-q")
+        r = rs("install", str(repo), "--public", "o/pub", "--prefix", "app", "--key-label", "demo-key", *extra)
+        assert r.returncode == 0, r.stderr
+        _check_split_wait(_preview_jobs((repo / ".github/workflows/public-preview.yml").read_text()), "demo-key", wait)
+
+
+def _run_step(job, env):
+    text = (TOOL / "templates" / "private" / "public-preview.yml").read_text()
+    step = _preview_jobs(text)[job]["steps"][0]
+    bound = {"PUSHED": "needs.push-preview.result", "WAITED": "needs.wait-preview.result",
+             "PUBLIC_REPO": "needs.push-preview.outputs.repo", "TIP": "needs.push-preview.outputs.tip"}
+    assert step["env"] == {name: "${{ " + bound[name] + " }}" for name in env}
+    return subprocess.run(["bash", "-e", "-c", step["run"]], capture_output=True, text=True, check=False,
+                          env={"PATH": os.environ["PATH"], **env}).returncode
+
+
+RESULTS = ("success", "failure", "cancelled", "skipped", "")
+
+
+@pytest.mark.parametrize("pushed", RESULTS)
+@pytest.mark.parametrize("waited", RESULTS)
+def test_public_ci_passes_only_after_a_successful_wait(pushed, waited):
+    ok = pushed == waited == "success"
+    assert (_run_step("public-ci", {"PUSHED": pushed, "WAITED": waited}) == 0) is ok
+
+
+@pytest.mark.parametrize("repo,tip,ok", [("o/pub", "a" * 40, True), ("", "a" * 40, False), ("o/pub", "", False)])
+def test_wait_needs_a_pushed_commit(repo, tip, ok):
+    assert (_run_step("wait-preview", {"PUBLIC_REPO": repo, "TIP": tip}) == 0) is ok
+
+
 def test_install_refuses_conflict_without_writing(tmp_path):
     repo = tmp_path / "r"
     (repo / ".github" / "workflows").mkdir(parents=True)
@@ -393,6 +450,8 @@ def test_install_rejects_bad_label(tmp_path):
     repo.mkdir()
     git(repo, "init", "-q")
     assert rs("install", str(repo), "--public", "o/pub", "--prefix", "app", "--key-label", "a b").returncode != 0
+    assert rs("install", str(repo), "--public", "o/pub", "--prefix", "app", "--key-label", "k",
+              "--wait-label", "a b").returncode != 0
 
 
 def test_status_reports_drift(tmp_path):

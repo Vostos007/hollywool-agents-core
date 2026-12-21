@@ -14,49 +14,22 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  preview-result:
+  shard:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Check recent full push
-        id: recent
-        if: github.event_name == 'schedule'
-        run: |
-          python3 -I -S - <<'PYTHON'
-          import json, os, urllib.request
-          from datetime import datetime, timedelta, timezone
-
-          def fresh():
-              sha = os.environ["GITHUB_SHA"]
-              url = ("https://api.github.com/repos/" + os.environ["GITHUB_REPOSITORY"]
-                     + "/actions/workflows/preview.yml/runs?branch=main&event=push&head_sha="
-                     + sha + "&per_page=1")
-              with urllib.request.urlopen(url, timeout=5) as response:
-                  run = json.load(response)["workflow_runs"][0]
-              age = datetime.now(timezone.utc) - datetime.fromisoformat(
-                  run["run_started_at"].replace("Z", "+00:00"))
-              return (run["event"] == "push" and run["head_branch"] == "main"
-                      and run["head_sha"] == sha and run["path"] == ".github/workflows/preview.yml"
-                      and run["status"] == "completed" and run["conclusion"] == "success"
-                      and run["run_attempt"] == 1 and timedelta() <= age < timedelta(hours=10))
-
-          try:
-              reuse = fresh()
-          except Exception:
-              reuse = False
-          if reuse:
-              with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-                  print("reuse=true", file=out)
-          PYTHON
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
-        if: steps.recent.outputs.reuse != 'true'
         with:
           python-version: '3.13'
       - name: Install test dependencies
-        if: steps.recent.outputs.reuse != 'true'
         run: |
           set -euo pipefail
           sudo apt-get update -qq
@@ -79,8 +52,11 @@ jobs:
           echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  scanner.tar.gz" | sha256sum -c -
           tar -xzf scanner.tar.gz gitleaks
           echo "88f91962aa2f93ac6ab281d553b9e125f5197bbbce38f9f2437f7299c32e5509  gitleaks" | sha256sum -c -
-      - name: Test every exported Python suite
-        if: steps.recent.outputs.reuse != 'true'
+      - name: Test exported Python shard
+        env:
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARD_TOTAL: "6"
+          REPORT_PATH: ${{ runner.temp }}/shard-${{ matrix.shard }}.json
         run: |
           set -euo pipefail
           unset XDG_CONFIG_HOME CODEX_HOME
@@ -100,19 +76,42 @@ jobs:
           import subprocess
           import sys
           import tempfile
+          import time
           from pathlib import Path
 
+          t0 = time.monotonic()
+          shard_index = int(os.environ.get("SHARD_INDEX", "0"))
+          shard_total = int(os.environ.get("SHARD_TOTAL", "1"))
+          if shard_total < 1 or not (0 <= shard_index < shard_total):
+              sys.exit(f"Invalid shard {shard_index}/{shard_total}")
+
           paths = subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0")
-          suites = sorted(p for p in paths if Path(p).name.startswith("test_") and p.endswith(".py") or p.endswith("_test.py"))
-          if os.environ.get("GITHUB_EVENT_NAME") == "schedule":
-              nightly = ["tools/memory/tests/test_memclean.py", "tools/memory/tests/test_obsarchive.py"]
-              if not set(nightly).issubset(suites):
-                  sys.exit("Nightly tests missing")
-              suites = nightly
-          if not suites:
+          non_test_modules = {"tools/test_select.py"}
+          all_suites = sorted(
+              p for p in paths
+              if p and p not in non_test_modules and (Path(p).name.startswith("test_") and p.endswith(".py") or p.endswith("_test.py"))
+          )
+          if not all_suites:
               sys.exit("No exported tests")
 
-          workers = 1 if len(suites) <= 8 else min(4, max(1, os.cpu_count() or 1))
+          suites = all_suites[shard_index::shard_total]
+          report_path = os.environ.get("REPORT_PATH", "")
+          if not suites:
+              if report_path:
+                  Path(report_path).write_text(json.dumps({
+                      "sha": os.environ.get("GITHUB_SHA", ""),
+                      "run_id": os.environ.get("GITHUB_RUN_ID", ""),
+                      "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+                      "shard_index": shard_index,
+                      "shard_total": shard_total,
+                      "suites": [],
+                      "cases": [],
+                      "duration_s": round(time.monotonic() - t0, 2),
+                  }, ensure_ascii=False), encoding="utf-8")
+              print(f"SHARD_{shard_index}_CASES=0", flush=True)
+              sys.exit(0)
+
+          workers = 1 if len(suites) <= 4 else min(2, max(1, os.cpu_count() or 1))
           script = (
               "import json, os, sys, pytest\n"
               "cases_file, *suites = sys.argv[1:]\n"
@@ -148,14 +147,14 @@ jobs:
               shutil.rmtree(path)
 
           def launch(idx):
-              shard = suites[idx::workers]
+              sub = suites[idx::workers]
               env = dict(os.environ)
               base = Path(tempfile.mkdtemp(prefix=f"s{idx}"))
               base.chmod(0o700)
               cases_file = base / "cases.json"
               env["TMPDIR"] = env["TMP"] = env["TEMP"] = str(base)
               try:
-                  proc = subprocess.run([sys.executable, "-c", script, str(cases_file), *shard], env=env, capture_output=True, text=True)
+                  proc = subprocess.run([sys.executable, "-c", script, str(cases_file), *sub], env=env, capture_output=True, text=True)
                   cases = None
                   if cases_file.is_file():
                       try:
@@ -177,7 +176,7 @@ jobs:
                   if err:
                       print(err, file=sys.stderr, end="" if err.endswith("\n") else "\n")
                   if not cases:
-                      print(f"Shard {idx + 1}/{workers} produced no verified case report", file=sys.stderr)
+                      print(f"Shard {shard_index}.{idx + 1}/{workers} produced no verified case report", file=sys.stderr)
                       failed = True
                   else:
                       for nodeid in cases:
@@ -186,8 +185,228 @@ jobs:
                               failed = True
                           seen.add(nodeid)
                   if rc != 0:
-                      print(f"Shard {idx + 1}/{workers} failed with rc={rc}", file=sys.stderr)
+                      print(f"Shard {shard_index}.{idx + 1}/{workers} failed with rc={rc}", file=sys.stderr)
                       failed = True
+          elapsed = round(time.monotonic() - t0, 2)
+          print(f"SHARD_{shard_index}_CASES={len(seen)} SHARD_{shard_index}_DURATION_S={elapsed}", flush=True)
+          if failed or not seen:
+              sys.exit(1)
+          if report_path:
+              Path(report_path).write_text(json.dumps({
+                  "sha": os.environ.get("GITHUB_SHA", ""),
+                  "run_id": os.environ.get("GITHUB_RUN_ID", ""),
+                  "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+                  "shard_index": shard_index,
+                  "shard_total": shard_total,
+                  "suites": suites,
+                  "cases": sorted(seen),
+                  "duration_s": elapsed,
+              }, ensure_ascii=False), encoding="utf-8")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: preview-shard-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/shard-${{ matrix.shard }}.json
+          if-no-files-found: error
+          retention-days: 1
+
+  preview-result:
+    needs: [shard]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check recent full push
+        id: recent
+        if: github.event_name == 'schedule'
+        run: |
+          python3 -I -S - <<'PYTHON'
+          import json, os, urllib.request
+          from datetime import datetime, timedelta, timezone
+
+          def fresh():
+              sha = os.environ["GITHUB_SHA"]
+              url = ("https://api.github.com/repos/" + os.environ["GITHUB_REPOSITORY"]
+                     + "/actions/workflows/preview.yml/runs?branch=main&event=push&head_sha="
+                     + sha + "&per_page=1")
+              with urllib.request.urlopen(url, timeout=5) as response:
+                  run = json.load(response)["workflow_runs"][0]
+              age = datetime.now(timezone.utc) - datetime.fromisoformat(
+                  run["run_started_at"].replace("Z", "+00:00"))
+              return (run["event"] == "push" and run["head_branch"] == "main"
+                      and run["head_sha"] == sha and run["path"] == ".github/workflows/preview.yml"
+                      and run["status"] == "completed" and run["conclusion"] == "success"
+                      and run["run_attempt"] == 1 and timedelta() <= age < timedelta(hours=10))
+
+          try:
+              reuse = fresh()
+          except Exception:
+              reuse = False
+          if reuse:
+              with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                  print("reuse=true", file=out)
+          PYTHON
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        if: github.event_name == 'schedule' && steps.recent.outputs.reuse != 'true'
+        with:
+          python-version: '3.13'
+      - name: Install test dependencies
+        if: github.event_name == 'schedule' && steps.recent.outputs.reuse != 'true'
+        run: |
+          set -euo pipefail
+          chmod go-w "$HOME"
+          priv_tmp="$HOME/t"
+          install -d -m 700 "$priv_tmp"
+          printf 'TMPDIR=%s\nTMP=%s\nTEMP=%s\n' "$priv_tmp" "$priv_tmp" "$priv_tmp" >> "$GITHUB_ENV"
+          python3 -m pip install --disable-pip-version-check pytest==9.2.0 pyyaml==6.0.4 iniconfig==2.3.1 packaging==26.4 pluggy==1.7.0 pygments==2.21.0 certifi==2026.11.20 charset_normalizer==3.5.3 idna==3.20 requests==2.34.2 urllib3==2.8.0
+      - name: Test every exported Python suite
+        if: github.event_name == 'schedule' && steps.recent.outputs.reuse != 'true'
+        run: |
+          set -euo pipefail
+          unset XDG_CONFIG_HOME CODEX_HOME
+          cleanup_priv_tmp() {
+            if [ -d "$HOME/t" ] && [ ! -L "$HOME/t" ]; then
+              chmod -R u+w "$HOME/t" 2>/dev/null || true
+              rm -rf -- "$HOME/t"
+            fi
+          }
+          trap cleanup_priv_tmp EXIT
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          paths = subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0")
+          suites = sorted(p for p in paths if p and (Path(p).name.startswith("test_") and p.endswith(".py") or p.endswith("_test.py")))
+          nightly = ["tools/memory/tests/test_memclean.py", "tools/memory/tests/test_obsarchive.py"]
+          if not set(nightly).issubset(suites):
+              sys.exit("Nightly tests missing")
+          script = (
+              "import json, os, sys, pytest\n"
+              "cases_file, *suites = sys.argv[1:]\n"
+              "class Coverage:\n"
+              "    def __init__(self): self.seen = set()\n"
+              "    @pytest.hookimpl(tryfirst=True)\n"
+              "    def pytest_runtest_logstart(self, nodeid, location):\n"
+              "        if nodeid in self.seen: pytest.exit('Duplicate test', returncode=1)\n"
+              "        self.seen.add(nodeid)\n"
+              "        print('CASE', nodeid, flush=True)\n"
+              "    def pytest_sessionfinish(self, session, exitstatus):\n"
+              "        stats = session.config.pluginmanager.getplugin('terminalreporter').stats\n"
+              "        passed = len(stats.get('passed', []))\n"
+              "        with open(cases_file, 'w', encoding='utf-8') as fh:\n"
+              "            json.dump(sorted(self.seen), fh, ensure_ascii=False)\n"
+              "        if (not passed or passed != session.testscollected or len(self.seen) != passed or\n"
+              "                any(stats.get(k) for k in ('skipped', 'deselected', 'xfailed', 'xpassed'))):\n"
+              "            session.exitstatus = pytest.ExitCode.TESTS_FAILED\n"
+              "sys.exit(pytest.main(['-q', '-rs', '--basetemp', os.path.join(os.path.dirname(cases_file), 'p'), '--', *suites], plugins=[Coverage()]))\n"
+          )
+          with tempfile.TemporaryDirectory(prefix="sn") as tmp:
+              cases_file = Path(tmp) / "cases.json"
+              proc = subprocess.run([sys.executable, "-c", script, str(cases_file), *nightly], check=False)
+              if proc.returncode != 0 or not cases_file.is_file():
+                  sys.exit(proc.returncode or 1)
+              cases = json.loads(cases_file.read_text(encoding="utf-8"))
+              if not cases:
+                  sys.exit(1)
+              print(f"TOTAL_UNIQUE_CASES={len(cases)}", flush=True)
+          PY
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: github.event_name != 'schedule' && needs.shard.result == 'success'
+        with:
+          pattern: preview-shard-*-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/shards
+          merge-multiple: true
+      - name: Verify matrix shards
+        if: github.event_name != 'schedule'
+        env:
+          SHARD_RESULT: ${{ needs.shard.result }}
+          SHARD_TOTAL: "6"
+          SHARDS_DIR: ${{ runner.temp }}/shards
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import math
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          if os.environ.get("SHARD_RESULT") != "success":
+              sys.exit(f"Shard job did not succeed: {os.environ.get('SHARD_RESULT')!r}")
+
+          shard_total = int(os.environ.get("SHARD_TOTAL", "6"))
+          shards_dir = Path(os.environ["SHARDS_DIR"])
+          expected_sha = os.environ.get("GITHUB_SHA", "")
+          expected_run_id = os.environ.get("GITHUB_RUN_ID", "")
+          expected_attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "")
+          if not (expected_sha and expected_run_id and expected_attempt):
+              sys.exit("Missing GitHub run identity environment variables")
+
+          paths = subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0")
+          non_test_modules = {"tools/test_select.py"}
+          all_suites = sorted(
+              p for p in paths
+              if p and p not in non_test_modules and (Path(p).name.startswith("test_") and p.endswith(".py") or p.endswith("_test.py"))
+          )
+          if not all_suites:
+              sys.exit("No exported tests")
+
+          seen = set()
+          covered_suites = set()
+          for idx in range(shard_total):
+              report_file = shards_dir / f"shard-{idx}.json"
+              if not report_file.is_file() or report_file.is_symlink():
+                  sys.exit(f"Missing shard report: {report_file.name}")
+              try:
+                  data = json.loads(report_file.read_text(encoding="utf-8"))
+              except Exception as exc:
+                  sys.exit(f"Corrupt shard report {report_file.name}: {exc}")
+              if not isinstance(data, dict):
+                  sys.exit(f"Invalid shard report type: {report_file.name}")
+              if (
+                  data.get("sha") != expected_sha
+                  or data.get("run_id") != expected_run_id
+                  or data.get("run_attempt") != expected_attempt
+                  or data.get("shard_index") != idx
+                  or data.get("shard_total") != shard_total
+              ):
+                  sys.exit(f"Shard report identity mismatch in {report_file.name}")
+              dur = data.get("duration_s")
+              if not (isinstance(dur, (int, float)) and not isinstance(dur, bool) and math.isfinite(dur) and dur >= 0):
+                  sys.exit(f"Invalid duration_s in {report_file.name}")
+              expected_slice = all_suites[idx::shard_total]
+              if data.get("suites") != expected_slice:
+                  sys.exit(f"Shard suite mismatch in {report_file.name}")
+              cases = data.get("cases")
+              if not isinstance(cases, list) or not all(isinstance(c, str) for c in cases):
+                  sys.exit(f"Invalid cases list in {report_file.name}")
+              if expected_slice and not cases:
+                  sys.exit(f"Empty cases for non-empty shard {idx}")
+              expected_set = set(expected_slice)
+              shard_actual_suites = set()
+              for nodeid in cases:
+                  if nodeid in seen:
+                      sys.exit(f"Duplicate test across shards: {nodeid}")
+                  suite_path = nodeid.split("::", 1)[0]
+                  if suite_path not in expected_set:
+                      sys.exit(f"Case {nodeid} outside assigned suites for shard {idx}")
+                  seen.add(nodeid)
+                  shard_actual_suites.add(suite_path)
+              missing_suites = sorted(expected_set - shard_actual_suites)
+              if missing_suites:
+                  sys.exit(f"Unverified test files with zero executed cases in shard {idx}: {missing_suites[:5]}")
+              covered_suites.update(shard_actual_suites)
+              print(f"SHARD {idx}/{shard_total}: suites={len(shard_actual_suites)} cases={len(cases)} duration_s={dur:.2f}", flush=True)
+
+          if sorted(covered_suites) != all_suites or not seen:
+              sys.exit("Incomplete suite or case coverage across shards")
           print(f"TOTAL_UNIQUE_CASES={len(seen)}", flush=True)
-          sys.exit(1 if failed or not seen else 0)
           PY

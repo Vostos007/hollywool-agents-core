@@ -59,8 +59,16 @@ WRAPPER_INPUTS = (
 FULL_WORKFLOW = "70c46b1f38c710228c50080ce5c72d58ff5b79d2"
 
 
-REUSE_WORKFLOW = "e2e322fa5657afc6ca52ba467d243f68ca1bac04"
-REUSE_WORKFLOWS = ("d20f6210b2398d9751924ee0fd17f027f015e013", "160c289fb6b7e16c5d602638d1d84c7fd38522ab", REUSE_WORKFLOW)
+LEGACY_REUSE_WORKFLOW = "e2e322fa5657afc6ca52ba467d243f68ca1bac04"
+REUSE_WORKFLOW = "bf48d417b27cf2cc7c408f0d597aadae4a2872bd"
+MATRIX_WORKFLOWS = (REUSE_WORKFLOW,)
+MATRIX_SHARD_JOBS = frozenset(f"shard ({i})" for i in range(6))
+REUSE_WORKFLOWS = (
+    "d20f6210b2398d9751924ee0fd17f027f015e013",
+    "160c289fb6b7e16c5d602638d1d84c7fd38522ab",
+    LEGACY_REUSE_WORKFLOW,
+    REUSE_WORKFLOW,
+)
 
 # Separate reviewed pins because sibling fixtures differ in the public snapshot.
 LOCAL_CONFIGS = {
@@ -106,6 +114,70 @@ def _executed(fetch, lock, run_id, event):
     if not timedelta(0) <= age < timedelta(hours=24):
         return False
     jobs = fetch(f"actions/runs/{run_id}/attempts/1/jobs")
+    if lock["workflow_blob"] in MATRIX_WORKFLOWS:
+        job_list = jobs["jobs"]
+        if jobs["total_count"] != len(job_list):
+            return False
+        by_name = {j["name"]: j for j in job_list}
+        if len(by_name) != len(job_list):
+            return False
+        if event == "push":
+            expected_names = MATRIX_SHARD_JOBS | {"preview-result"}
+            if set(by_name) != expected_names:
+                return False
+            for name, j in by_name.items():
+                if not (
+                    j["head_sha"] == sha
+                    and j["run_id"] == run_id
+                    and j["conclusion"] == "success"
+                ):
+                    return False
+                step_name = (
+                    "Verify matrix shards"
+                    if name == "preview-result"
+                    else "Test exported Python shard"
+                )
+                if [
+                    s["conclusion"] for s in j["steps"] if s["name"] == step_name
+                ] != ["success"]:
+                    return False
+            return True
+        if event == "schedule":
+            job = by_name.get("preview-result")
+            if not job or not (
+                job["head_sha"] == sha
+                and job["run_id"] == run_id
+                and job["conclusion"] == "success"
+            ):
+                return False
+            for name, j in by_name.items():
+                if name == "preview-result":
+                    continue
+                if not (
+                    j["head_sha"] == sha
+                    and j["run_id"] == run_id
+                    and j["conclusion"] == "skipped"
+                ):
+                    return False
+            steps = [
+                s["conclusion"]
+                for s in job["steps"]
+                if s["name"] == "Test every exported Python suite"
+            ]
+            if steps == ["success"]:
+                return True
+            if (
+                steps == ["skipped"]
+                and [
+                    s["conclusion"]
+                    for s in job["steps"]
+                    if s["name"] == "Check recent full push"
+                ]
+                == ["success"]
+            ):
+                return _executed(fetch, lock, lock["run"], "push")
+        return False
+
     if jobs["total_count"] != 1 or len(jobs["jobs"]) != 1:
         return False
     job = jobs["jobs"][0]

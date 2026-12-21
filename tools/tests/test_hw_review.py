@@ -2132,6 +2132,31 @@ class TestM1Hint:
         err = capsys.readouterr().err
         assert "3 новых чтений" in err and "не гейт" in err
 
+    @pytest.mark.parametrize("extra,shown", [
+        ("{'hides_error': 2}", True), ("{'hides_error': 0}", False), ("{}", False),
+        ("{'hides_error': 'x'}", False), ("{'hides_error': True}", False)])
+    def test_hint_names_reads_that_hide_refusal(self, tmp_path, capsys, extra, shown):
+        script = self.fake_script(tmp_path,
+            f"import json\nprint(json.dumps({{'reads': [{{}}, {{}}, {{}}], **{extra}}}))\n")
+        hw_review.m1_hint(tmp_path, "a" * 40, script=script)
+        err = capsys.readouterr().err
+        assert "3 новых чтений" in err and len(err.strip().splitlines()) == 1
+        assert ("молча прячут отказ доступа: 2" in err) is shown
+        assert ("прячут" in err) is shown
+
+    def test_real_scanner_warning_reaches_the_hint(self, tmp_path, capsys):
+        def git(*args):
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                           cwd=tmp_path, check=True, capture_output=True)
+        git("init", "-q", "-b", "main")
+        git("commit", "-q", "--allow-empty", "-m", "base")
+        git("update-ref", "refs/remotes/origin/main", "HEAD")
+        (tmp_path / "svc.py").write_text("x = list(Path(d).glob('*'))\n", encoding="utf-8")
+        git("add", "svc.py")
+        git("commit", "-qm", "svc")
+        hw_review.m1_hint(tmp_path, "HEAD")
+        assert "молча прячут отказ доступа: 1" in capsys.readouterr().err
+
     def test_empty_reads_stay_silent(self, tmp_path, capsys):
         script = self.fake_script(tmp_path,
             "import json, sys\n"

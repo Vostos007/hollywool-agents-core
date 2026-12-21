@@ -955,3 +955,105 @@ def test_declared_source_encoding_is_respected(repo, capsys, tmp_path):
     repo.commit("svc")
     code, receipt, _ = verify_json(repo, capsys, "M1: svc.py:5 | err | tests/test_svc.py::test_open_error\n", tmp_path)
     assert {r["test_outcome"] for r in receipt["reads"]} == {"invalid_nodeid"}
+
+
+# --- чтения, которые молча прячут отказ доступа ---------------------------------------------------
+
+HIDING = {
+    "glob": ["Path(d).glob('*')", "Path(d).rglob('*')", "glob.glob(d + '/*')", "glob.iglob(d + '/*')",
+             "glob(d + '/*')"],
+    "os.walk": ["os.walk(d)"],
+    "os.access": ["os.access(d, os.R_OK)"],
+    "os.path.exists": ["os.path.exists(d)"],
+    "os.path.lexists": ["os.path.lexists(d)"],
+    "os.path.isfile": ["os.path.isfile(d)"],
+    "os.path.isdir": ["os.path.isdir(d)"],
+    "os.path.islink": ["os.path.islink(d)"],
+}
+
+
+def test_every_hiding_operation_has_a_form_under_test():
+    assert set(HIDING) == m1_check.HIDES_ERROR
+
+
+@pytest.mark.parametrize("operation,call", [(op, c) for op, calls in HIDING.items() for c in calls])
+def test_scan_marks_reads_that_hide_refusal(repo, capsys, operation, call):
+    repo.write("svc.py", f"x = {call}\n")
+    repo.commit("svc")
+    code, data = scan_json(repo, capsys)
+    assert code == 0
+    assert [r["operation"] for r in data["reads"]] == [operation]
+    assert set(data["reads"][0]) == {"file", "line", "operation", "text"}
+    assert data["hides_error"] == 1
+    assert m1_check.main(["scan", "--repo", str(repo.path)]) == 0
+    out = capsys.readouterr().out
+    assert f"svc.py:1 · {operation} · ПРЯЧЕТ ОТКАЗ · " in out
+    assert "внимание: 1 из них молча прячут отказ" in out
+
+
+@pytest.mark.parametrize("call", ["os.stat(d)", "os.scandir(d)", "os.listdir(d)", "Path(d).iterdir()"])
+def test_scan_does_not_mark_reads_that_raise(repo, capsys, call):
+    repo.write("svc.py", f"x = {call}\n")
+    repo.commit("svc")
+    assert scan_json(repo, capsys)[1]["hides_error"] == 0
+    assert m1_check.main(["scan", "--repo", str(repo.path)]) == 0
+    out = capsys.readouterr().out
+    assert "чтений внешнего состояния: 1" in out
+    assert "ПРЯЧЕТ" not in out and "внимание" not in out
+
+
+def test_verify_warns_about_hiding_read_without_changing_the_code(repo, capsys, tmp_path):
+    repo.write("svc.py", "x = list(Path(d).glob('*'))\n")
+    repo.write("tests/test_svc.py", "def test_missing_dir():\n    assert True\n")
+    head = repo.commit("svc")
+    decl = tmp_path / "decl.md"
+    args = ["verify", "--repo", str(repo.path), "--decl", str(decl)]
+    decl.write_text("M1: svc.py:1 | UNKNOWN | tests/test_svc.py::test_missing_dir\n", encoding="utf-8")
+    assert m1_check.main(args) == 0
+    out = capsys.readouterr().out
+    assert "svc.py:1 · glob · ПРЯЧЕТ ОТКАЗ · tested" in out
+    assert "внимание: 1 из них" in out
+    receipt = json.loads(repo.receipt_path(head).read_text(encoding="utf-8"))
+    assert "hides_error" not in receipt
+    assert set(receipt["reads"][0]) == {"file", "line", "operation", "disposition",
+                                        "on_error", "nodeid", "test_outcome"}
+    decl.write_text("M1: svc.py:1 | not_applicable: свой временный каталог\n", encoding="utf-8")
+    assert m1_check.main(args) == 0
+    out = capsys.readouterr().out
+    assert "внимание" not in out and "ПРЯЧЕТ" not in out
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root читает каталог без прав")
+def test_listed_operations_really_hide_refusal(tmp_path):
+    """Список HIDES_ERROR сверен с настоящим Python: закрытый родитель, файл внутри есть."""
+    import glob
+    closed = tmp_path / "closed"
+    inner = closed / "inner"
+    inner.mkdir(parents=True)
+    target = inner / "x"
+    target.symlink_to(tmp_path)
+    plain = inner / "f"
+    plain.write_text("1")
+    probes = {
+        "glob": lambda: list(inner.glob("*")) + list(inner.rglob("*")) + glob.glob(f"{inner}/*"),
+        "os.walk": lambda: list(os.walk(inner)),
+        "os.access": lambda: os.access(plain, os.R_OK),
+        "os.path.exists": lambda: os.path.exists(plain),
+        "os.path.lexists": lambda: os.path.lexists(plain),
+        "os.path.isfile": lambda: os.path.isfile(plain),
+        "os.path.isdir": lambda: os.path.isdir(inner),
+        "os.path.islink": lambda: os.path.islink(target),
+    }
+    assert set(probes) == m1_check.HIDES_ERROR
+    assert all(probe() for probe in probes.values())  # с правами каждая видит содержимое
+    closed.chmod(0)
+    try:
+        assert not any(probe() for probe in probes.values())
+        with pytest.raises(PermissionError):
+            os.stat(plain)
+        with pytest.raises(PermissionError):
+            os.scandir(inner)
+        with pytest.raises(PermissionError):
+            list(inner.iterdir())
+    finally:
+        closed.chmod(0o700)

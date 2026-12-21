@@ -3,7 +3,7 @@
 public-private-split). Single source of the mechanics; projects carry a pinned copy.
 
   repo_split.py install <private-repo> --public OWNER/NAME --prefix DIR --key-label LABEL
-                        [--gitleaks-bin PATH]
+                        [--wait-label LABEL] [--gitleaks-bin PATH]
       copy export.sh and guard-pr.sh into <repo>/tools/repo-split/, render the private workflows,
       write .github/repo-split.conf, a .github/repo-split.deny skeleton (never overwritten) and
       .github/merge-gate.toml. Refuses to overwrite a different existing workflow or conf.
@@ -58,9 +58,10 @@ def sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def render(name: str, key_label: str, gitleaks: str) -> str:
+def render(name: str, key_label: str, wait_label: str, gitleaks: str) -> str:
     text = (SRC / "templates" / "private" / name).read_text()
-    return text.replace("__KEY_LABEL__", key_label).replace("__GITLEAKS_BIN__", gitleaks)
+    return (text.replace("__KEY_LABEL__", key_label).replace("__WAIT_LABEL__", wait_label)
+            .replace("__GITLEAKS_BIN__", gitleaks))
 
 
 def no_links(repo: Path, path: Path) -> None:
@@ -91,8 +92,10 @@ def cmd_install(a: argparse.Namespace) -> int:
     repo = Path(a.repo).resolve()
     if not (repo / ".git").exists():
         fail(f"{repo} is not a git repository root")
+    wait_label = a.wait_label or a.key_label
     for value, rx, what in ((a.public, NAME_RE, "--public"), (a.prefix, PREFIX_RE, "--prefix"),
-                            (a.key_label, LABEL_RE, "--key-label"), (a.gitleaks_bin, GITLEAKS_RE, "--gitleaks-bin")):
+                            (a.key_label, LABEL_RE, "--key-label"),
+                            (wait_label, LABEL_RE, "--wait-label"), (a.gitleaks_bin, GITLEAKS_RE, "--gitleaks-bin")):
         if not rx.match(value):
             fail(f"bad {what}: {value!r}")
     # Check every target before writing anything, so a refusal leaves the repo untouched.
@@ -100,7 +103,7 @@ def cmd_install(a: argparse.Namespace) -> int:
     for f in PINNED:
         plan.append((repo / "tools" / "repo-split" / f, (SRC / f).read_text(), 0o755))
     for wf in WORKFLOWS:
-        plan.append((repo / ".github" / "workflows" / wf, render(wf, a.key_label, a.gitleaks_bin), None))
+        plan.append((repo / ".github" / "workflows" / wf, render(wf, a.key_label, wait_label, a.gitleaks_bin), None))
     plan.append((repo / ".github" / "repo-split.conf", f"PUBLIC_REPO={a.public}\nPREFIX={a.prefix}\n", None))
     deny = repo / ".github" / "repo-split.deny"
     gate = repo / ".github" / "merge-gate.toml"
@@ -272,6 +275,8 @@ def main(argv: list[str] | None = None) -> int:
     i.add_argument("--public", required=True)
     i.add_argument("--prefix", required=True)
     i.add_argument("--key-label", required=True)
+    i.add_argument("--wait-label", help="runners that only wait for the public run (default: the key "
+                                        "label, where one waiting PR holds back the others)")
     i.add_argument("--gitleaks-bin", default=DEFAULT_GITLEAKS)
     s = sub.add_parser("status")
     s.add_argument("repo")

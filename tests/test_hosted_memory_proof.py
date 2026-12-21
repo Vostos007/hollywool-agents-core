@@ -557,9 +557,9 @@ def test_schedule_reuse_needs_real_push(proof, change):
     m, root, push, listing = proof
     lock = root / "public.lock"
     lock.write_text(
-        json.dumps({**json.loads(lock.read_text()), "workflow_blob": m.REUSE_WORKFLOW})
+        json.dumps({**json.loads(lock.read_text()), "workflow_blob": m.LEGACY_REUSE_WORKFLOW})
     )
-    listing["tree"][0]["sha"] = m.REUSE_WORKFLOW
+    listing["tree"][0]["sha"] = m.LEGACY_REUSE_WORKFLOW
     scheduled = dict(push, id=456, event="schedule")
     if change == "failed":
         push["conclusion"] = "failure"
@@ -601,3 +601,97 @@ def test_schedule_reuse_needs_real_push(proof, change):
         }
 
     assert m.verified(root, fetch) == (change == "pass")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "pass_push",
+        "pass_schedule_reuse",
+        "pass_schedule_direct",
+        "missing_shard",
+        "failed_shard",
+        "wrong_shard_sha",
+        "missing_verify_step",
+        "schedule_unskipped_shard",
+    ],
+)
+def test_matrix_workflow_proof(proof, change):
+    m, root, push, listing = proof
+    lock = root / "public.lock"
+    lock.write_text(
+        json.dumps({**json.loads(lock.read_text()), "workflow_blob": m.REUSE_WORKFLOW})
+    )
+    listing["tree"][0]["sha"] = m.REUSE_WORKFLOW
+    scheduled = dict(push, id=456, event="schedule")
+    use_schedule = change in {
+        "pass_schedule_reuse",
+        "pass_schedule_direct",
+        "schedule_unskipped_shard",
+    }
+
+    def push_jobs():
+        items = []
+        for idx in range(6):
+            if change == "missing_shard" and idx == 2:
+                continue
+            items.append({
+                "name": f"shard ({idx})",
+                "run_id": push["id"],
+                "head_sha": "e" * 40 if (change == "wrong_shard_sha" and idx == 1) else push["head_sha"],
+                "conclusion": "failure" if (change == "failed_shard" and idx == 3) else "success",
+                "steps": [{"name": "Test exported Python shard", "conclusion": "success"}],
+            })
+        items.append({
+            "name": "preview-result",
+            "run_id": push["id"],
+            "head_sha": push["head_sha"],
+            "conclusion": "success",
+            "steps": [] if change == "missing_verify_step" else [
+                {"name": "Verify matrix shards", "conclusion": "success"},
+            ],
+        })
+        return {"total_count": len(items), "jobs": items}
+
+    def schedule_jobs():
+        direct = change == "pass_schedule_direct"
+        steps = [
+            {
+                "name": "Test every exported Python suite",
+                "conclusion": "success" if direct else "skipped",
+            },
+            {
+                "name": "Check recent full push",
+                "conclusion": "success",
+            },
+        ]
+        items = [
+            {
+                "name": "shard",
+                "run_id": scheduled["id"],
+                "head_sha": scheduled["head_sha"],
+                "conclusion": "failure" if change == "schedule_unskipped_shard" else "skipped",
+                "steps": [],
+            },
+            {
+                "name": "preview-result",
+                "run_id": scheduled["id"],
+                "head_sha": scheduled["head_sha"],
+                "conclusion": "success",
+                "steps": steps,
+            },
+        ]
+        return {"total_count": len(items), "jobs": items}
+
+    def fetch(path):
+        if path.startswith("actions/workflows/"):
+            if use_schedule:
+                return {"total_count": 1, "workflow_runs": [{"id": 456}]}
+            return {"total_count": 0, "workflow_runs": []}
+        if path.startswith("git/"):
+            return listing
+        if "/456" in path:
+            return schedule_jobs() if path.endswith("/jobs") else scheduled
+        return push_jobs() if path.endswith("/jobs") else push
+
+    assert m.verified(root, fetch) == change.startswith("pass_")

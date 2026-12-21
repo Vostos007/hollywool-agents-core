@@ -117,6 +117,13 @@ PY
             exit 1
         fi
     done
+    split_guard=.github/checks/split_drift_guard.py
+    if [ -f "$tmp/tree/$split_guard" ] && [ ! -f "$tmp/tree/PUBLIC_SNAPSHOT" ]; then
+        if ! (cd "$tmp/tree" && python3 "$split_guard" --repo "$tmp/tree" --git-repo "$root" --rev "$local_sha" </dev/null); then
+            echo "pre-push: ошибка проверки $split_guard для $local_ref, отправка отменена" >&2
+            exit 1
+        fi
+    fi
     # Быстрый набор тестов, как шаг tests дневного CI: на точном отправляемом коммите во
     # временном отдельном worktree (не рабочая копия), с временным HOME, без stdin хука.
     fast=.github/checks/run_fast_tests.py

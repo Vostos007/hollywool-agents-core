@@ -3,13 +3,15 @@ name: public-preview
 # repo-split merge gate for private PRs (canon: public-private-split). Two required checks:
 #  - export-guard: a PR changes either the public prefix or private files, never both (in total and
 #    in every commit), so a commit message written about private work never becomes public.
-#  - public-ci: for ready PRs that change the prefix, pushes the exported tree to the public repo as
-#    preview/pr-<N> (after gitleaks and the export guards) and waits for the public preview workflow,
-#    which runs the checks on free public runners. Draft PRs skip it; label "preview" runs a draft.
+#  - public-ci: for ready PRs that change the prefix, passes only when the public preview workflow
+#    passed; it runs the checks on free public runners. Draft PRs skip it; label "preview" runs a draft.
+# push-preview publishes the exported tree as preview/pr-<N> (after gitleaks and the export guards)
+# and frees the runner that holds the deploy key: waiting on it would queue every other PR behind
+# one public run. wait-preview gets no key and no checkout, so it can wait on its own small runners.
 # Scripts and configuration always come from main (reviewed), never from the PR. That is a
 # consistency guard, not a secret boundary: without environment secrets (GitHub Free, private repo)
 # a pushed branch can edit this workflow. Only collaborators can push.
-# Rendered by tools/repo-split/repo-split.sh render: __KEY_LABEL__, __GITLEAKS_BIN__.
+# Rendered by tools/repo-split/repo-split.sh render: __KEY_LABEL__, __WAIT_LABEL__, __GITLEAKS_BIN__.
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, labeled, closed]
@@ -50,13 +52,16 @@ jobs:
         # HEAD is the PR merge commit: HEAD^1 is the base, HEAD^2 the PR head.
         run: ../trusted/tools/repo-split/guard-pr.sh HEAD^1 HEAD^2 >> "$GITHUB_OUTPUT"
 
-  public-ci:
+  push-preview:
     needs: export-guard
     if: >-
       github.event.action != 'closed' && needs.export-guard.outputs.public == 'true' &&
       (!github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'preview'))
     runs-on: [self-hosted, __KEY_LABEL__]
-    timeout-minutes: 90
+    timeout-minutes: 15
+    outputs:
+      repo: ${{ steps.conf.outputs.repo }}
+      tip: ${{ steps.push.outputs.tip }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -75,6 +80,7 @@ jobs:
             **/.gitleaksignore
           sparse-checkout-cone-mode: false
       - name: configuration from main
+        id: conf
         run: |
           set -euo pipefail
           conf=trusted/.github/repo-split.conf
@@ -88,6 +94,7 @@ jobs:
             echo "REPO_SPLIT_DENY=$GITHUB_WORKSPACE/trusted/.github/repo-split.deny"
             echo "GITLEAKS_IGNORE=$GITHUB_WORKSPACE/trusted/$prefix/.gitleaksignore"
           } >> "$GITHUB_ENV"
+          echo "repo=$repo" >> "$GITHUB_OUTPUT"
       - name: deploy key of the public repo
         env:
           KEY: ${{ secrets.PUBLIC_REPO_DEPLOY_KEY }}
@@ -106,10 +113,28 @@ jobs:
         run: ../trusted/tools/repo-split/export.sh preview "$PR_NUMBER"
       - run: rm -rf "$RUNNER_TEMP/ssh"
         if: always()
+
+  wait-preview:
+    needs: [export-guard, push-preview]
+    if: >-
+      github.event.action != 'closed' && needs.export-guard.outputs.public == 'true' &&
+      (!github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'preview'))
+    runs-on: [self-hosted, __WAIT_LABEL__]
+    timeout-minutes: 90
+    steps:
+      - name: what to wait for
+        env:
+          PUBLIC_REPO: ${{ needs.push-preview.outputs.repo }}
+          TIP: ${{ needs.push-preview.outputs.tip }}
+        run: |
+          set -euo pipefail
+          [[ $PUBLIC_REPO =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "::error::bad PUBLIC_REPO"; exit 1; }
+          [[ $TIP =~ ^[0-9a-f]{40}$ ]] || { echo "::error::push-preview gave no commit"; exit 1; }
       - name: wait for the public preview workflow
         env:
           GH_TOKEN: ${{ github.token }}
-          TIP: ${{ steps.push.outputs.tip }}
+          PUBLIC_REPO: ${{ needs.push-preview.outputs.repo }}
+          TIP: ${{ needs.push-preview.outputs.tip }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
@@ -133,6 +158,26 @@ jobs:
             sleep 30
           done
           echo "::error::Timed out waiting for public checks: $url"; exit 1
+
+  public-ci:
+    # The required check. A skipped one counts as passed, so this job always runs once a preview is
+    # due and passes only on a successful wait: a failed, cancelled or skipped step before it is red.
+    # It takes seconds, so the runner with the key stays free.
+    needs: [export-guard, push-preview, wait-preview]
+    if: >-
+      always() &&
+      github.event.action != 'closed' && needs.export-guard.outputs.public == 'true' &&
+      (!github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'preview'))
+    runs-on: [self-hosted, __KEY_LABEL__]
+    timeout-minutes: 5
+    steps:
+      - name: result of the public preview
+        env:
+          PUSHED: ${{ needs.push-preview.result }}
+          WAITED: ${{ needs.wait-preview.result }}
+        run: |
+          echo "push-preview: $PUSHED, wait-preview: $WAITED"
+          [ "$PUSHED" = success ] && [ "$WAITED" = success ] || { echo "::error::the public preview did not pass"; exit 1; }
 
   cleanup:
     # Closed or merged: the preview branch is no longer needed.

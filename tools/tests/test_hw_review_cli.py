@@ -31,11 +31,10 @@ def cli(tmp_path, monkeypatch):
 
     def run(name, *args):
         executable = binaries / name if name in ("hw-review", "hw-merge") else ROOT / "bin" / name
-        # 120 с: под дневной нагрузкой (11.12: три полных набора и два исполнителя
-        # одновременно) запуск CLI не укладывался в 30 с — 6 ложных падений; проверяется
-        # результат, а не скорость.
+        # 480 с: на холодной облачной ВМ GitHub первый bwrap/hidden_walk по /usr и /opt
+        # до прогрева dentry-кеша может превышать 240 с (последующие <20 с); проверяется результат, не скорость.
         return subprocess.run([str(executable), *map(str, args)], cwd=tmp_path,
-                              env=env, capture_output=True, text=True, timeout=120)
+                              env=env, capture_output=True, text=True, timeout=480)
 
     for name in ("hw-review", "hw-merge"):
         (binaries / name).symlink_to(ROOT / "bin" / name)

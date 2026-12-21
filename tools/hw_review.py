@@ -2778,7 +2778,10 @@ def m1_hint(repo: Path, head: str, *, script: Path | None = None, timeout: float
         _m1_fail("reads не список")
         return
     if reads:
-        _m1_say(f"hw-m1: в изменении {len(reads)} новых чтений внешнего состояния. "
+        hides = data.get("hides_error")  # нет ключа (прежний m1_check.py) — без этой фразы
+        warning = (f"Из них молча прячут отказ доступа: {hides}, список — `hw-m1 scan`. "
+                   if type(hides) is int and hides > 0 else "")
+        _m1_say(f"hw-m1: в изменении {len(reads)} новых чтений внешнего состояния. {warning}"
                 "Ошибка чтения не должна становиться «нет данных»: задекларируй поведение "
                 f"при отказе и тест — `hw-m1 verify --repo {_m1_printable(str(repo))} --decl <файл>` "
                 "(подсказка, не гейт).")

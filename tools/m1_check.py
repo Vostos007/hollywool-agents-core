@@ -47,6 +47,9 @@ PY_OPERATIONS: tuple[tuple[str | None, re.Pattern[str]], ...] = (
     ("os.path.lexists", re.compile(r"(?<!\w)os\.path\.lexists\b")),
     ("os.path.isfile", re.compile(r"(?<!\w)os\.path\.isfile\b")),
     ("os.path.isdir", re.compile(r"(?<!\w)os\.path\.isdir\b")),
+    ("os.path.islink", re.compile(r"(?<!\w)os\.path\.islink\b")),
+    ("os.access", re.compile(r"(?<!\w)os\.access\b")),
+    ("os.walk", re.compile(r"(?<!\w)os\.walk\b")),
     ("os.path.getsize", re.compile(r"(?<!\w)os\.path\.getsize\b")),
     ("os.listdir", re.compile(r"(?<!\w)os\.listdir\b")),
     ("os.scandir", re.compile(r"(?<!\w)os\.scandir\b")),
@@ -59,7 +62,7 @@ PY_OPERATIONS: tuple[tuple[str | None, re.Pattern[str]], ...] = (
     ("read_text", re.compile(r"\.read_text\(")),
     ("read_bytes", re.compile(r"\.read_bytes\(")),
     ("iterdir", re.compile(r"\.iterdir\(")),
-    ("glob", re.compile(r"\.glob\(")),
+    ("glob", re.compile(r"(?<!\w)[ri]?glob\(")),
     ("open", re.compile(r"(?<!\w)open\(")),
     ("json.load", re.compile(r"(?<!\w)json\.load\(")),
     ("subprocess.run", re.compile(r"(?<!\w)subprocess\.run\b")),
@@ -68,6 +71,15 @@ PY_OPERATIONS: tuple[tuple[str | None, re.Pattern[str]], ...] = (
     ("subprocess.call", re.compile(r"(?<!\w)subprocess\.call\b")),
     ("shutil.which", re.compile(r"(?<!\w)shutil\.which\b")),
 )
+
+# Операции, которые при отказе доступа не бросают исключение, а отвечают «нет» или пустым
+# списком (проверено на Python 3.13): except вокруг них отказ не увидит.
+HIDES_ERROR = frozenset({"glob", "os.walk", "os.access", "os.path.exists", "os.path.lexists",
+                         "os.path.isfile", "os.path.isdir", "os.path.islink"})
+HIDES_ERROR_HINT = ("{n} из них молча прячут отказ доступа: вместо ошибки вернут «нет» или пусто, "
+                    "except не сработает. Возьми os.stat (для ссылок os.lstat), os.scandir или "
+                    "Path.iterdir, у os.walk задай onerror, а в тесте отними права у каталога "
+                    "(не под root) и проверь ответ")
 
 # Чтения в добавленных строках shell: вызовы git/gh/cat/stat/ls, проверки test/[ и read <.
 SHELL_OPERATIONS: tuple[tuple[str | None, re.Pattern[str]], ...] = (
@@ -482,17 +494,33 @@ def _print_scan_error(args: argparse.Namespace, error: ToolError, receipt: dict 
         print(json.dumps(payload, ensure_ascii=False, indent=1, sort_keys=True))
 
 
+def _hiding_mark(read: dict) -> str:
+    return " · ПРЯЧЕТ ОТКАЗ" if _hides_error(read) else ""
+
+
+def _hides_error(read: dict) -> bool:
+    return read["operation"] in HIDES_ERROR and read.get("disposition") != "not_applicable"
+
+
+def _print_hiding_hint(reads: list[dict]) -> None:
+    """Предупреждение для людей; на код выхода и квитанцию не влияет."""
+    if n := sum(map(_hides_error, reads)):
+        print("внимание: " + HIDES_ERROR_HINT.format(n=n))
+
+
 def _cmd_scan(args: argparse.Namespace) -> int:
     head_sha = "worktree" if args.worktree else _resolve_commit(args.repo, args.head or "HEAD", "head")
     base_sha = _resolve_commit(args.repo, args.base, "base")
     reads = _scan_reads(args.repo, base_sha, head_sha, args.worktree)
     if args.json:
-        print(json.dumps({"scan": "ok", "base_sha": base_sha, "head_sha": head_sha, "reads": reads},
+        print(json.dumps({"scan": "ok", "base_sha": base_sha, "head_sha": head_sha, "reads": reads,
+                          "hides_error": sum(map(_hides_error, reads))},
                          ensure_ascii=False, indent=1, sort_keys=True))
     else:
         for read in reads:
-            print(f"{_sanitize(read['file'])}:{read['line']} · {read['operation']} · {read['text']}")
+            print(f"{_sanitize(read['file'])}:{read['line']} · {read['operation']}{_hiding_mark(read)} · {read['text']}")
         print(f"чтений внешнего состояния: {len(reads)}")
+        _print_hiding_hint(reads)
     return 0
 
 
@@ -553,13 +581,14 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         print(json.dumps(receipt, ensure_ascii=False, indent=1, sort_keys=True))
     else:
         for r in records:
-            line = f"{_sanitize(r['file'])}:{r['line']} · {r['operation']} · {r['disposition']}"
+            line = f"{_sanitize(r['file'])}:{r['line']} · {r['operation']}{_hiding_mark(r)} · {r['disposition']}"
             if r["nodeid"]:
                 line += f" · {_sanitize(r['nodeid'])} · {r['test_outcome']}"
             print(line)
         print(f"итого: {len(records)} чтений; missing {counts['missing']}; "
               f"not_applicable {counts['not_applicable']}; "
               f"invalid_nodeid {counts['invalid_nodeid']}")
+        _print_hiding_hint(records)
         if counts["tested"]:
             print("тесты не запускались: hw-m1 проверяет только, что они есть в этой версии; "
                   "запусти их сам — CI выбирает тесты по затронутому коду и может их пропустить")
