@@ -1,0 +1,49 @@
+{
+  "_comment": "Блок для ~/.claude/settings.json (ручной merge с бэкапом cp -p). Событие InstructionsLoaded (2.1.260). Sol-P1: в command подставляется RESOLVED абсолютный путь чекаута при регистрации (<checkout> заменяется фактическим путём), НЕ $AGENTS_HOME - в среде Claude-сессии переменная не задана. Откат: удалить блок InstructionsLoaded. autoCompactWindow - порог автосжатия Claude Code. Решение владельца 10.11: вернуть 400000 (09.11 пробовали 200000 ради экономии, но при старте сессии уже загружается большой контекст, и модель не успевала подготовиться к сжатию). Ставится тем же ручным merge с бэкапом: ключ autoCompactWindow: 400000 на верхний уровень ~/.claude/settings.json; читают его Claude Code и hooks/compact_after_dispatch.py (потолок отсрочки = значение + 200000, максимум 850000). Хуки в настройки кладёт install/register_hook.py, ключ - руками из этого шаблона. Запуск B2 (enh-aa3198): matcher AskUserQuestion (меню: ночью deny, днём только доска и маркер «Владелец:») и matcher ExitPlanMode (ночной deny: план ждёт утреннего утверждения владельца, автоутверждение убрано возвратом 1 Codex) — ТОЛЬКО шаблоном, живые настройки этим заданием не трогаются; установить можно ручным merge групп AskUserQuestion и ExitPlanMode (по одному вхождению каждой), откат — удалить блоки.",
+  "autoCompactWindow": 400000,
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"<checkout>/hooks/gh_watch_hint.py\"",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"<checkout>/hooks/owner_question_gate.py\"",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "ExitPlanMode",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"<checkout>/hooks/owner_question_gate.py\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "InstructionsLoaded": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"<checkout>/hooks/instructions_check.py\"",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

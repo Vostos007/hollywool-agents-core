@@ -1,0 +1,192 @@
+{
+  "scope": "Offline safe-status code candidate ONLY; not deployed, no throughput/latency/admission improvement",
+  "base_commit": "0000000000000000000000000000000000000000",
+  "source_blob": "08738bbb6ee22a86d24eada0fe895ef632abf397",
+  "source_sha256": "03658324e0fb947aa55c8d29f053da7ffeb4fa90331b348f5067b9709d8a0a6e",
+  "frozen": {
+    "frozen_utc": "2026-10-27T11:51:27.067436+00:00",
+    "reviewer": "stress_test_resource_plan (root task child)",
+    "permission": "C1 isolated implementation only; no live pilot/outcome acceptance",
+    "evaluator": "c1-evaluator-v4.py supersedes filename v3 in contract without contract semantic change",
+    "allowed_seams": "new safe-status helpers/imports + argparse dispatch only",
+    "budget": "baseline + <=3 single-variable candidates; serial invocation <=60s; five paired deterministic repetitions mechanism only",
+    "files": {
+      "c1-evaluator-v4.py": "dde989893ac29c3b5d71220e416eaeb8fe7e6b6b2adfedb14bb3fd4abd65df08",
+      "c1-contract-v2.md": "236354da323d8ae519edf6f6dd9c6a86044853fef1593d880c2cc606c99d9779",
+      "c1-independent-criteria-1147.txt": "0b923599220a0d427057cc7a13333af57455a6edbe4dd5275f266a622aae7396",
+      "baseline/orchestration/hw_permit.py": "03658324e0fb947aa55c8d29f053da7ffeb4fa90331b348f5067b9709d8a0a6e"
+    }
+  },
+  "rejected_c1": {
+    "sha256": "b94c24ada30c9374d4f8c56bb0f0c6e763da7a97cf56c074c04b329a689e1817",
+    "reason": "Independent holdout available_mb=10**400 caused OverflowError; retained, not erased",
+    "raw_receipt": "independent validator tool chunk08a6df, 2026-10-27T11:53:33Z"
+  },
+  "accepted_c2": {
+    "sha256": "8d2ebcc228523f074d1c593cbd2cf215c3a84839795a7a1c91876fcacdf2d8fc",
+    "change": "catch numeric OverflowError, map to null",
+    "independent_receipt": "independent validator tool chunk3b26d0, 2026-10-27T11:55:28Z; narrow acceptance message 11:57 UTC",
+    "visible_tests": 11,
+    "packaged_tests": 12,
+    "paired_repetitions": 5,
+    "statistical_performance_claim": false,
+    "status": "Historical narrow-contract acceptance; superseded by C3 explicit-scope requirement, not erased or reclassified"
+  },
+  "original_regressions": [
+    {
+      "side": "baseline",
+      "file": "test_hw_permit.py",
+      "source_sha256": "03658324e0fb947aa55c8d29f053da7ffeb4fa90331b348f5067b9709d8a0a6e",
+      "test_sha256": "06f24a345e5d87236cbae9d58ab77bf00a3a80194ec7d780d18a8716589883dc",
+      "exit": 0,
+      "remaining_owned_processes": [],
+      "started_utc": "2026-10-27T11:55:47.629761+00:00",
+      "ended_utc": "2026-10-27T11:56:10.537367+00:00",
+      "stdout_sha256": "5a734dd9fdba4868175538af2e01fd37f741ba4946d5c3ebe278f4f0cddedfdb",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "side": "baseline",
+      "file": "test_hw_permit_mem_reaper.py",
+      "source_sha256": "03658324e0fb947aa55c8d29f053da7ffeb4fa90331b348f5067b9709d8a0a6e",
+      "test_sha256": "570b63a1db4975d63a55e7be2544d3687882684813aaed403e259c8535c428fc",
+      "exit": 0,
+      "remaining_owned_processes": [],
+      "started_utc": "2026-10-27T11:56:10.538191+00:00",
+      "ended_utc": "2026-10-27T11:56:23.710650+00:00",
+      "stdout_sha256": "82573ec912506c8e76f11c51dca208877ce53225c58ebdd377202389f480e7d6",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "side": "baseline",
+      "file": "test_hw_permit_unknown_psi.py",
+      "source_sha256": "03658324e0fb947aa55c8d29f053da7ffeb4fa90331b348f5067b9709d8a0a6e",
+      "test_sha256": "ccd77b6fe043ca6235938e42f43633f8b9872217928d84d9c986ffd79db60834",
+      "exit": 0,
+      "remaining_owned_processes": [],
+      "started_utc": "2026-10-27T11:56:23.711374+00:00",
+      "ended_utc": "2026-10-27T11:56:24.276054+00:00",
+      "stdout_sha256": "2a5015fa6c6a3ad5e0639cdf1b9b080621706a77614d6de34ba9317f5acf738a",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "side": "candidate-c2",
+      "file": "test_hw_permit.py",
+      "source_sha256": "8d2ebcc228523f074d1c593cbd2cf215c3a84839795a7a1c91876fcacdf2d8fc",
+      "test_sha256": "06f24a345e5d87236cbae9d58ab77bf00a3a80194ec7d780d18a8716589883dc",
+      "exit": 0,
+      "remaining_owned_processes": [],
+      "started_utc": "2026-10-27T11:56:24.276873+00:00",
+      "ended_utc": "2026-10-27T11:56:47.163055+00:00",
+      "stdout_sha256": "55d6819df95bc00e7a3b718b336ded823e7b6c71e3005577d0a798ffbf6a4b99",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "side": "candidate-c2",
+      "file": "test_hw_permit_mem_reaper.py",
+      "source_sha256": "8d2ebcc228523f074d1c593cbd2cf215c3a84839795a7a1c91876fcacdf2d8fc",
+      "test_sha256": "570b63a1db4975d63a55e7be2544d3687882684813aaed403e259c8535c428fc",
+      "exit": 0,
+      "remaining_owned_processes": [],
+      "started_utc": "2026-10-27T11:56:47.164061+00:00",
+      "ended_utc": "2026-10-27T11:57:00.295059+00:00",
+      "stdout_sha256": "669ca72ff48b854c9168185f415641ff17564803b6910b05a6735ddb9b016534",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "side": "candidate-c2",
+      "file": "test_hw_permit_unknown_psi.py",
+      "source_sha256": "8d2ebcc228523f074d1c593cbd2cf215c3a84839795a7a1c91876fcacdf2d8fc",
+      "test_sha256": "ccd77b6fe043ca6235938e42f43633f8b9872217928d84d9c986ffd79db60834",
+      "exit": 0,
+      "remaining_owned_processes": [],
+      "started_utc": "2026-10-27T11:57:00.296473+00:00",
+      "ended_utc": "2026-10-27T11:57:01.012644+00:00",
+      "stdout_sha256": "d04b9ca22f81c90bd11a5366865bd470fd02e58d70da70d3bbf4397643b085a9",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ],
+  "raw_artifacts_location": "resource-loop-20261027 evidence bundle retained by task owner; not runtime state",
+  "preserved_artifact_hashes": {
+    "c1-evaluator-v4.py": "dde989893ac29c3b5d71220e416eaeb8fe7e6b6b2adfedb14bb3fd4abd65df08",
+    "c1-contract-v2.md": "236354da323d8ae519edf6f6dd9c6a86044853fef1593d880c2cc606c99d9779",
+    "c1-independent-criteria-1147.txt": "0b923599220a0d427057cc7a13333af57455a6edbe4dd5275f266a622aae7396",
+    "c1-paired-ledger.json": "60eef48331af2597237949461fa758762b803a13bb21ab33fb4c05f7171d44c6",
+    "c2-paired-ledger.json": "f0231fdb58ae347724ae13ebcfeaae6e02fe0bece1bd25f7637db8fbb9cec480",
+    "original-regression-ledger.json": "6ea88fa95dfe289380ae37b767c0c4ce750bc3800820e85627756a08014af96d",
+    "independent-validation-receipts.md": "88f2caf203954675bf760174f46b402fecdaa0876006da3894623e77f0ce48fa"
+  },
+  "frozen_manifest_provenance": {
+    "original_sha256": "08ca84f7cab370429a6a6ca440d321b2ad5219c5033f49da3537dd60d2255b17",
+    "portability_note": "Only reviewer task-path spelling normalized in this published summary to satisfy repository absolute-path gate; original immutable manifest preserved."
+  },
+  "consumer_scope_correction": {
+    "original_false_premise": "all full CI restricted to one hostwide slot0",
+    "corrected_fact": "HWA run_tests wrapper restricts its own SLOTS to1; Shopware xdist uses default3 and held slot1 concurrently with HWA slot0; CI_JOB_SLOTS is annotation only",
+    "primary_artifact": "hwwork-fullci-consumer-scope-correction-20261027T1220Z.json",
+    "primary_artifact_sha256": "3c479c91fb303e9a1bf596e9dd379d601beb68a531f3ef6af8b2cdffbf9a2462",
+    "shopware_head": "beee542f075ab3350c922b61e41438c11ab96d39",
+    "shopware_conftest_blob": "cfc740c82dc0dad42d2dbe5123638892f3cbd00e",
+    "hwa_wrapper_blob": "324e4b7782d72bcc9974a1df392f709772a12f80",
+    "coverage_gap": "Shopware non-xdist skips permit; unavailable module warns and continues; no universal host admission claim"
+  },
+  "c3": {
+    "status": "Independent narrow SOURCE acceptance; packaging/root integration gate pending; no live/publication authorization",
+    "source_sha256": "f88b24d47ff2ee9f2d1d07d0a1772c4c42246325f3ae21b5d68be024ae6eb076",
+    "allowed_delta": "new-safeJSON annotation key rename plus wrapper scope only; no legacy/admission changes",
+    "evaluator_sha256": "7ec7851f4731992bbc802938096ce65d7fdc1ede9a524b523cc77b07f53b5c84",
+    "contract_sha256": "6215891c2a951c64faa12f6ba0614ebffee9380fafe4ab6ed0e8a5417f38f416",
+    "frozen_manifest_sha256": "46681a51e866426f1bb6ee6b55a2ce5660bc008b23ec0618362c2056aaaeb76c",
+    "visible_checks": 13,
+    "budget": "third and last candidate",
+    "original_regressions": [
+      {
+        "file": "test_hw_permit.py",
+        "source_sha256": "f88b24d47ff2ee9f2d1d07d0a1772c4c42246325f3ae21b5d68be024ae6eb076",
+        "test_sha256": "06f24a345e5d87236cbae9d58ab77bf00a3a80194ec7d780d18a8716589883dc",
+        "exit": 0,
+        "remaining_owned_processes": [],
+        "started_utc": "2026-10-27T12:23:37.364880+00:00",
+        "ended_utc": "2026-10-27T12:24:00.543141+00:00",
+        "stdout_sha256": "07643eae4b6f3f7b351628b670b63f07cff1a2376c82f6bee87a3702813eedbd",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "file": "test_hw_permit_mem_reaper.py",
+        "source_sha256": "f88b24d47ff2ee9f2d1d07d0a1772c4c42246325f3ae21b5d68be024ae6eb076",
+        "test_sha256": "570b63a1db4975d63a55e7be2544d3687882684813aaed403e259c8535c428fc",
+        "exit": 0,
+        "remaining_owned_processes": [],
+        "started_utc": "2026-10-27T12:24:00.544256+00:00",
+        "ended_utc": "2026-10-27T12:24:14.769443+00:00",
+        "stdout_sha256": "f5043ff42d5c71047ff48b1aa97aa871c19e06065c8f3895849f9c5d6700d82e",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "file": "test_hw_permit_unknown_psi.py",
+        "source_sha256": "f88b24d47ff2ee9f2d1d07d0a1772c4c42246325f3ae21b5d68be024ae6eb076",
+        "test_sha256": "ccd77b6fe043ca6235938e42f43633f8b9872217928d84d9c986ffd79db60834",
+        "exit": 0,
+        "remaining_owned_processes": [],
+        "started_utc": "2026-10-27T12:24:14.770392+00:00",
+        "ended_utc": "2026-10-27T12:24:15.499480+00:00",
+        "stdout_sha256": "815a1a0dc1c9272190561f6057a08651e12ab643edcc13279562a4a4390bfbc9",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    ],
+    "packaged_tests": 13,
+    "paired_ledger_sha256": "a6f6822f46efbec69518d6d315acab08b41b5cad53b182422c1c894388cc41bd",
+    "original_regression_ledger_sha256": "716b44dd023de3510f71f7b6cdeac7b9e3de75eeb47dc4c0d43fc674e754ac6d",
+    "independent_receipt": "Validator tool448dad: personally executed13/13 frozen checks, source hash verified; reviewed original91/91 raw results and byte-identical3files, narrow source acceptance2026-10-27 12:25UTC",
+    "native_result": {
+      "exit": 0,
+      "tests_passed": 13,
+      "stdout_sha256": "7643882ba4088691ede18551b0916cf2505e8e9192a795bca795529e379dde5c",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  },
+  "criteria_provenance": {
+    "c1_c2": "Same protected evaluator/criteria unchanged; C1 rejected, C2 accepted narrowly",
+    "c3": "Separate root/independently approved factual-correction freeze; prior checks retained and explicit scope/two-slot regression added; old versions and outcomes preserved"
+  }
+}

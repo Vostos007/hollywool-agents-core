@@ -39,7 +39,7 @@ Isolation and cleanup:
 - All10 new recorded PID/start-tick identities independently rechecked absent now.
 - Old attempt1 PID45412/start1366379 still stateZ/PPID1; separately reported before/after and never signaled by retry. This does not belong to the10 new identities.
 - Attempt1 frozen harness/result/chronology hashes remain unchanged; its failure remains in the record, not relabelled as success.
-- Runtime source hashes remain unchanged. Published package repo is clean at4472fb3c5a83025110dd5e25feec8b40b858a5ca; frozen Companion repo clean ata9f46fcfbcb4e5a33a073a7f4ae9fa015ff274cb.
+- Runtime source hashes remain unchanged. Published package repo is clean at0000000000000000000000000000000000000000; frozen Companion repo clean ata9f46fcfbcb4e5a33a073a7f4ae9fa015ff274cb.
 
 Remaining limits:
 This is one isolated real binary with synthetic model output, one controlled sentinel and two short turns. No HWwork or production load/real external model acceptance. Runtime v2 still only removes busy-to-direct fanout within one broker; global budgets, fresh-cwd/start races, ENOENT/ECONNREFUSED fallback, internal fanout and detached-descendant lease accounting remain outside its guarantee. No new run is needed or authorized by this report. No source edits/publication/merge/installation occurred during review.

@@ -1,0 +1,10 @@
+[Unit]
+Description=Dispatch hollywool-ru before the agents and shopware suites
+
+[Timer]
+OnCalendar=*-*-* 00:15:00 Europe/Paris
+Persistent=false
+Unit=hw-nightly-dispatch-ru.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,54 @@
+--- a/plugins/codex/scripts/codex-companion.mjs
++++ b/plugins/codex/scripts/codex-companion.mjs
+@@ -200,7 +200,7 @@
+   }
+ 
+   return {
+-    ready: nodeStatus.available && codexStatus.available && authStatus.loggedIn,
++    ready: Boolean(nodeStatus.available && codexStatus.available && authStatus.loggedIn),
+     node: nodeStatus,
+     npm: npmStatus,
+     codex: codexStatus,
+--- a/plugins/codex/scripts/lib/codex.mjs
++++ b/plugins/codex/scripts/lib/codex.mjs
+@@ -878,8 +878,8 @@
+     return buildAppServerAuthStatus(accountResponse, configResponse);
+   } catch (error) {
+     return buildAuthStatus({
+-      loggedIn: false,
+-      detail: error instanceof Error ? error.message : String(error),
++      loggedIn: null,
++      detail: `Authentication status could not be verified: ${error instanceof Error ? error.message : String(error)}`,
+       source: "app-server"
+     });
+   }
+@@ -929,7 +929,7 @@
+   if (!availability.available) {
+     return {
+       available: false,
+-      loggedIn: false,
++      loggedIn: null,
+       detail: availability.detail,
+       source: "availability",
+       authMethod: null,
+@@ -941,15 +941,16 @@
+ 
+   let client = null;
+   try {
++    // A fresh status probe may start the broker through the serialized lifecycle.
++    // Existing/explicit identities still fail closed; no direct retry is permitted.
+     client = await CodexAppServerClient.connect(cwd, {
+-      env: options.env,
+-      reuseExistingBroker: true
++      env: options.env
+     });
+     return await getCodexAuthStatusFromClient(client, cwd);
+   } catch (error) {
+     return buildAuthStatus({
+-      loggedIn: false,
+-      detail: error instanceof Error ? error.message : String(error),
++      loggedIn: null,
++      detail: `Authentication status could not be verified: ${error instanceof Error ? error.message : String(error)}`,
+       source: "app-server"
+     });
+   } finally {

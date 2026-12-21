@@ -1,0 +1,1253 @@
+diff --git a/plugins/codex/scripts/app-server-broker.mjs b/plugins/codex/scripts/app-server-broker.mjs
+index 06bd896..7ea0acd 100644
+--- a/plugins/codex/scripts/app-server-broker.mjs
++++ b/plugins/codex/scripts/app-server-broker.mjs
+@@ -8,6 +8,7 @@ import process from "node:process";
+ import { parseArgs } from "./lib/args.mjs";
+ import { BROKER_BUSY_RPC_CODE, CodexAppServerClient } from "./lib/app-server.mjs";
+ import { parseBrokerEndpoint } from "./lib/broker-endpoint.mjs";
++import { IDLE_SEC_ENV, createIdleTracker, resolveIdleMs, threadTurnsFinished } from "./lib/idle-tracker.mjs";
+ 
+ const STREAMING_METHODS = new Set(["turn/start", "review/start", "thread/compact/start"]);
+ const SUBSCRIBING_METHODS = new Set(["thread/start", "thread/resume", "thread/fork"]);
+@@ -15,6 +16,8 @@ const UNSUBSCRIBE_RETRY_DELAYS_MS = [100, 500, 2000];
+ // Upper bound on how long a request waits for an in-flight thread/unsubscribe of
+ // the same thread. A hung cleanup request must not wedge the shared broker.
+ const UNSUBSCRIBE_WAIT_TIMEOUT_MS = 5000;
++// Grace between SIGTERM and SIGKILL for the app-server process group on shutdown.
++const KILL_GRACE_ENV = "HW_CODEX_APP_SERVER_KILL_GRACE_MS";
+ 
+ // Resolves true once the promise settles, or false if the timeout expires first.
+ function settleWithin(promise, timeoutMs) {
+@@ -125,11 +128,46 @@ async function main() {
+   const pidFile = options["pid-file"] ? path.resolve(options["pid-file"]) : null;
+   writePidFile(pidFile);
+ 
+-  const appClient = await CodexAppServerClient.connect(cwd, { disableBroker: true });
++  // Own process group, so closing the app-server also takes down any MCP server it
++  // spawned and failed to reap (see openai/codex#30408, #35485).
++  const killGraceMs = Number(process.env[KILL_GRACE_ENV]);
++  const appClient = await CodexAppServerClient.connect(cwd, {
++    disableBroker: true,
++    ownProcessGroup: true,
++    ...(Number.isFinite(killGraceMs) && killGraceMs >= 0 ? { killGraceMs } : {})
++  });
+   let activeRequestSocket = null;
+   let activeStreamSocket = null;
+   let activeStreamThreadIds = null;
+   const sockets = new Set();
++  // Turns the app-server reports as running, keyed by thread and turn. This is
++  // upstream truth and does not depend on a connected client: a turn whose
++  // client has gone away still counts as work.
++  const runningTurns = new Set();
++  // One serialized request per socket. A single upstream read can dispatch
++  // completion before the awaiting turn/start continuation gets to run.
++  const pendingStarts = new WeakMap();
++  const idleMs = resolveIdleMs(process.env[IDLE_SEC_ENV]);
++  const idle = createIdleTracker({ idleMs });
++  const touch = () => idle.touch();
++  let shuttingDown = false;
++  let reconciling = false;
++  let idleTimer = null;
++
++  // Every request to the app-server goes through here. The count does not depend
++  // on any client socket, so a client that left mid-request cannot make the
++  // broker look idle while the app-server is still working.
++  function upstreamRequest(method, params) {
++    idle.requestStarted();
++    let pending;
++    try {
++      pending = appClient.request(method, params);
++    } catch (error) {
++      idle.requestFinished();
++      throw error;
++    }
++    return pending.finally(() => idle.requestFinished());
++  }
+   // App-server subscriptions belong to the broker's single upstream connection.
+   // Mirror downstream ownership so one client cannot release another client's thread.
+   const socketThreadIds = new Map();
+@@ -242,7 +280,7 @@ async function main() {
+         return { result: null, error: null, skipped: true };
+       }
+       entry.sent = true;
+-      const result = await appClient.request("thread/unsubscribe", { threadId });
++      const result = await upstreamRequest("thread/unsubscribe", { threadId });
+       return { result, error: null };
+     };
+     entry.request = execute().then(
+@@ -359,7 +397,7 @@ async function main() {
+   async function handleThreadUnsubscribe(socket, params) {
+     const threadId = params?.threadId;
+     if (typeof threadId !== "string") {
+-      return appClient.request("thread/unsubscribe", params ?? {});
++      return upstreamRequest("thread/unsubscribe", params ?? {});
+     }
+ 
+     const ownedThreadIds = socketThreadIds.get(socket);
+@@ -411,12 +449,120 @@ async function main() {
+     }
+   }
+ 
++  function trackTurnLifecycle(message) {
++    const threadId = message?.params?.threadId;
++    if (typeof threadId !== "string") {
++      return;
++    }
++    const turnId = message.params.turn?.id ?? message.params.turnId ?? "";
++    if (message.method === "turn/started") {
++      runningTurns.add(`${threadId}\0${turnId}`);
++    } else if (message.method === "turn/completed") {
++      runningTurns.delete(`${threadId}\0${turnId}`);
++      // A completion that names no turn ends whatever that thread was running.
++      if (!turnId) {
++        for (const key of [...runningTurns]) {
++          if (key.startsWith(`${threadId}\0`)) {
++            runningTurns.delete(key);
++          }
++        }
++      }
++    }
++  }
++
++  // Everything except the running-turn set: clients, work in flight, ownership changes.
++  function isQuiet() {
++    return (
++      sockets.size === 0 &&
++      !activeRequestSocket &&
++      !activeStreamSocket &&
++      idle.inFlight === 0 &&
++      !reconciling &&
++      pendingUnsubscribes.size === 0 &&
++      provisionalClaims.size === 0
++    );
++  }
++
++  function isIdle() {
++    return isQuiet() && runningTurns.size === 0;
++  }
++
++  // A turn/completed can be lost (the thread was unloaded, the notification went
++  // to a gone client before tracking). Instead of leaving the broker alive for
++  // ever or exiting on a guess, ask the app-server whether the thread still runs.
++  // thread/read reports ThreadStatus: only "active" means a turn is running.
++  async function reconcileRunningTurns() {
++    reconciling = true;
++    try {
++      const threadIds = new Set([...runningTurns].map((key) => key.split("\0")[0]));
++      for (const threadId of threadIds) {
++        let result = null;
++        let failure = null;
++        try {
++          result = await appClient.request("thread/read", { threadId, includeTurns: false });
++        } catch (error) {
++          failure = error ?? new Error("thread/read failed");
++        }
++        // Only a non-active status or an unambiguous "no such thread" ends the turn.
++        const finished = threadTurnsFinished(result, failure, threadId);
++        if (finished) {
++          for (const key of [...runningTurns]) {
++            if (key.startsWith(`${threadId}\0`)) {
++              runningTurns.delete(key);
++            }
++          }
++        }
++      }
++    } finally {
++      reconciling = false;
++    }
++    // Still running per the app-server: wait another full period before asking again.
++    if (runningTurns.size > 0) {
++      touch();
++    }
++  }
++
++  async function exitIfIdle(server) {
++    // Re-check at the moment of exit: any client, request or running turn since
++    // the timer was armed cancels it. Activity restarts the full waiting period.
++    if (shuttingDown || !isQuiet() || idle.elapsedMs() < idleMs) {
++      return;
++    }
++    if (runningTurns.size > 0) {
++      await reconcileRunningTurns();
++      if (!isIdle() || idle.elapsedMs() < idleMs) {
++        return;
++      }
++    }
++    process.stderr.write(`Codex broker idle for ${Math.round(idleMs / 1000)}s with no clients or running turns; exiting.\n`);
++    await shutdown(server);
++    process.exit(0);
++  }
++
++  function startIdleWatch(server) {
++    if (!idle.enabled) {
++      return;
++    }
++    idleTimer = setInterval(() => {
++      void exitIfIdle(server);
++    }, Math.min(5000, Math.max(20, Math.round(idleMs / 10))));
++    // The listening server keeps the process alive; the watch must not.
++    idleTimer.unref?.();
++  }
++
+   function routeNotification(message) {
++    touch();
++    trackTurnLifecycle(message);
+     const target = activeRequestSocket ?? activeStreamSocket;
+     trackNotificationSubscriptions(message);
+     if (!target) {
+       return;
+     }
++    const start = pendingStarts.get(target);
++    if (start && message.method === "turn/completed" && message.params?.threadId === start.threadId) {
++      const id = message.params.turn?.id ?? message.params.turnId;
++      if (id) start.completed.add(id);
++    }
+     send(target, message);
+     if (message.method === "turn/completed" && activeStreamSocket === target) {
+       const threadId = message.params?.threadId ?? null;
+@@ -430,7 +576,35 @@ async function main() {
+     }
+   }
+ 
++  function removeIfPresent(file) {
++    try {
++      fs.unlinkSync(file);
++    } catch {
++      // Already removed by a client that tore this session down.
++    }
++  }
++
++  // Stop accepting first, so nothing new can attach to a broker that is leaving:
++  // a late client is refused at connect and starts a fresh broker instead of
++  // being accepted and then dropped mid-initialize.
++  function stopAccepting(server) {
++    if (shuttingDown) {
++      return null;
++    }
++    shuttingDown = true;
++    clearInterval(idleTimer);
++    const closed = new Promise((resolve) => server.close(() => resolve()));
++    if (listenTarget.kind === "unix") {
++      removeIfPresent(listenTarget.path);
++    }
++    if (pidFile) {
++      removeIfPresent(pidFile);
++    }
++    return closed;
++  }
++
+   async function shutdown(server) {
++    const closed = stopAccepting(server);
+     for (const { timer } of unsubscribeRetryTimers.values()) {
+       clearTimeout(timer);
+     }
+@@ -439,18 +613,19 @@ async function main() {
+       socket.end();
+     }
+     await appClient.close().catch(() => {});
+-    await new Promise((resolve) => server.close(resolve));
+-    if (listenTarget.kind === "unix" && fs.existsSync(listenTarget.path)) {
+-      fs.unlinkSync(listenTarget.path);
+-    }
+-    if (pidFile && fs.existsSync(pidFile)) {
+-      fs.unlinkSync(pidFile);
++    if (closed) {
++      await closed;
+     }
+   }
+ 
+   appClient.setNotificationHandler(routeNotification);
+ 
+   const server = net.createServer((socket) => {
++    if (shuttingDown) {
++      socket.destroy();
++      return;
++    }
++    touch();
+     sockets.add(socket);
+     socket.setEncoding("utf8");
+     let buffer = "";
+@@ -460,6 +635,7 @@ async function main() {
+       if (!line.trim() || socket.destroyed || !sockets.has(socket)) {
+         return;
+       }
++      touch();
+ 
+       let message;
+       try {
+@@ -512,7 +688,7 @@ async function main() {
+ 
+       if (allowInterruptDuringActiveStream) {
+         try {
+-          const result = await appClient.request(message.method, message.params ?? {});
++          const result = await upstreamRequest(message.method, message.params ?? {});
+           send(socket, { id: message.id, result });
+         } catch (error) {
+           send(socket, {
+@@ -576,17 +752,21 @@ async function main() {
+         return;
+       }
+ 
++      const start = message.method === "turn/start" && message.params?.threadId
++        ? { threadId: message.params.threadId, completed: new Set() }
++        : null;
++      if (start) pendingStarts.set(socket, start);
+       try {
+         const result =
+           message.method === "thread/unsubscribe"
+             ? await handleThreadUnsubscribe(socket, message.params ?? {})
+-            : await appClient.request(message.method, message.params ?? {});
++            : await upstreamRequest(message.method, message.params ?? {});
+         trackSubscriptionResults(socket, message.method, result);
+         if (provisionalClaims.get(socket) === claim) {
+           provisionalClaims.delete(socket);
+         }
+         send(socket, { id: message.id, result });
+-        if (isStreaming && !socket.destroyed && sockets.has(socket)) {
++        if (isStreaming && !start?.completed.has(result?.turn?.id) && !socket.destroyed && sockets.has(socket)) {
+           activeStreamSocket = socket;
+           activeStreamThreadIds = buildStreamThreadIds(message.method, message.params ?? {}, result);
+         }
+@@ -607,6 +787,8 @@ async function main() {
+         // Release after replying: a hung upstream unsubscribe must not withhold
+         // the error or leave the broker busy for other clients.
+         rollBackClaim();
++      } finally {
++        if (start) pendingStarts.delete(socket);
+       }
+     }
+ 
+@@ -626,12 +808,14 @@ async function main() {
+     });
+ 
+     socket.on("close", () => {
++      touch();
+       sockets.delete(socket);
+       clearSocketOwnership(socket);
+       void releaseThreadOwners(socket);
+     });
+ 
+     socket.on("error", () => {
++      touch();
+       sockets.delete(socket);
+       clearSocketOwnership(socket);
+       void releaseThreadOwners(socket);
+@@ -649,6 +833,7 @@ async function main() {
+   });
+ 
+   server.listen(listenTarget.path);
++  startIdleWatch(server);
+ }
+ 
+ main().catch((error) => {
+diff --git a/plugins/codex/scripts/lib/app-server.mjs b/plugins/codex/scripts/lib/app-server.mjs
+index 72b30a7..712c102 100644
+--- a/plugins/codex/scripts/lib/app-server.mjs
++++ b/plugins/codex/scripts/lib/app-server.mjs
+@@ -21,6 +21,25 @@ const PLUGIN_MANIFEST = JSON.parse(fs.readFileSync(PLUGIN_MANIFEST_URL, "utf8"))
+
+ export const BROKER_ENDPOINT_ENV = "CODEX_COMPANION_APP_SERVER_ENDPOINT";
+ export const BROKER_BUSY_RPC_CODE = -32001;
++// A broker that is leaving may drop a connection during initialize, before any
++// user request was sent. Starting over against a fresh broker is then safe.
++const BROKER_CONNECT_RETRIES = 2;
++const DEFAULT_KILL_GRACE_MS = 2000;
++const DEFAULT_STDIN_GRACE_MS = 2000;
++// Last wait after SIGKILL: a process stuck in the kernel cannot be waited for for ever.
++const FINAL_WAIT_MS = 2000;
++
++// Polls until the condition holds; false if the time ran out (always checks once).
++async function waitUntil(condition, ms) {
++  const deadline = Date.now() + ms;
++  while (!condition()) {
++    if (Date.now() >= deadline) {
++      return false;
++    }
++    await new Promise((resolve) => setTimeout(resolve, 25));
++  }
++  return true;
++}
+
+ /** @type {ClientInfo} */
+ const DEFAULT_CLIENT_INFO = {
+@@ -192,7 +211,9 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
+       env: this.options.env ?? process.env,
+       stdio: ["pipe", "pipe", "pipe"],
+       shell: process.platform === "win32" ? (process.env.SHELL || true) : false,
+-      windowsHide: true
++      windowsHide: true,
++      // Opt-in own process group (the broker): the whole tree can then be signalled.
++      detached: this.useProcessGroup()
+     });
+
+     this.proc.stdout.setEncoding("utf8");
+@@ -229,6 +250,58 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
+     this.notify("initialized", {});
+   }
+
++  useProcessGroup() {
++    return Boolean(this.options.ownProcessGroup) && process.platform !== "win32";
++  }
++
++  // The leader is unreaped (so its process-group number cannot be reused) until Node
++  // sees it exit; exitCode/signalCode are set at the very reap.
++  leaderAlive() {
++    return Boolean(this.proc?.pid) && this.proc.exitCode === null && this.proc.signalCode === null;
++  }
++
++  // Signal the group only while its leader is unreaped. Node reaps the leader just
++  // before it reports 'exit', and a process-group number is not reissued while the
++  // leader still holds it, so until then the number is certainly ours. After the
++  // leader is gone nothing is sent: strays outside this rule (MCP servers that left
++  // for their own setsid, grandchildren outliving a leader that exited on EOF) are out
++  // of scope, in exchange for never touching a process that is not ours.
++  signalGroup(signal) {
++    if (!this.useProcessGroup() || !this.leaderAlive()) {
++      return false;
++    }
++    try {
++      process.kill(-this.proc.pid, signal);
++      return true;
++    } catch {
++      return false;
++    }
++  }
++
++  // Bounded shutdown (variant A: broker-side escalation, no watchdog process): stdin
++  // EOF, wait; SIGTERM to the group, wait HW_CODEX_APP_SERVER_KILL_GRACE_MS; SIGKILL to
++  // the group, wait. Every wait is finite; each signal is skipped once the leader exited.
++  async closeProcessGroup() {
++    const stdinGraceMs = this.options.stdinGraceMs ?? DEFAULT_STDIN_GRACE_MS;
++    const killGraceMs = this.options.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
++    const leaderGone = () => !this.leaderAlive();
++    try {
++      this.proc.stdin.end();
++    } catch {
++      // Already closed.
++    }
++    if (!(await waitUntil(leaderGone, stdinGraceMs))) {
++      this.signalGroup("SIGTERM");
++      if (!(await waitUntil(leaderGone, killGraceMs))) {
++        this.signalGroup("SIGKILL");
++        await waitUntil(leaderGone, FINAL_WAIT_MS);
++      }
++    }
++    if (leaderGone()) {
++      await this.exitPromise;
++    }
++  }
++
+   async close() {
+     if (this.closed) {
+       await this.exitPromise;
+@@ -241,6 +314,11 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
+       this.readline.close();
+     }
+
++    if (this.proc && this.useProcessGroup()) {
++      await this.closeProcessGroup();
++      return;
++    }
++
+     if (this.proc && !this.proc.killed) {
+       this.proc.stdin.end();
+       setTimeout(() => {
+@@ -332,23 +410,43 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
+   }
+ }
+
++function isBrokerGoneError(error) {
++  return (
++    ["ECONNREFUSED", "ECONNRESET", "ENOENT", "EPIPE"].includes(error?.code) ||
++    error?.message === "codex app-server connection closed."
++  );
++}
++
+ export class CodexAppServerClient {
+   static async connect(cwd, options = {}) {
+-    let brokerEndpoint = null;
+-    if (!options.disableBroker) {
+-      brokerEndpoint = options.brokerEndpoint ?? options.env?.[BROKER_ENDPOINT_ENV] ?? process.env[BROKER_ENDPOINT_ENV] ?? null;
+-      if (!brokerEndpoint && options.reuseExistingBroker) {
+-        brokerEndpoint = loadBrokerSession(cwd)?.endpoint ?? null;
++    // Only a broker this call looked up or started may be replaced; an endpoint
++    // given by the caller is theirs.
++    for (let attempt = 0; ; attempt += 1) {
++      let brokerEndpoint = null;
++      let discovered = false;
++      if (!options.disableBroker) {
++        brokerEndpoint = options.brokerEndpoint ?? options.env?.[BROKER_ENDPOINT_ENV] ?? process.env[BROKER_ENDPOINT_ENV] ?? null;
++        if (!brokerEndpoint && options.reuseExistingBroker) {
++          brokerEndpoint = loadBrokerSession(cwd)?.endpoint ?? null;
++        }
++        if (!brokerEndpoint && !options.reuseExistingBroker) {
++          const brokerSession = await ensureBrokerSession(cwd, { env: options.env });
++          brokerEndpoint = brokerSession?.endpoint ?? null;
++          discovered = true;
++        }
+       }
+-      if (!brokerEndpoint && !options.reuseExistingBroker) {
+-        const brokerSession = await ensureBrokerSession(cwd, { env: options.env });
+-        brokerEndpoint = brokerSession?.endpoint ?? null;
++      const client = brokerEndpoint
++        ? new BrokerCodexAppServerClient(cwd, { ...options, brokerEndpoint })
++        : new SpawnedCodexAppServerClient(cwd, options);
++      try {
++        await client.initialize();
++        return client;
++      } catch (error) {
++        if (!(discovered && attempt < BROKER_CONNECT_RETRIES && isBrokerGoneError(error))) {
++          throw error;
++        }
++        await client.close().catch(() => {});
+       }
+     }
+-    const client = brokerEndpoint
+-      ? new BrokerCodexAppServerClient(cwd, { ...options, brokerEndpoint })
+-      : new SpawnedCodexAppServerClient(cwd, options);
+-    await client.initialize();
+-    return client;
+   }
+ }
+diff --git a/plugins/codex/scripts/lib/idle-tracker.mjs b/plugins/codex/scripts/lib/idle-tracker.mjs
+new file mode 100644
+index 0000000..bc56ed9
+--- /dev/null
++++ b/plugins/codex/scripts/lib/idle-tracker.mjs
+@@ -0,0 +1,79 @@
++// Idle bookkeeping for the shared broker, kept free of sockets and timers so a
++// test can drive it with a fake clock.
++export const IDLE_SEC_ENV = "HW_CODEX_BROKER_IDLE_SEC";
++export const DEFAULT_IDLE_SEC = 600;
++
++// Seconds of idleness before exit. Unset or malformed: the default. 0: disabled.
++export function resolveIdleMs(value) {
++  if (value === undefined || value === null || String(value).trim() === "") {
++    return DEFAULT_IDLE_SEC * 1000;
++  }
++  const seconds = Number(value);
++  if (!Number.isFinite(seconds) || seconds < 0) {
++    return DEFAULT_IDLE_SEC * 1000;
++  }
++  return Math.round(seconds * 1000);
++}
++
++// inFlight counts requests sent to the app-server and not yet answered. It is
++// independent of any client socket: a client that disconnects mid-request does
++// not make the broker idle. The waiting period restarts after every activity,
++// including the last response.
++export function createIdleTracker({ idleMs, now = Date.now }) {
++  let lastActivityAt = now();
++  let inFlight = 0;
++  return {
++    touch() {
++      lastActivityAt = now();
++    },
++    requestStarted() {
++      inFlight += 1;
++      lastActivityAt = now();
++    },
++    requestFinished() {
++      inFlight = Math.max(0, inFlight - 1);
++      lastActivityAt = now();
++    },
++    get inFlight() {
++      return inFlight;
++    },
++    get enabled() {
++      return idleMs > 0;
++    },
++    elapsedMs() {
++      return now() - lastActivityAt;
++    },
++    // True once nothing is in flight and a full period passed since the last activity.
++    expired() {
++      return idleMs > 0 && inFlight === 0 && now() - lastActivityAt >= idleMs;
++    }
++  };
++}
++
++// What a failed thread/read tells us. Verified against Codex 0.162.0: an unknown
++// thread id answers JSON-RPC -32600 "thread not loaded: <id>" (the binary also has
++// "thread not found: " and "no rollout found for thread id " for the same meaning).
++// Only that answer says the thread is gone. Every other failure (-32603 internal,
++// -32602, -32000, -32601 unsupported, a dropped connection, a timeout) says nothing
++// about the turn, so the turn stays counted as running.
++const THREAD_GONE_MESSAGE = /^(thread not (loaded|found)|no rollout found for (thread|conversation) id)\b/i;
++
++export function threadReadSaysGone(error, threadId) {
++  return (
++    error?.rpcCode === -32600 &&
++    typeof error.message === "string" &&
++    THREAD_GONE_MESSAGE.test(error.message) &&
++    typeof threadId === "string" &&
++    threadId !== "" &&
++    error.message.includes(threadId)
++  );
++}
++
++// True only when the app-server positively says the thread no longer runs a turn.
++export function threadTurnsFinished(result, error, threadId) {
++  if (error) {
++    return threadReadSaysGone(error, threadId);
++  }
++  const status = result?.thread?.status?.type;
++  return typeof status === "string" && status !== "active";
++}
+diff --git a/tests/broker-subscriptions.test.mjs b/tests/broker-subscriptions.test.mjs
+index dd4d4d1..5ef634f 100644
+--- a/tests/broker-subscriptions.test.mjs
++++ b/tests/broker-subscriptions.test.mjs
+@@ -7,6 +7,8 @@ import { spawn } from "node:child_process";
+ import { fileURLToPath } from "node:url";
+ 
+ import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
++import { CodexAppServerClient } from "../plugins/codex/scripts/lib/app-server.mjs";
++import { loadBrokerSession, saveBrokerSession, sendBrokerShutdown } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
+ import { makeTempDir } from "./helpers.mjs";
+ 
+ const ROOT = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
+@@ -49,7 +51,7 @@ function readState(statePath) {
+   }
+ }
+ 
+-function startBroker(behavior = "review-ok") {
++function startBroker(behavior = "review-ok", extraEnv = {}) {
+   const binDir = makeTempDir("codex-broker-bin-");
+   installFakeCodex(binDir, behavior);
+   const sessionDir = makeTempDir("codex-broker-subscriptions-");
+@@ -62,7 +64,7 @@ function startBroker(behavior = "review-ok") {
+   const child = spawn(
+     process.execPath,
+     [BROKER, "serve", "--endpoint", `unix:${socketPath}`, "--cwd", cwd, "--pid-file", pidFile],
+-    { env: buildEnv(binDir), stdio: ["ignore", "pipe", "pipe"] }
++    { env: { ...buildEnv(binDir), ...extraEnv }, stdio: ["ignore", "pipe", "pipe"] }
+   );
+   let stderr = "";
+   child.stderr.on("data", (chunk) => {
+@@ -94,8 +96,24 @@ function startBroker(behavior = "review-ok") {
+   return {
+     socketPath,
+     statePath,
++    pidFile,
++    exited,
++    isRunning: () => child.exitCode === null && child.signalCode === null,
+     stderr: () => stderr,
+-    listening: () => waitFor(() => fs.existsSync(socketPath)),
++    // The socket file appears before listen() completes; wait until a connect succeeds.
++    listening: () =>
++      waitFor(
++        () =>
++          fs.existsSync(socketPath) &&
++          new Promise((resolve) => {
++            const probe = net.createConnection({ path: socketPath });
++            probe.on("connect", () => {
++              probe.destroy();
++              resolve(true);
++            });
++            probe.on("error", () => resolve(false));
++          })
++      ),
+     stop
+   };
+ }
+@@ -803,6 +821,43 @@ test("broker preserves an existing child when another client resumes its shared
+   await waitForUnsubscribes(broker.statePath, [parentId, child.id]);
+ });
+ 
++test("broker releases a batched parent completion before another client resumes", async (t) => {
++  const broker = startBroker("with-batched-subagent");
++  t.after(() => broker.stop());
++  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
++  const first = await connectClient(broker.socketPath);
++  const parentId = (await first.request("thread/start", { cwd: process.cwd(), ephemeral: false })).thread.id;
++  await first.request("turn/start", { threadId: parentId, input: [{ type: "text", text: "delegate" }] });
++  assert.ok(await first.waitForNotification((m) => m.method === "turn/completed" && m.params?.threadId === parentId));
++  const child = readState(broker.statePath).threads.find((thread) => thread.parentThreadId === parentId);
++  assert.ok(child, "subagent thread never started");
++  const second = await connectClient(broker.socketPath);
++  await second.request("thread/resume", { threadId: parentId });
++  await first.end();
++  await delay(200);
++  assert.deepEqual(readState(broker.statePath).subscriptions.sort(), [parentId, child.id].sort());
++  assert.deepEqual(readState(broker.statePath).unsubscribeRequests, []);
++  await second.end();
++  await waitForUnsubscribes(broker.statePath, [parentId, child.id]);
++});
++
++test("child completion alone keeps the parent busy", async (t) => {
++  const broker = startBroker("with-subagent-no-main-turn-completed");
++  t.after(() => broker.stop());
++  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
++  const first = await connectClient(broker.socketPath);
++  const parentId = (await first.request("thread/start", { cwd: process.cwd(), ephemeral: false })).thread.id;
++  await first.request("turn/start", { threadId: parentId, input: [{ type: "text", text: "delegate" }] });
++  assert.ok(await first.waitForNotification((m) => m.method === "turn/completed" && m.params?.threadId !== parentId));
++  const child = readState(broker.statePath).threads.find((thread) => thread.parentThreadId === parentId);
++  assert.ok(child, "subagent thread never started");
++  const second = await connectClient(broker.socketPath);
++  await assert.rejects(second.request("thread/resume", { threadId: parentId }), /broker is busy/i);
++  await second.end();
++  await first.end();
++  await waitForUnsubscribes(broker.statePath, [parentId, child.id]);
++});
++
+ test("broker releases a root returned after its downstream disconnects", async (t) => {
+   const broker = startBroker("thread-start-delayed");
+   t.after(() => broker.stop());
+@@ -870,3 +925,344 @@ test("broker preserves restored child relationships after an explicit unsubscrib
+   await second.end();
+   await waitForUnsubscribes(broker.statePath, [childId, parentId, childId]);
+ });
++
++// Idle recycle: insurance against upstream Codex keeping MCP sets for finished threads.
++const IDLE_ENV = { HW_CODEX_BROKER_IDLE_SEC: "0.6" };
++
++test("idle broker with no clients exits, closes its app-server and removes its socket", async (t) => {
++  const broker = startBroker("review-ok", IDLE_ENV);
++  t.after(() => broker.stop());
++  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
++
++  const client = await connectClient(broker.socketPath);
++  const threadId = (await client.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
++  await client.request("turn/start", { threadId, input: [{ type: "text", text: "test normal completion" }] });
++  assert.ok(await client.waitForNotification((m) => m.method === "turn/completed" && m.params?.threadId === threadId));
++  await client.end();
++
++  const result = await waitWithTimeout(broker.exited, 8000);
++  assert.deepEqual(result, { code: 0, signal: null }, `broker did not exit when idle: ${broker.stderr()}`);
++  assert.equal(fs.existsSync(broker.socketPath), false);
++  assert.equal(fs.existsSync(broker.pidFile), false);
++  assert.equal(await waitFor(() => readState(broker.statePath)?.appServerStdinClosed === 1), true);
++  assert.match(broker.stderr(), /idle for/);
++});
++
++test("idle broker that never had a client exits, and a client is refused afterwards", async (t) => {
++  const broker = startBroker("review-ok", IDLE_ENV);
++  t.after(() => broker.stop());
++  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
++  assert.deepEqual(await waitWithTimeout(broker.exited, 8000), { code: 0, signal: null });
++  await assert.rejects(connectClient(broker.socketPath));
++});
++
++test("broker does not exit while a turn runs without any client, then exits after it completes", async (t) => {
++  const broker = startBroker("interruptible-slow-task", IDLE_ENV);
++  t.after(() => broker.stop());
++  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
++
++  const client = await connectClient(broker.socketPath);
++  const threadId = (await client.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
++  await client.request("turn/start", { threadId, input: [{ type: "text", text: "test slow work" }] });
++  assert.ok(await client.waitForNotification((m) => m.method === "turn/started" && m.params?.threadId === threadId));
++  await client.end();
++
++  // The fake turn runs 5 s; the idle limit is 0.6 s. Alive at 2.5 s means the
++  // running turn, not mere client absence, is what is being respected, and the
++  // app-server's own answer (thread/read: active) confirmed it.
++  assert.equal(await waitWithTimeout(broker.exited, 2500), null, "broker exited during a running turn");
++  assert.equal(broker.isRunning(), true);
++  assert.ok((readState(broker.statePath).threadReadRequests ?? 0) >= 1, "the running turn was never reconciled with the app-server");
++  assert.equal(readState(broker.statePath).appServerStdinClosed ?? 0, 0);
++
++  assert.deepEqual(await waitWithTimeout(broker.exited, 8000), { code: 0, signal: null }, broker.stderr());
++  assert.equal(await waitFor(() => readState(broker.statePath)?.appServerStdinClosed === 1), true);
++});
++
++test("a lost turn/completed is reconciled through thread/read instead of pinning the broker", async (t) => {
++  const broker = startBroker("lost-completion", IDLE_ENV);
++  t.after(() => broker.stop());
++  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
++
++  const client = await connectClient(broker.socketPath);
++  const threadId = (await client.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
++  await client.request("turn/start", { threadId, input: [{ type: "text", text: "turn that never reports completion" }] });
++  assert.ok(await client.waitForNotification((m) => m.method === "turn/started" && m.params?.threadId === threadId));
++  await client.end();
++
++  assert.deepEqual(await waitWithTimeout(broker.exited, 8000), { code: 0, signal: null }, broker.stderr());
++  assert.ok((readState(broker.statePath).threadReadRequests ?? 0) >= 1);
++  assert.equal(readState(broker.statePath).appServerStdinClosed, 1);
++});
++
++test("a client that leaves while its request is still in flight does not let the broker exit", async (t) => {
++  const broker = startBroker("delayed-list", IDLE_ENV);
++  t.after(() => broker.stop());
++  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
++
++  const client = await connectClient(broker.socketPath);
++  client.request("thread/list", {}).catch(() => {});
++  await delay(100);
++  await client.end();
++
++  // The app-server answers after 3 s; the idle limit is 0.6 s. Three limits pass
++  // with the request open and no client attached.
++  assert.equal(await waitWithTimeout(broker.exited, 1800), null, "broker exited with a request still in flight");
++  assert.equal(await waitFor(() => readState(broker.statePath)?.delayedReplyAt > 0), true);
++  const repliedAt = readState(broker.statePath).delayedReplyAt;
++
++  const result = await waitWithTimeout(broker.exited, 8000);
++  const exitedAt = Date.now();
++  assert.deepEqual(result, { code: 0, signal: null }, broker.stderr());
++  // The full period starts again after the last response, never earlier.
++  assert.ok(exitedAt - repliedAt >= 600, `exited ${exitedAt - repliedAt} ms after the last response`);
++});
++
++test("a connected client keeps the broker alive, and the full period restarts when it leaves", async (t) => {
++  const broker = startBroker("review-ok", { HW_CODEX_BROKER_IDLE_SEC: "1" });
++  t.after(() => broker.stop());
++  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
++
++  const client = await connectClient(broker.socketPath);
++  assert.equal(await waitWithTimeout(broker.exited, 2500), null, "broker exited with a client connected");
++  const leftAt = Date.now();
++  await client.end();
++
++  const result = await waitWithTimeout(broker.exited, 8000);
++  const exitedAt = Date.now();
++  assert.deepEqual(result, { code: 0, signal: null }, broker.stderr());
++  // The broker stamps its activity after the test stamped leftAt, so the exit
++  // cannot come earlier than a full period after it.
++  assert.ok(exitedAt - leftAt >= 1000, `exited ${exitedAt - leftAt} ms after the client left`);
++});
++
++test("HW_CODEX_BROKER_IDLE_SEC=0 disables the idle exit", async (t) => {
++  const broker = startBroker("review-ok", { HW_CODEX_BROKER_IDLE_SEC: "0" });
++  t.after(() => broker.stop());
++  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
++  assert.equal(await waitWithTimeout(broker.exited, 1500), null);
++  assert.equal(broker.isRunning(), true);
++});
++
++test("a leaving broker stops accepting connections before it closes the app-server", async (t) => {
++  const broker = startBroker("slow-close", IDLE_ENV);
++  t.after(() => broker.stop());
++  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
++
++  // The app-server needs 1.5 s to go; wait until it is going.
++  assert.equal(await waitFor(() => readState(broker.statePath)?.appServerStdinClosed === 1, { timeoutMs: 8000 }), true);
++  assert.equal(broker.isRunning(), true, "the broker was already gone; the closing window was not observed");
++  await assert.rejects(connectClient(broker.socketPath), "a connection was accepted while the broker was leaving");
++  assert.equal(fs.existsSync(broker.socketPath), false);
++  assert.equal(fs.existsSync(broker.pidFile), false);
++  assert.deepEqual(await waitWithTimeout(broker.exited, 8000), { code: 0, signal: null });
++});
++
++function processAlive(pid) {
++  try {
++    return !/^\d+ \(.*\) [ZX]/.test(fs.readFileSync(`/proc/${pid}/stat`, "utf8"));
++  } catch {
++    return false;
++  }
++}
++
++test("the broker closes the app-server and exits; stand-ins that outlive a leader gone on EOF are out of scope", { skip: process.platform !== "linux" }, async (t) => {
++  const broker = startBroker("mcp-children", { ...IDLE_ENV, HW_CODEX_APP_SERVER_KILL_GRACE_MS: "400" });
++  let pids = [];
++  t.after(() => {
++    for (const pid of pids) {
++      try {
++        process.kill(pid, "SIGKILL");
++      } catch {
++        // already gone
++      }
++    }
++    return broker.stop();
++  });
++  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
++  assert.equal(await waitFor(() => readState(broker.statePath)?.mcpChildPids?.length === 3), true);
++  pids = readState(broker.statePath).mcpChildPids;
++
++  assert.deepEqual(await waitWithTimeout(broker.exited, 8000), { code: 0, signal: null }, broker.stderr());
++  assert.equal(readState(broker.statePath).appServerStdinClosed, 1);
++});
++
++test("a connection dropped during initialize is retried against a fresh broker, once", async (t) => {
++  const binDir = makeTempDir("codex-retry-bin-");
++  installFakeCodex(binDir, "review-ok");
++  const dataDir = makeTempDir("codex-retry-data-");
++  const cwd = makeTempDir("codex-retry-cwd-");
++  const stubDir = makeTempDir("codex-retry-stub-");
++  const stubSocket = path.join(stubDir, "stub.sock");
++  const statePath = path.join(binDir, "fake-codex-state.json");
++  const previousData = process.env.CLAUDE_PLUGIN_DATA;
++  const previousEndpoint = process.env.CODEX_COMPANION_APP_SERVER_ENDPOINT;
++  process.env.CLAUDE_PLUGIN_DATA = dataDir;
++  delete process.env.CODEX_COMPANION_APP_SERVER_ENDPOINT;
++  let client = null;
++  t.after(async () => {
++    await client?.close().catch(() => {});
++    const session = loadBrokerSession(cwd);
++    if (session?.endpoint) {
++      await sendBrokerShutdown(session.endpoint);
++    }
++    if (previousData === undefined) delete process.env.CLAUDE_PLUGIN_DATA;
++    else process.env.CLAUDE_PLUGIN_DATA = previousData;
++    if (previousEndpoint !== undefined) process.env.CODEX_COMPANION_APP_SERVER_ENDPOINT = previousEndpoint;
++    for (const dir of [binDir, dataDir, cwd, stubDir]) {
++      fs.rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
++  // A "broker" that is mid-shutdown: it answers the readiness probe, then drops the
++  // real client during initialize and stops listening. No user request ever reaches it.
++  const received = [];
++  let connections = 0;
++  const stub = net.createServer((socket) => {
++    connections += 1;
++    if (connections === 1) {
++      socket.end();
++      return;
++    }
++    socket.on("data", (chunk) => {
++      received.push(String(chunk));
++      socket.destroy();
++      stub.close();
++      fs.rmSync(stubSocket, { force: true });
++    });
++  });
++  await new Promise((resolve) => stub.listen(stubSocket, resolve));
++  saveBrokerSession(cwd, { endpoint: `unix:${stubSocket}`, pidFile: null, logFile: null, sessionDir: null, pid: null });
++
++  client = await CodexAppServerClient.connect(cwd, { env: buildEnv(binDir) });
++  assert.equal(client.transport, "broker");
++  assert.equal(received.length, 1, "the dropped broker should have seen exactly the one initialize");
++  assert.notEqual(client.endpoint, `unix:${stubSocket}`);
++
++  await client.request("thread/start", { cwd, ephemeral: true });
++  const state = readState(statePath);
++  assert.equal(state.appServerStarts, 1);
++  assert.equal(state.threads.length, 1, "the user request was lost or duplicated");
++});
++
++test("an endpoint supplied by the caller is never replaced by the retry", async (t) => {
++  const stubDir = makeTempDir("codex-retry-stub-");
++  const stubSocket = path.join(stubDir, "stub.sock");
++  t.after(() => fs.rmSync(stubDir, { recursive: true, force: true }));
++  let connections = 0;
++  const stub = net.createServer((socket) => {
++    connections += 1;
++    socket.destroy();
++  });
++  await new Promise((resolve) => stub.listen(stubSocket, resolve));
++  t.after(() => stub.close());
++  await assert.rejects(CodexAppServerClient.connect(process.cwd(), { brokerEndpoint: `unix:${stubSocket}` }));
++  assert.equal(connections, 1);
++});
++
++// thread/read errors: only an unambiguous "no such thread" ends a running turn.
++for (const errorClass of ["internal", "params", "server", "unsupported", "badreq"]) {
++  test(`a thread/read error (${errorClass}) keeps the running turn, so the broker stays`, async (t) => {
++    const broker = startBroker("lost-completion", { ...IDLE_ENV, FAKE_CODEX_READ_ERROR: errorClass });
++    t.after(() => broker.stop());
++    assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
++    const client = await connectClient(broker.socketPath);
++    const threadId = (await client.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
++    await client.request("turn/start", { threadId, input: [{ type: "text", text: "turn that never reports completion" }] });
++    assert.ok(await client.waitForNotification((m) => m.method === "turn/started" && m.params?.threadId === threadId));
++    await client.end();
++
++    assert.equal(await waitWithTimeout(broker.exited, 3000), null, `broker left on a ${errorClass} error: ${broker.stderr()}`);
++    assert.ok((readState(broker.statePath).threadReadRequests ?? 0) >= 1, "the turn was never reconciled");
++    assert.equal(readState(broker.statePath).appServerStdinClosed ?? 0, 0);
++  });
++}
++
++test("a thread/read answer 'thread not loaded: <id>' ends the turn and the broker exits", async (t) => {
++  const broker = startBroker("lost-completion", { ...IDLE_ENV, FAKE_CODEX_READ_ERROR: "gone" });
++  t.after(() => broker.stop());
++  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
++  const client = await connectClient(broker.socketPath);
++  const threadId = (await client.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
++  await client.request("turn/start", { threadId, input: [{ type: "text", text: "turn that never reports completion" }] });
++  assert.ok(await client.waitForNotification((m) => m.method === "turn/started" && m.params?.threadId === threadId));
++  await client.end();
++  assert.deepEqual(await waitWithTimeout(broker.exited, 8000), { code: 0, signal: null }, broker.stderr());
++});
++
++// Bounded shutdown of the app-server group.
++async function connectGroupClient(behavior, options = {}) {
++  const binDir = makeTempDir("codex-group-bin-");
++  installFakeCodex(binDir, behavior);
++  const statePath = path.join(binDir, "fake-codex-state.json");
++  const client = await CodexAppServerClient.connect(makeTempDir("codex-group-cwd-"), {
++    disableBroker: true,
++    ownProcessGroup: true,
++    env: buildEnv(binDir),
++    killGraceMs: 300,
++    stdinGraceMs: 300,
++    ...options
++  });
++  return { client, statePath };
++}
++
++test("an app-server that ignores EOF and SIGTERM is killed with its descendants in bounded time", { skip: process.platform !== "linux" }, async (t) => {
++  const { client, statePath } = await connectGroupClient("ignore-term");
++  let pids = [];
++  t.after(() => {
++    for (const pid of pids) {
++      try {
++        process.kill(pid, "SIGKILL");
++      } catch {
++        // already gone
++      }
++    }
++  });
++  assert.equal(await waitFor(() => readState(statePath)?.mcpChildPids?.length === 3 && readState(statePath)?.appServerPid), true);
++  pids = [readState(statePath).appServerPid, ...readState(statePath).mcpChildPids];
++  assert.ok(pids.every(processAlive), "the stand-ins did not start");
++
++  const startedAt = Date.now();
++  assert.notEqual(await waitWithTimeout(client.close().then(() => "closed"), 10000), null, "close() did not finish");
++  assert.ok(Date.now() - startedAt < 8000);
++  assert.ok((readState(statePath).termSeen ?? 0) >= 1, "SIGTERM was never delivered, so the test proved nothing");
++  assert.deepEqual(pids.filter(processAlive), [], "the app-server or its descendants survived");
++});
++
++test("once the leader has exited, no signal is sent to the group, even if the number is held by someone else", { skip: process.platform !== "linux" }, async (t) => {
++  const { client, statePath } = await connectGroupClient("mcp-children", { stdinGraceMs: 5000 });
++  assert.equal(await waitFor(() => readState(statePath)?.mcpChildPids?.length === 3), true);
++  const pids = readState(statePath).mcpChildPids;
++  const stranger = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", detached: true });
++  t.after(() => {
++    for (const pid of [...pids, stranger.pid]) {
++      try {
++        process.kill(pid, "SIGKILL");
++      } catch {
++        // already gone
++      }
++    }
++  });
++  const realKill = process.kill;
++  const sent = [];
++  process.kill = (pid, signal) => {
++    sent.push([pid, signal]);
++    return realKill(pid, signal);
++  };
++  t.after(() => {
++    process.kill = realKill;
++  });
++  const pgid = client.proc.pid;
++  await client.close(); // the fake app-server exits on EOF at once
++  assert.equal(client.leaderAlive(), false);
++  assert.deepEqual(sent.filter(([pid]) => pid < 0), [], "a group signal was sent although the leader exited on EOF");
++  assert.equal(client.signalGroup("SIGTERM"), false);
++  assert.equal(client.signalGroup("SIGKILL"), false);
++  // Simulate a reused number: a process group with a live leader that is not ours.
++  const ours = client.proc;
++  client.proc = { pid: stranger.pid, exitCode: 0, signalCode: null };
++  assert.equal(client.signalGroup("SIGKILL"), false);
++  client.proc = ours;
++  assert.deepEqual(sent.filter(([pid]) => pid < 0 || pid === pgid), [], "a signal reached a group after the leader exit");
++  assert.equal(processAlive(stranger.pid), true, "a foreign process was signalled");
++});
+diff --git a/tests/fake-codex-fixture.mjs b/tests/fake-codex-fixture.mjs
+index 1167587..c9852a9 100644
+--- a/tests/fake-codex-fixture.mjs
++++ b/tests/fake-codex-fixture.mjs
+@@ -120,6 +120,10 @@ function buildConfigReadResult() {
+ let batchedMessages = [];
+ let batchTimer = null;
+ function send(message) {
++  if (BEHAVIOR === "lost-completion" && message.method === "turn/completed") {
++    // The turn is over for the app-server, but its completion never reaches the broker.
++    return;
++  }
+   if (BEHAVIOR === "with-batched-subagent") {
+     batchedMessages.push(JSON.stringify(message) + "\\n");
+     if (!batchTimer) {
+@@ -298,7 +302,52 @@ const bootState = loadState();
+ bootState.appServerStarts = (bootState.appServerStarts || 0) + 1;
+ saveState(bootState);
+
++if (BEHAVIOR === "ignore-term") {
++  // An app-server that ignores both EOF on stdin and SIGTERM; only SIGKILL stops it.
++  process.on("SIGTERM", () => {
++    const termState = loadState();
++    termState.termSeen = (termState.termSeen || 0) + 1;
++    saveState(termState);
++  });
++  setInterval(() => {}, 1000);
++  const pidState = loadState();
++  pidState.appServerPid = process.pid;
++  saveState(pidState);
++}
++
++if (BEHAVIOR === "mcp-children" || BEHAVIOR === "ignore-term") {
++  // Stand-ins for MCP servers: the app-server holds the write end of their stdin
++  // and never signals them. "eof" exits when that pipe closes, "sleep" ignores it,
++  // "stubborn" also ignores SIGTERM. All outlive the app-server unless stopped.
++  const { spawn } = require("node:child_process");
++  const pids = [];
++  const kinds = {
++    eof: "process.stdin.resume(); process.stdin.on('end', () => process.exit(0));",
++    sleep: "setInterval(() => {}, 1000);",
++    stubborn: "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"
++  };
++  for (const code of Object.values(kinds)) {
++    const child = spawn(process.execPath, ["-e", code], { stdio: ["pipe", "ignore", "ignore"] });
++    pids.push(child.pid);
++  }
++  const childState = loadState();
++  childState.mcpChildPids = pids;
++  saveState(childState);
++}
++
+ const rl = readline.createInterface({ input: process.stdin });
++rl.on("close", () => {
++  const closedState = loadState();
++  closedState.appServerStdinClosed = (closedState.appServerStdinClosed || 0) + 1;
++  saveState(closedState);
++  if (BEHAVIOR === "mcp-children") {
++    process.exit(0);
++  }
++  if (BEHAVIOR === "slow-close") {
++    // Closing takes a while; the timer keeps the process alive meanwhile.
++    setTimeout(() => process.exit(0), 1500);
++  }
++});
+ rl.on("line", (line) => {
+   if (!line.trim()) {
+     return;
+@@ -353,7 +402,40 @@ rl.on("line", (line) => {
+         break;
+       }
+
++      case "thread/read": {
++        if (process.env.FAKE_CODEX_READ_ERROR) {
++          // Error classes a real app-server can answer thread/read with.
++          const errors = {
++            internal: { code: -32603, message: "internal error" },
++            params: { code: -32602, message: "invalid params" },
++            server: { code: -32000, message: "server error" },
++            unsupported: { code: -32601, message: "method not found" },
++            badreq: { code: -32600, message: "Invalid request: missing field threadId" },
++            gone: { code: -32600, message: "thread not loaded: " + message.params.threadId }
++          };
++          state.threadReadRequests = (state.threadReadRequests || 0) + 1;
++          saveState(state);
++          send({ id: message.id, error: errors[process.env.FAKE_CODEX_READ_ERROR] });
++          break;
++        }
++        const thread = ensureThread(state, message.params.threadId);
++        state.threadReadRequests = (state.threadReadRequests || 0) + 1;
++        saveState(state);
++        const running = [...interruptibleTurns.values()].some((turn) => turn.threadId === thread.id);
++        send({ id: message.id, result: { thread: { ...buildThread(thread), status: running ? { type: "active", activeFlags: [] } : { type: "idle" } } } });
++        break;
++      }
++
+       case "thread/list": {
++        if (BEHAVIOR === "delayed-list") {
++          setTimeout(() => {
++            const delayedState = loadState();
++            delayedState.delayedReplyAt = Date.now();
++            saveState(delayedState);
++            send({ id: message.id, result: { data: [], nextCursor: null } });
++          }, 3000);
++          break;
++        }
+         let threads = state.threads.slice();
+         if (message.params.cwd) {
+           threads = threads.filter((thread) => thread.cwd === message.params.cwd);
+diff --git a/tests/idle-tracker.test.mjs b/tests/idle-tracker.test.mjs
+new file mode 100644
+index 0000000..693278a
+--- /dev/null
++++ b/tests/idle-tracker.test.mjs
+@@ -0,0 +1,95 @@
++import assert from "node:assert/strict";
++import test from "node:test";
++
++import { DEFAULT_IDLE_SEC, createIdleTracker, resolveIdleMs, threadReadSaysGone, threadTurnsFinished } from "../plugins/codex/scripts/lib/idle-tracker.mjs";
++
++function fakeClock(start = 1_000) {
++  let current = start;
++  return { now: () => current, advance: (ms) => void (current += ms) };
++}
++
++test("resolveIdleMs: default, seconds, zero and malformed values", () => {
++  assert.equal(resolveIdleMs(undefined), DEFAULT_IDLE_SEC * 1000);
++  assert.equal(resolveIdleMs(""), DEFAULT_IDLE_SEC * 1000);
++  assert.equal(resolveIdleMs("abc"), DEFAULT_IDLE_SEC * 1000);
++  assert.equal(resolveIdleMs("-5"), DEFAULT_IDLE_SEC * 1000);
++  assert.equal(resolveIdleMs("0"), 0);
++  assert.equal(resolveIdleMs("1.5"), 1500);
++});
++
++test("expires only after a full period without activity", () => {
++  const clock = fakeClock();
++  const tracker = createIdleTracker({ idleMs: 600, now: clock.now });
++  clock.advance(599);
++  assert.equal(tracker.expired(), false);
++  clock.advance(1);
++  assert.equal(tracker.expired(), true);
++});
++
++test("a request in flight blocks expiry however long it takes, with no client involved", () => {
++  const clock = fakeClock();
++  const tracker = createIdleTracker({ idleMs: 600, now: clock.now });
++  tracker.requestStarted();
++  clock.advance(10 * 600);
++  assert.equal(tracker.inFlight, 1);
++  assert.equal(tracker.expired(), false);
++});
++
++test("after the last response the full period starts again", () => {
++  const clock = fakeClock();
++  const tracker = createIdleTracker({ idleMs: 600, now: clock.now });
++  tracker.requestStarted();
++  tracker.requestStarted();
++  clock.advance(5000);
++  tracker.requestFinished();
++  clock.advance(5000);
++  assert.equal(tracker.expired(), false, "one request is still open");
++  tracker.requestFinished();
++  assert.equal(tracker.inFlight, 0);
++  assert.equal(tracker.expired(), false, "the period restarts at the last response");
++  clock.advance(599);
++  assert.equal(tracker.expired(), false);
++  clock.advance(1);
++  assert.equal(tracker.expired(), true);
++});
++
++test("touch restarts the period; a stray finish never goes below zero; zero disables", () => {
++  const clock = fakeClock();
++  const tracker = createIdleTracker({ idleMs: 600, now: clock.now });
++  clock.advance(500);
++  tracker.touch();
++  clock.advance(500);
++  assert.equal(tracker.expired(), false);
++  tracker.requestFinished();
++  assert.equal(tracker.inFlight, 0);
++  const off = createIdleTracker({ idleMs: 0, now: clock.now });
++  clock.advance(1e9);
++  assert.equal(off.expired(), false);
++  assert.equal(off.enabled, false);
++});
++
++test("threadReadSaysGone: only -32600 'thread not loaded/found' naming that thread counts", () => {
++  const id = "11111111-2222-4333-8444-555555555555";
++  const rpc = (rpcCode, message) => Object.assign(new Error(message), { rpcCode });
++  assert.equal(threadReadSaysGone(rpc(-32600, `thread not loaded: ${id}`), id), true);
++  assert.equal(threadReadSaysGone(rpc(-32600, `thread not found: ${id}`), id), true);
++  assert.equal(threadReadSaysGone(rpc(-32600, `no rollout found for thread id ${id}`), id), true);
++  // Every other class keeps the turn.
++  assert.equal(threadReadSaysGone(rpc(-32603, `thread not loaded: ${id}`), id), false, "internal error");
++  assert.equal(threadReadSaysGone(rpc(-32602, "invalid params"), id), false, "invalid params");
++  assert.equal(threadReadSaysGone(rpc(-32000, "server error"), id), false, "server error");
++  assert.equal(threadReadSaysGone(rpc(-32601, "method not found"), id), false, "unsupported");
++  assert.equal(threadReadSaysGone(rpc(-32600, "Invalid request: missing field `threadId`"), id), false, "other -32600");
++  assert.equal(threadReadSaysGone(rpc(-32600, "thread not loaded: some-other-thread"), id), false, "another thread");
++  assert.equal(threadReadSaysGone(new Error("codex app-server connection closed."), id), false, "dropped connection");
++  assert.equal(threadReadSaysGone(Object.assign(new Error("timeout"), { code: "ETIMEDOUT" }), id), false, "timeout");
++  assert.equal(threadReadSaysGone(null, id), false);
++});
++
++test("threadTurnsFinished: a non-active status ends the turn, active and unknown shapes do not", () => {
++  assert.equal(threadTurnsFinished({ thread: { status: { type: "idle" } } }, null, "t"), true);
++  assert.equal(threadTurnsFinished({ thread: { status: { type: "notLoaded" } } }, null, "t"), true);
++  assert.equal(threadTurnsFinished({ thread: { status: { type: "active", activeFlags: [] } } }, null, "t"), false);
++  assert.equal(threadTurnsFinished({}, null, "t"), false);
++  assert.equal(threadTurnsFinished(null, null, "t"), false);
++});

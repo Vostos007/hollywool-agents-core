@@ -1,0 +1,13 @@
+[Unit]
+Description=Запуск ночного полного набора Shopware (dispatch) в 03:00 Paris: после полного набора hollywool-agents (01:00, ~30 мин) — оба на одном хосте hw-work; не 02:xx: в ночь перехода на летнее время её нет
+
+[Timer]
+OnCalendar=*-*-* 03:00:00 Europe/Paris
+# Пропущенную ночь днём не догоняем: окно [23:00, 07:00) Paris всё равно
+# закрыто, дневной полный прогон запрещён (canon ci-flow). Пропуск виден по
+# отсутствию запуска nightly-full-tests этой ночи (утренняя строка — отдельной задачей).
+Persistent=false
+Unit=hw-nightly-dispatch-shopware.service
+
+[Install]
+WantedBy=timers.target

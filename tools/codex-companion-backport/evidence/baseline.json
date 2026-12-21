@@ -1,0 +1,12 @@
+{
+  "hollywool_original_head": "0000000000000000000000000000000000000000",
+  "hollywool_original_branch": "work",
+  "hollywool_original_status": "clean",
+  "companion_base": "db52e28f4d9ded852ab3942cea316258ae4ef346",
+  "companion_pr707": "162f7e8d5ca87a547555e7defd143a9c6ced832a",
+  "companion_final": "a9f46fcfbcb4e5a33a073a7f4ae9fa015ff274cb",
+  "node": "v24.19.0",
+  "codex": "0.162.0",
+  "publication": false,
+  "live_hwwork_changes": false
+}

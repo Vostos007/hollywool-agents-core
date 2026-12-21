@@ -1,6 +1,6 @@
 # Прожарка #672 «hw-run: запись и оценка совета» — раунд 4
 
-Факты — из рабочей копии (main @ 7e1ec47e, чистая) и ветки `feat/hw-run-663-verdict-v2` (по-прежнему bb2aa6dc, круг 2 ещё не закоммичен; читал через `git show`, ничего не переключалось). gbrain-инструментов в сессии нет, база знаний не читалась и не менялась.
+Факты — из рабочей копии (main @ 00000000, чистая) и ветки `feat/hw-run-663-verdict-v2` (по-прежнему bb2aa6dc, круг 2 ещё не закоммичен; читал через `git show`, ничего не переключалось). gbrain-инструментов в сессии нет, база знаний не читалась и не менялась.
 
 **Граница не пуста — 2 решения (Q36–Q37).** Оба — места, где принятые Q23 и Q27 разошлись с кодом v2; всё остальное из Q1–Q35 с v2 сверено и снятых решений не имеет.
 
@@ -30,7 +30,7 @@
 
 ## Лог действий
 
-1. `git status`/`git log -1`/`git branch -a` — копия чистая, main @ 7e1ec47e; `feat/hw-run-663-verdict-v2` = bb2aa6dc (как в раунде 3), новых коммитов нет.
+1. `git status`/`git log -1`/`git branch -a` — копия чистая, main @ 00000000; `feat/hw-run-663-verdict-v2` = bb2aa6dc (как в раунде 3), новых коммитов нет.
 2. `git show feat/hw-run-663-verdict-v2:tools/hw-run/{hw_scores.py,hw_run.py,hw_night.py}` → `/tmp/*_v2.py` (только чтение); `git diff --stat main...feat/hw-run-663-verdict-v2`.
 3. Прочитано в v2: `compute_stats` целиком (`:974-1063`), `render_stats`, `cmd_stats`, `compute_task_summary`, `record_value`/`key_score`, `_fix_run`, `_with_receipt_modes`, `record_run`, `record_refusal`, `collect_job_results`, `task_rounds`, `_reconcile_candidates`, `reconcile_verdicts` (вход), `claim_verdict` (запись), `load_scoring`, `_short_repo`, enum'ы `:36-80`; в `hw_run.py` v2 — `--kind`/`--task-id`/`--no-check`, `record_run` после задания.
 4. grep по v2 и ветке: потребители `kind == "run"`, `_fix_run(`, `work_kind`, `"research"` в тестах/доках.

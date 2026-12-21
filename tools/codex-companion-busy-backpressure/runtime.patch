@@ -1,0 +1,73 @@
+diff --git a/plugins/codex/scripts/app-server-broker.mjs b/plugins/codex/scripts/app-server-broker.mjs
+index 06bd896..3cf4362 100644
+--- a/plugins/codex/scripts/app-server-broker.mjs
++++ b/plugins/codex/scripts/app-server-broker.mjs
+@@ -97,6 +97,23 @@ function isInterruptRequest(message) {
+   return message?.method === "turn/interrupt";
+ }
+ 
++function isConcurrentReadbackRequest(message) {
++  const params = message.params;
++  if (!params || typeof params !== "object" || Array.isArray(params)) {
++    return false;
++  }
++  // Full-history reads can emit request-scoped notices. Only metadata-only
++  // reads may bypass the active owner; unknown options stay on the normal path.
++  if (message.method === "thread/read") {
++    return typeof params.threadId === "string" && params.includeTurns === false &&
++      Object.keys(params).every((key) => key === "threadId" || key === "includeTurns");
++  }
++  // This is Companion's bounded metadata-list contract, not a method-name rule.
++  return message.method === "thread/list" && Number.isInteger(params.limit) &&
++    params.limit >= 1 && params.limit <= 100 &&
++    Object.keys(params).every((key) => ["cwd", "limit", "sortKey", "sourceKinds", "searchTerm"].includes(key));
++}
++
+ function writePidFile(pidFile) {
+   if (!pidFile) {
+     return;
+@@ -498,10 +515,12 @@ async function main() {
+ 
+       const allowInterruptDuringActiveStream =
+         isInterruptRequest(message) && activeStreamSocket && activeStreamSocket !== socket && !activeRequestSocket;
++      const busyForOtherSocket =
++        (activeRequestSocket && activeRequestSocket !== socket) || (activeStreamSocket && activeStreamSocket !== socket);
++      const allowConcurrentReadback = busyForOtherSocket && isConcurrentReadbackRequest(message);
+ 
+       if (
+-        ((activeRequestSocket && activeRequestSocket !== socket) || (activeStreamSocket && activeStreamSocket !== socket)) &&
+-        !allowInterruptDuringActiveStream
++        busyForOtherSocket && !allowInterruptDuringActiveStream && !allowConcurrentReadback
+       ) {
+         send(socket, {
+           id: message.id,
+@@ -510,7 +529,7 @@ async function main() {
+         return;
+       }
+ 
+-      if (allowInterruptDuringActiveStream) {
++      if (allowInterruptDuringActiveStream || allowConcurrentReadback) {
+         try {
+           const result = await appClient.request(message.method, message.params ?? {});
+           send(socket, { id: message.id, result });
+diff --git a/plugins/codex/scripts/lib/codex.mjs b/plugins/codex/scripts/lib/codex.mjs
+index 13f3317..5e839e7 100644
+--- a/plugins/codex/scripts/lib/codex.mjs
++++ b/plugins/codex/scripts/lib/codex.mjs
+@@ -40,7 +40,7 @@ import os from "node:os";
+ import path from "node:path";
+ 
+ import { readJsonFile } from "./fs.mjs";
+-import { BROKER_BUSY_RPC_CODE, BROKER_ENDPOINT_ENV, CodexAppServerClient } from "./app-server.mjs";
++import { BROKER_ENDPOINT_ENV, CodexAppServerClient } from "./app-server.mjs";
+ import { loadBrokerSession } from "./broker-lifecycle.mjs";
+ import { binaryAvailable } from "./process.mjs";
+ 
+@@ -620,7 +620,6 @@ async function withAppServer(cwd, fn) {
+   } catch (error) {
+     const brokerRequested = client?.transport === "broker" || Boolean(process.env[BROKER_ENDPOINT_ENV]);
+     const shouldRetryDirect =
+-      (client?.transport === "broker" && error?.rpcCode === BROKER_BUSY_RPC_CODE) ||
+       (brokerRequested && (error?.code === "ENOENT" || error?.code === "ECONNREFUSED"));
+ 
+     if (client) {

@@ -1,0 +1,711 @@
+# Происхождение каждого куска: откуда взят, какая версия, какой хэш.
+# Сверяется при старте сессии — ловит ручные правки и расхождение между машинами.
+#
+# path   — файл записи; ЕДИНСТВЕННЫЙ источник списка: и гейт CI, и тест контракта
+#          хуков читают его отсюда, а не держат свой словарь. Закрытые записи живут
+#          в manifest.private.yaml (формат тот же); читатели объединяют оба файла
+#          по правилу стороны HW_SPLIT_SIDE (install/manifest_io.py)
+# own    — наше, источник этот репозиторий
+# vendor — чужое, взято как есть; форк запрещён, атрибуция сохраняется
+
+skills:
+  # Зависимость hw-run: скилл школы ub идёт в начало задания только при `--school ub`
+  # (tools/hw-run/hw_run.py, UB_MODE_SKILL_SHA256 там же). Файл дословно, форк запрещён.
+  - name: ub-mode
+    path: tools/hw-run/skills/ub-mode/SKILL.md
+    kind: vendor
+    source: https://github.com/unclebob/ub-mode
+    version: "57a8bdd"
+    commit: "57a8bdd28e45ed41900ace0bafa2ff76dd9ed70f"
+    sha256: "4120873db2e3681ea9b7de4d7105fc9d3406657c9ada91ce77b9b3c4962f3202"
+    license: "не указана: в репозитории нет файла LICENSE (проверено 28.10.2026)"
+    attribution: unclebob, https://github.com/unclebob/ub-mode (коммит от 25.10.2026)
+
+  # Школа по умолчанию hw-run (#665): короткий порядок работы по канону ECC — план → TDD →
+  # независимое ревью → проверка. SHA закреплён в tools/hw-run/hw_run.py (ECC_MODE_SKILL_SHA256).
+  - name: ecc-mode
+    path: tools/hw-run/skills/ecc-mode/SKILL.md
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "f2ce39c5b37c85dcf8da0122c13451e1599d85417480e07fc4279f43ca89a81a"
+
+  # Комплект bare hw-run (#666): скилл ponytail едет в каждый bare-запуск (уровень full)
+  # файлом (--skill <путь>) и текстом в промпт. Файл дословно (канон-адаптированная копия
+  # из общего хранилища скиллов), форк запрещён. SHA закреплён в tools/hw-run/hw_run.py
+  # (PONYTAIL_SKILL_SHA256).
+  - name: ponytail
+    path: tools/hw-run/skills/ponytail/SKILL.md
+    kind: vendor
+    source: https://github.com/DietrichGebert/ponytail
+    version: "5.3.2"
+    commit: "09c434ab73ca43761c5d8b0c5d341926c2fba710"
+    sha256: "f518107d8c9ecc115d7987a765c2140659f4dbe661f2a4224edb3367d7f8d236"
+    license: "MIT: tools/hw-run/skills/ponytail/LICENSE (вендорен рядом, дословно)"
+    attribution: DietrichGebert, https://github.com/DietrichGebert/ponytail v5.3.2 (канон-адаптированная копия, коммит от 09c434a)
+
+  # Гардрейлы запуска (#666): короткий текст в преамбулу каждого комплекта (full и bare).
+  # Только перечисленные владельцем правила (ADR 0001): безопасность, запрет push в main,
+  # запрет удаления gbrain, приоритет правил проекта. SHA закреплён в tools/hw-run/hw_run.py
+  # (KIT_GUARDRAILS_SHA256).
+  - name: bare-guardrails
+    path: tools/hw-run/skills/bare-guardrails.md
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "ecd6a2bacea81355b34c91b2aaaeecdb99e9f69be02255a827503e999d8deb37"
+
+  # Комплект hw-run «код» (#667): скилл tdd едет комплектом файлом/папкой (--skill) и текстом
+  # в промпт; та же запись — скилл школы matt на правках. SKILL.md дословно (копия из общего
+  # хранилища скиллов), рядом едут tests.md и mocking.md, на которые он ссылается, и LICENSE
+  # (вендорен рядом, дословно); папки agents/ из хранилища не вендорены (они для другой
+  # платформы). SHA закреплён в tools/hw-run/hw_run.py (TDD_SKILL_SHA256).
+  - name: tdd
+    path: tools/hw-run/skills/tdd/SKILL.md
+    kind: vendor
+    source: https://github.com/mattpocock/skills
+    version: "снимок общего хранилища скиллов от 07.09.2026"
+    sha256: "cb01f66bebfaa25fa1f88e6b7e769cd9fd9f35b1120b8563749820738814c927"
+    license: "MIT: tools/hw-run/skills/tdd/LICENSE (вендорен рядом, дословно)"
+    attribution: Matt Pocock, https://github.com/mattpocock/skills (снимок от 07.09.2026)
+
+  # Скилл школы matt на правках (#667): едет текстом в преамбулу рядом с текстом школы.
+  # SKILL.md дословно (копия из общего хранилища скиллов), LICENSE вендорен рядом дословно;
+  # папки agents/ из хранилища не вендорены. SHA закреплён в tools/hw-run/hw_run.py
+  # (IMPLEMENT_SKILL_SHA256).
+  - name: implement
+    path: tools/hw-run/skills/implement/SKILL.md
+    kind: vendor
+    source: https://github.com/mattpocock/skills
+    version: "снимок общего хранилища скиллов от 07.09.2026"
+    sha256: "6d3fd9e83b8f36e5213854779db49b256a457a7ebb4a503e53fa7dcff696adc3"
+    license: "MIT: tools/hw-run/skills/implement/LICENSE (вендорен рядом, дословно)"
+    attribution: Matt Pocock, https://github.com/mattpocock/skills (снимок от 07.09.2026)
+
+  - name: horcachat-skill
+    path: skills/own/horcachat/SKILL.md
+    kind: own
+    source: hollywool-agents
+    version: "3"
+    sha256: "2bc248fa9d51eb05063cbf6960885591d44a269e24a4bb1cee2f960be9a98caf"
+
+hooks:
+  - name: instructions-check
+    path: hooks/instructions_check.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "27fec50898a9f8dc2063278e1cc59618e6f2f7bd262c39effc6c79159ee0bca9"
+
+  - name: instructions-core
+    path: install/instructions.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "7b64d8b023ec1f6165674cbebd46aa0b62b69895e1de8c18caffe0aba2e3c798"
+
+  # Общий читатель манифестов (правило стороны HW_SPLIT_SIDE): исполняемая часть хука
+  # instructions_check, поэтому её SHA хук сверяет ДО импорта модуля (запись manifest-io).
+  - name: manifest-io
+    path: install/manifest_io.py
+    kind: own
+    source: hollywool-agents
+    version: "2"
+    sha256: "52b88c5db3974440effc9e5311b324860839a78793ededd5fa7c8a9ff84ad61e"
+
+  - name: noise-rewrite
+    path: hooks/noise_rewrite.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "bde6aee34f4ac7d629cc68ba2c11389e028ca7a5c90e7386b72ba36d934d2158"
+    output: json
+
+  - name: secrets-redact
+    path: install/secrets_redact.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "14e4968486e51af8b06f37e6d2a4672c0d0227b3eb3c421429db7d0481a1fffc"
+
+  - name: hook-command-text
+    path: hooks/hook_command_text.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "40f67dbf2f6dbf920797a040d691c8b34c5230280bd5c9d7a34c1c3afa600bba"
+
+  - name: tool-payload
+    path: hooks/tool_payload.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "bf32420597fbd224d510332ef57b1c21501a0950e9f1b5256d621c9b9b128b2f"
+
+  - name: no-hidden-agents
+    path: hooks/no_hidden_agents.py
+    kind: own
+    source: hollywool-agents
+    version: "7"
+    sha256: "039c25e841f8fe9610a493e2ce07458aaf60740886c7b2d95cb1a6a0f38b824b"
+    output: json
+
+  - name: subagent-code-cap
+    path: hooks/subagent_code_cap.py
+    kind: own
+    source: hollywool-agents
+    version: "2"
+    sha256: "3568f1e055edfaeab21aa9ba798a954a1b81f40a6402908aaa4e62a4a76f92d7"
+    output: json
+
+  - name: coordinator-budget
+    path: hooks/coordinator_budget.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "7e6e98ca470b6ada1f29ddc672a6d69e175a33a1bccc97b88a59543938491575"
+    output: json
+
+  - name: subagent-model-gate
+    path: hooks/subagent_model_gate.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "d3de41570c761e7efd422eb5edff07b2eb97685fed202c6edea7661723af0937"
+    output: json
+
+  - name: prompt-enhancer-hook
+    path: hooks/prompt_enhancer_hook.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: 38c87a0b60e53331fddcb0350a62cf6ef931bf5f2f6d12e70609a637f3d50661
+
+  - name: chat-headsup-hook
+    path: hooks/chat_headsup_hook.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: 5df64cf3cbed6d765adefab078748675404e8689ba576a30d77edc90769f16bb
+
+  - name: owner-question-gate
+    path: hooks/owner_question_gate.py
+    kind: own
+    source: hollywool-agents
+    version: "5"
+    sha256: "beba2259e2b8e578072d24cdfc90983dc6379431b660078a4d4ec43e5ddcfc8a"
+    output: json
+
+  - name: no-named-subagents
+    path: hooks/no_named_subagents.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "60e3a800b7977e1621932c0586a18caa38e113ebe72240a214be43ca60900651"
+    output: json
+
+  - name: subagent-size-journal
+    path: hooks/subagent_size_journal.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "fd193d0d784f1890c5f78a4ac7fab05c3f63d6862cb2d0af0a17070b2e16c20b"
+
+  - name: compact-after-dispatch
+    path: hooks/compact_after_dispatch.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "788bec929c9e613a771740facf21b941ac0f6b9ca2996ef584e991ee6008812e"
+    output: json
+
+  - name: gh-watch-hint
+    path: hooks/gh_watch_hint.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "bd55be49c2797170687f4e55359252302783ff399eb13d6b20b340b6328b3723"
+    output: json
+
+  - name: orchestrator-role-guard
+    path: hooks/orchestrator_role_guard.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "cc35a7fbe023805c05358869257b78122c3496ab4c15c3ec6504ac9d6aeb8d32"
+    output: json
+
+  - name: deny-dangerous
+    path: hooks/deny-dangerous.sh
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "aec6ceda410cb1ca3dcd8034f7e5b183018484d11b84e1aaf813e4e05f186cb7"
+
+  - name: dangerous-patterns
+    path: hooks/dangerous-patterns.txt
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "66322513d59bf7beedec2029e6976594c4271d943695e8e29a2ff2ef9785f908"
+
+  - name: board-guard
+    path: tools/decision-board/board_guard.py
+    kind: own
+    source: hollywool-agents
+    version: "2"
+    sha256: "104abde4211a1da98217d9eaac7b378fd2f00c7900efdc96408ad89c3157c6f6"
+
+# Контур полос (перенос из Shopware main-tools, наряд task_example_contour):
+# provenance входов контура — тем же форматом, что у хуков.
+orchestration:
+  - name: pi-jev
+    path: orchestration/jev/pi_jev.ts
+    kind: own
+    source: hollywool-agents
+    version: "5"
+    sha256: "e8c2833eb76fe5d44ab2f3e052d0717f9d9dbd41508899836cbe0368550f8f24"
+
+  - name: opencode-jev
+    path: orchestration/jev/opencode_jev.ts
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "e2d222e7dd39cf585033fe7d5d41f1cb2636b4c91df911a3199154ab07396e5c"
+
+  - name: terminal-gc
+    path: orchestration/terminal_gc.py
+    kind: own
+    source: hollywool-agents
+    version: "12"
+    sha256: "ee470f7f265b13058c7bc9644dba1eae97738f47c246ab802351394dd90ff7cc"
+
+  - name: worktree-gc
+    path: orchestration/worktree_gc.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "2d819bfdab65fa6494bc6434a85f69ef310cd0e7aa98c1f0cd271771afc02d59"
+
+  - name: hw-ops-runner
+    path: orchestration/hw_ops.py
+    kind: own
+    source: hollywool-agents
+    version: "3"
+    sha256: "9616424212ecd26395f94359323f8826eace404e88e3b0259dc209b4f403b936"
+
+  - name: hw-ops-bin
+    path: bin/hw-ops
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "6351f649beeb3c617c36de9444b31aa5f69b7f9ae3bee776988c83017e81bed3"
+
+  - name: jev-dispatch
+    path: orchestration/jev/dispatch.py
+    kind: own
+    source: hollywool-agents
+    version: "18"
+    sha256: "1698896639121aa9ceae35a53d0a3f713a70c5f4e0995b5c685fa15fcafc7f3b"
+
+  # Наряд refactor/model-limits-store: хранилище лимитов моделей (worker_limits.json:
+  # чтение/замок/атомарная запись/mark/unmark) вынесено из jev-dispatch, чтобы движок
+  # hw-run не зависел от Jev; dispatch реэкспортирует прежние имена.
+  - name: model-limits
+    path: orchestration/model_limits.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "a13efec79741060d650e405ea93d017575ac7f7e10cdaab67b4d4046e2b50a78"
+
+  - name: jev-registry
+    path: orchestration/jev/registry.py
+    kind: own
+    source: hollywool-agents
+    version: "7"
+    sha256: "64549af79cc412d4590e365d7fe1dad75941bb05f11e688739988d04db9ad652"
+
+  - name: jev-skill-route-hook
+    path: orchestration/jev/skill_route_hook.py
+    kind: own
+    source: hollywool-agents
+    version: "2"
+    sha256: "00bc49338a97198f5cbc74dd63d64cdf2af241a24ac7f4160abc807bf7b8c73e"
+  - name: jev-review-plan
+    path: orchestration/jev/review_plan.py
+    kind: own
+    source: hollywool-agents
+    version: "4"
+    sha256: "91a0be5e1e432c26b6ff2b81b4f83d8b4b4885b0e598d080674f626f1338f85d"
+
+  - name: coordinator-delivery
+    path: orchestration/coordinator_delivery.py
+    kind: own
+    source: hollywool-agents
+    version: "3"
+    sha256: "d559e179515fc74b8bbb76f74d7c11da77ac3921f15560b063fd14c31c449715"
+
+  - name: model-grant
+    path: orchestration/model_grant.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "06f1fa9cf24b1a6c80a718a4fe5f0bc31951032e24cc0eb6eaf7f65ca6871c6d"
+
+  - name: hw-ci-launcher
+    path: bin/hw-ci
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "4fcc077583c161fc78e988b420c64a5067033433f50b0560089cbbbbb80988d4"
+
+  - name: hw-ci
+    path: tools/hw_ci.py
+    kind: own
+    source: hollywool-agents
+    version: "2"
+    sha256: "d9c7d1a8907c9218151797863ce589213b4054fb420164ab15224ef9cb8ac6c3"
+
+  - name: hw-review-launcher
+    path: bin/hw-review
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "29447e69c1ea760e530168c29fabb8b05df2ab17328ae9b04c57990cbffc1a6d"
+
+  - name: hw-review
+    path: tools/hw_review.py
+    kind: own
+    source: hollywool-agents
+    version: "5"
+    sha256: "38fb8f7f99089f56a47bee0df8e0ebfe23528dabcaa3d1fa547bf27995e24cdd"
+
+  - name: hw-review-runtime
+    path: tools/hw_review_runtime.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "3e571ce8f9102250c69f5d72da55122662d1b416c85f6c5186dc9a3db77b4fe7"
+
+  - name: hw-merge-launcher
+    path: bin/hw-merge
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "ed544d4e9dd3fd5e87c3335d147fd3eaac3a6b22ce2ea47373640c1af5427645"
+
+  - name: hw-merge
+    path: tools/hw_merge.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "df76f163d882cf79ea9a9c8359ee8cbb59def5905a49a7d446f05631e096817c"
+
+  - name: hw-m1-launcher
+    path: bin/hw-m1
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "76543ca737af86281e8b25af0c7888d5165acb0305e73252c14a22254ee9e91f"
+
+  - name: hw-m1
+    path: tools/m1_check.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "54c6c03fd1717990e0924acacafd1dad1140e8280abd30b2d14ee5de45ee01a2"
+
+  - name: hw-run-runtime
+    path: tools/hw-run/hw_run.py
+    kind: own
+    source: hollywool-agents
+    version: "5"
+    sha256: "7f099c8043622e75452732538b9448b1665b44d8210fe590e1c6444b5d4e47d7"
+
+  - name: hw-run-scores
+    path: tools/hw-run/hw_scores.py
+    kind: own
+    source: hollywool-agents
+    version: "2"
+    sha256: "b4211bc0cb2741bbd8ec647624228a48993befa301629658d5f72671f93f4bb7"
+
+  - name: hw-run-work-stats
+    path: tools/hw-run/hw_work_stats.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "9cbb6e1daaa37eb7173b1678fa59d3e1e8cc4ea0a0961aa80c7785f9f3407826"
+
+  - name: hw-coordinator-launcher
+    path: bin/hw-coordinator
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "ad76795e87cd6cc1a3ae96f42c89d7bc15b90fb02b80cceadb47fb4dbedebd50"
+
+  - name: jev-session-triage
+    path: orchestration/jev/session_triage.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "6c7ce370c3c79a3203750f96bee5518a9910ff5764d0b933f2d93255d4114d94"
+
+  - name: jev-session-triage-budget
+    path: orchestration/jev/session_triage_budget.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "6b152930ad4b295d9d1014b483909695f11735f587956d02585d828691bb8e44"
+
+  - name: mcp-base-template
+    path: templates/mcp-base.json
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "f3a2bf9d7288f71f6f3743688ab299171dc1a736657b7e27946ba3096f6742fa"
+
+  - name: install-mcp-base
+    path: install/install_mcp_base.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "b82c78b058df9526d5526aac5a3bee9fd06588901ebe36459bfd764de6f5d17d"
+
+  - name: state-paths
+    path: orchestration/state_paths.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "4f1dad592333fbcf9e497ad1bd18c46b0dfbb50063bff0926b3e3be4242867fc"
+
+  - name: launch-menu
+    path: orchestration/launch_menu.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "f189d9e0ced6303cf484ff8176feaa5fdde264adda57fa3c6046e7359fd72fcd"
+
+tools:
+  - name: local-decision-board
+    path: tools/decision-board/receiver.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "6107378fe9e39f0314d9e3676b7355d515989dd5fe8e9c9d453be941f624b450"
+
+  - name: decision-board-orca-delivery
+    path: tools/decision-board/orca_delivery.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "6afef8f56ec5e6722f45760caf95cc1247dc0dd8772dd4ee09b22b5b8bfb2d1c"
+
+  - name: decision-board-build
+    path: tools/decision-board/build_board.py
+    kind: own
+    source: hollywool-agents
+    version: "2"
+    sha256: "987b2b644694d2acd4e06add357bfec9df258ce6c7e0593bbe70320d80aff87f"
+
+  - name: decision-board-template
+    path: tools/decision-board/board-send.js
+    kind: own
+    source: hollywool-agents
+    version: "2"
+    sha256: "31725723e0220e223cb677e379bc51e64ea28b630689e50051c287ec454d0ac7"
+
+  - name: horcachat
+    path: bin/horcachat
+    kind: own
+    source: hollywool-agents
+    version: "4"
+    sha256: "fce449e11424af0c7480895db2e002f6790c350f07371f637f1a8ad25ed04c64"
+
+  - name: hw-chat
+    path: bin/hw-chat
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "a1d27125a5d729c1b454e4aaabed3ded5daf5b4e9ecfd5c7a376c48aa6cce38a"
+
+  - name: horcachat-defaults
+    path: tools/hw-run/wrap/horcachat_defaults.json
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "f3c46e7f3f6fcca58a0fd87e99cbe703a5689bdbc9e6897a238d8b2f35494c4f"
+
+  - name: orchestrator-cap
+    path: tools/hw-run/wrap/orchestrator_cap.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "f139245f06971e2af42237de66df8253b9b4571c354140dec1e21948ac5ddfb7"
+
+  - name: hw-board
+    path: bin/hw-board
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "e93377ba6d5cf8413452dfb9b1a5be65dfccc74dcc0b02db8f372cea59f04874"
+
+  - name: hw-board-core
+    path: tools/hw-board/hw_board.py
+    kind: own
+    source: hollywool-agents
+    version: "6"
+    sha256: "a333a95dd41e2cd077f5db7d1d268bfa346156fbc486bc73c014b94e4aee0791"
+
+  - name: hw-board-session-hook
+    path: tools/hw-board/session_hook.py
+    kind: own
+    source: hollywool-agents
+    version: "2"
+    sha256: "4b7a1819556e8c9ec577cab86305add1d1a62686a0c670a187727cfa486922d5"
+
+  - name: hw-run-adoption
+    path: tools/hw-run/wrap/hw_run_adoption.py
+    kind: own
+    source: hollywool-agents
+    version: "2"
+    sha256: "c50445b716ef765be22e2ebff074f281e0116a722a530c5906d404bc835c7f2e"
+
+  - name: hw-run-live-limits
+    path: tools/hw-run/limits.py
+    kind: own
+    source: hollywool-agents
+    version: "10"
+    sha256: "717cedb48c0719c989683711f36d57211a4ef0f597e7694b73947431ed2c5ba6"
+
+  # Ящик замечаний ревью в PR (канон pr-review-dialog): приём событий, сверка
+  # пропущенного, ответы с квитанциями, блокеры и напоминания. Адаптеры gh/orca
+  # подменяются в тестах, сеть не используется.
+  - name: hw-run-review-inbox
+    path: tools/hw-run/review_inbox.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "07b75ea2f7fcb5e844b44ea67714084c025f7ab5b0f807915b39f42bd5f9f6c4"
+
+  - name: hw-run-review-inbox-tests
+    path: tools/hw-run/tests/test_review_inbox.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "1fb37c099f04a07a5f8ad8834a3da2565092401333ecd47b5aec7957a9fed8fb"
+
+  - name: hw-run-review-inbox-docs
+    path: docs/HW_RUN_REVIEW_INBOX.md
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "bd311d4a86f721c002e3414e149c8378f91d6c5a2169096d13ecdb733b92a407"
+
+  - name: hw-run-models-stale
+    path: tools/hw-run/models_stale.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "07844cbf0366b58e6408db88970caacee60b8cec199712621fb331dfe9967eae"
+
+  - name: hw-run-models-stale-check
+    path: tools/hw-run/models_stale_check.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "5014b34d6a80ae0d47b5247e929e00cc1c1c97bb40b6bf19f39498f5611a6f0c"
+
+  - name: hw-run-models-stale-tests
+    path: tools/hw-run/tests/test_models_stale.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "9a47f673f74c9f0f11fbb629487c69cca130114dae621675c90718a20401f180"
+
+  - name: hw-run-models-stale-check-tests
+    path: tools/hw-run/tests/test_models_stale_check.py
+    kind: own
+    source: hollywool-agents
+    version: "2"
+    sha256: "e906415bfcdec4de31bce8cade221038f2014ed73046e6abd8e5ad287158781f"
+
+  - name: hw-run-models-discovered
+    path: tools/hw-run/models_discovered.py
+    kind: own
+    source: hollywool-agents
+    version: "5"
+    sha256: "24c8654b079eaf868140a76a68b298bcd1dc4dd73af47a784c69d7a4ad098196"
+
+  - name: hw-run-models-discovered-tests
+    path: tools/hw-run/tests/test_models_discovered.py
+    kind: own
+    source: hollywool-agents
+    version: "5"
+    sha256: "b7b15b9f7f8102395434f70db1e896eb9f7c3686d0f4f07c3bbda4e94b4f0365"
+
+  - name: hw-run-models-discovery-registry-tests
+    path: orchestration/tests/test_model_discovery.py
+    kind: own
+    source: hollywool-agents
+    version: "3"
+    sha256: "ba69eb6c059cd07e582f0edad65d13da409a5d87ee4fea0ce71868d11d8b4077"
+
+  - name: gh-ledger-launcher
+    path: bin/gh-ledger
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "0239b7f3b1b36be59cd30a9343abe8707603d8d02c8a236d1c7b6d6ae9377901"
+
+  - name: gh-ledger-core
+    path: tools/gh_ledger.py
+    kind: own
+    source: hollywool-agents
+    version: "8"
+    sha256: "9cdf7e06e4dd842730a3b45216975ac53f6075aeab8ba9b9f5755cc51b493ef4"
+
+  - name: gh-ledger-redact
+    path: tools/gh_ledger_redact.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "877c478e7a1cb96f979ef2fca35385d77ca84a19c8ec981a4bd810867aa8e70c"
+
+  - name: gh-shim
+    path: bin/gh-shim
+    kind: own
+    source: hollywool-agents
+    version: "2"
+    sha256: "0baae1337a080124b9e44172994b3c1167444c7fcf5c5163fa287e8221de1d48"
+
+  - name: block-heavy-tests-daytime
+    path: hooks/block_heavy_tests_daytime.py
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "5ef98fd7698ca4c8df9093a753a496549ea8618efc79d3b4eecb4d2022603ced"
+
+  - name: peers-radar-hook
+    path: hooks/peers_radar_hook.py
+    kind: own
+    source: hollywool-agents
+    version: "3"
+    sha256: "905e170fea858e3683c69e44898443b4955d19a43576a9a5d3ab34b78b0fff0c"
+    output: json
+
+  - name: claim-dispatch-gate
+    path: hooks/claim_dispatch_gate.py
+    kind: own
+    source: hollywool-agents
+    version: "3"
+    sha256: "8c096924c772fcc8a66135370c6f8018f1c452f0a6a49881baafc19befc2d8ab"
+    output: json
+
+# Пример записи vendor:
+#   - name: task-observer
+#     kind: vendor
+#     source: https://github.com/rebelytics/one-skill-to-rule-them-all
+#     version: "3.x"
+#     sha256: "<хэш каталога>"
+#     license: CC-BY-4.0
+#     attribution: Eoghan Henn / rebelytics.com

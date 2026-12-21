@@ -71,8 +71,9 @@ def test_grant_readback_real_getfacl(tmp_path):
 
 
 def test_setfacl_grant_argv_fixed_shape():
-    argv = workrun.setfacl_grant_argv("hh-support", "r", "/srv/hh/a.md")
-    assert argv == ["/usr/bin/setfacl", "-m", "u:hh-support:r", "--", "/srv/hh/a.md"]
+    worker = pwd.getpwuid(os.getuid()).pw_name
+    argv = workrun.setfacl_grant_argv(worker, "r", "/srv/hh/a.md")
+    assert argv == ["/usr/bin/setfacl", "-m", f"u:{worker}:r", "--", "/srv/hh/a.md"]
 
 
 def test_setfacl_handoff_grant_argv_clears_base_group_other():
@@ -98,9 +99,10 @@ def test_grant_worker_acl_fails_closed_on_noisy_stderr(tmp_path):
         def run(self, argv, *, timeout, cancel=None, env=None, output_limit=None, stdin=None):
             return {"exit": 0, "stdout": b"", "stderr": b"warn\n", "timeout": False}
 
+    worker = pwd.getpwuid(os.getuid()).pw_name
     path = tmp_path / "f"
     path.write_bytes(b"x")
-    assert not workrun.grant_worker_acl(NoisyRunner(), "hh-support", "r", path)
+    assert not workrun.grant_worker_acl(NoisyRunner(), worker, "r", path)
 
 
 def test_acl_handoff_probe_missing_setfacl(tmp_path, monkeypatch):

@@ -1,0 +1,1575 @@
+#!/usr/bin/env python3
+"""hw-update: обновить все общие глобальные решения одной командой.
+
+SSOT — чекаут hollywool-agents, в котором лежит сам скрипт (realpath).
+Шаги по порядку: agents (перемотка чекаута), bootstrap (симлинки и
+инструкции), hw-run (новый релиз из git archive и переключение ссылки),
+truthsource (перемотка и refresh), plugins (маркетплейс Claude hw-run-tools
+на постоянную ссылку <релизы>/hw-run-current, указывающую на текущий
+релиз). Каждый шаг печатает `OK|SKIP|FAIL шаг:
+причина`, первый FAIL останавливает остальные, в конце — сводка со старым и
+новым SHA и строками отката. Подробности и откат: README, раздел
+«Обновление одной командой».
+
+Только stdlib. Переменные для подмены в тестах: HW_UPDATE_BOOTSTRAP (путь к
+bootstrap-скрипту), HW_RUN_RELEASES (каталог релизов, когда ссылки
+~/.local/bin/hw-run ещё нет). Секреты и окружение не печатаются.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import errno
+import grp
+import hashlib
+import io
+import json
+import os
+import pwd
+import re
+import secrets
+import stat
+import tempfile
+import shutil
+import shlex
+import subprocess
+import sys
+import tarfile
+import time
+import tomllib
+from pathlib import Path
+
+STEPS = ("agents", "bootstrap", "hw-run", "truthsource", "plugins")
+MARKET = "hw-run-tools"
+CODEX_PLUGIN = f"hw-run@{MARKET}"
+CODEX_CACHE = Path("plugins/cache") / MARKET / "hw-run"
+AGY_PAYLOAD = Path("tools/agy-plugins")
+CODEX_PAYLOAD = Path("tools/codex-plugins")
+# Файлы состояния плагинов Claude: Claude Code переписывает их с umask
+# запустившего процесса (у части лаунчеров 0002), поэтому при чтении
+# hw-update сужает запись группы личной первичной группы (см. _read_json_file).
+CLAUDE_PLUGIN_STATE = frozenset(("known_marketplaces.json", "installed_plugins.json"))
+CODEX_ROLES = tuple(CODEX_PAYLOAD / "hw-run/agents" / name for name in
+                    ("hw-run-job.toml", "hw-run-job-fallback.toml"))
+
+
+class StepFail(Exception):
+    """Причина отказа шага; сообщение уходит в строку FAIL."""
+
+
+def _safe_dir(path: Path) -> None:
+    path = Path(os.path.abspath(path))
+    for part in (path, *path.parents):
+        info = part.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.getuid()) or
+                (info.st_mode & 0o022 and not (info.st_uid == 0 and info.st_mode & stat.S_ISVTX))):
+            raise StepFail(f"небезопасный каталог: {part}")
+
+
+def _make_safe_dir(path: Path) -> None:
+    missing = []
+    current = path
+    while not current.exists() and not current.is_symlink():
+        missing.append(current)
+        current = current.parent
+    _safe_dir(current)
+    for part in reversed(missing):
+        part.mkdir(mode=0o700)
+    _safe_dir(path)
+
+
+def _private_primary_group(info: os.stat_result) -> bool:
+    """Группа файла — первичная группа текущего пользователя, и других членов
+    у неё нет: ни в списке членов группы, ни среди прочих пользователей passwd."""
+    uid = os.getuid()
+    try:
+        primary = pwd.getpwuid(uid).pw_gid
+        members = grp.getgrgid(info.st_gid).gr_mem
+        others = any(row.pw_gid == info.st_gid and row.pw_uid != uid
+                     for row in pwd.getpwall())
+    except (KeyError, OSError):
+        return False
+    return info.st_gid == primary and not members and not others
+
+
+def _compile_release(release: Path) -> None:
+    """Байткод всех .py релиза заранее, при umask 022 (issue 918): любой вход в
+    релиз — плагины AGY/Claude, роли Codex, дочерние процессы — при любом umask
+    находит валидный .pyc и не создаёт group-writable __pycache__."""
+    env = {key: value for key, value in os.environ.items()
+           if key not in ("PYTHONPATH", "PYTHONHOME", "PYTHONPYCACHEPREFIX")}
+    # cwd=/: `-m` не должен искать подменный compileall.py рядом с запуском.
+    result = subprocess.run([sys.executable, "-m", "compileall", "-q", str(release)],
+                            cwd="/", env=env, capture_output=True, text=True,
+                            preexec_fn=lambda: os.umask(0o022))
+    if result.returncode:
+        raise StepFail(failure_log("compileall", result))
+
+
+def trusted_binary(path: Path) -> bool:
+    """Перед запуском bin/hw-run: путь до релиза и всё дерево релиза не пишутся чужими.
+
+    Обёртка запускает Python-код из того же релиза, поэтому проверяется дерево целиком;
+    ссылок в дереве быть не должно. Нет файла — False (релиз пересоберётся).
+    """
+    if not path.is_file():
+        return False
+    if path.parent.name != "bin":
+        raise StepFail(f"не релиз (нет <релиз>/bin/hw-run): {path}")
+    release = path.parent.parent
+    _safe_dir(release)
+    def unreadable(error: OSError) -> None:
+        raise StepFail(f"не могу прочитать часть релиза, не запускаю: {error.filename}")
+
+    for root, dirs, files in os.walk(release, onerror=unreadable):
+        for name in dirs + files:
+            entry = Path(root) / name
+            info = entry.lstat()
+            if stat.S_ISLNK(info.st_mode):  # в репозитории ссылок нет; любая ссылка в релизе — подмена
+                raise StepFail(f"ссылка внутри релиза, не запускаю: {entry}")
+            if info.st_uid not in (0, os.getuid()) or info.st_mode & 0o022:
+                raise StepFail(f"небезопасный файл в релизе: {entry}")
+    return True
+
+
+def _state_dir() -> Path:
+    return Path(os.path.abspath(os.environ.get("XDG_STATE_HOME") or Path(os.environ["HOME"]) / ".local" / "state")) / "hw-update"
+
+
+RELEASE_LOG = "releases.jsonl"
+
+
+def record_release_event(kind: str, release: str) -> None:
+    """Одна строка в журнал выпусков (установка или откат) для сигнала «доля выпусков с откатом».
+
+    Журнал — подсказка для отчёта, не часть выпуска: сбой записи только предупреждает.
+    """
+    try:
+        state = _state_dir()
+        _make_safe_dir(state)
+        line = json.dumps({"kind": kind, "release": release,
+                           "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}) + "\n"
+        # O_NONBLOCK: FIFO без читателя даёт ENXIO, а не вечное ожидание.
+        fd = os.open(state / RELEASE_LOG,
+                     os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as stream:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(f"{state / RELEASE_LOG}: не обычный файл")
+            os.fchmod(fd, 0o600)
+            stream.write(line)
+    except (StepFail, OSError, KeyError) as exc:
+        with contextlib.suppress(OSError):
+            print(f"WARN журнал выпусков не записан: {exc}")
+
+
+def failure_log(step: str, result: subprocess.CompletedProcess) -> str:
+    state = Path(os.path.abspath(os.environ.get("XDG_STATE_HOME") or Path(os.environ["HOME"]) / ".local" / "state")) / "hw-update"
+    _make_safe_dir(state)
+    path = state / f"fail-{time.time_ns()}-{step}.log"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        for output in (result.stdout, result.stderr):
+            if output:
+                stream.write(output.encode() if isinstance(output, str) else output)
+    return f"код {result.returncode}, журнал {path}"
+
+
+def git(repo: Path, *args: str) -> str:
+    """git в чекауте; отказ команды — StepFail с последней строкой stderr."""
+    result = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+    if result.returncode:
+        raise StepFail(failure_log("git", result))
+    return result.stdout.strip()
+
+
+def try_git(repo: Path, *args: str) -> tuple[int, str]:
+    """git, которому разрешено упасть: (код, stderr)."""
+    result = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+    return result.returncode, failure_log("git", result) if result.returncode else ""
+
+
+def tracked_changes(repo: Path) -> str:
+    return git(repo, "status", "--porcelain=v1", "--untracked-files=no")
+
+
+def branch_of(repo: Path) -> str:
+    return git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+
+
+def ff_to_origin_main(repo: Path) -> tuple[str, str]:
+    """Перемотка до origin/main; возвращает (старый, новый) HEAD. Расхождение — StepFail."""
+    old = git(repo, "rev-parse", "HEAD")
+    git(repo, "fetch", "origin")
+    code, err = try_git(repo, "merge", "--ff-only", "origin/main")
+    if code:
+        raise StepFail(f"ветка разошлась с origin/main, перемотка невозможна ({err}); "
+                       f"реши расхождение руками и повтори")
+    new = git(repo, "rev-parse", "HEAD")
+    if new != git(repo, "rev-parse", "origin/main"):
+        raise StepFail("локальные коммиты не в origin")
+    return old, new
+
+
+def release_sha(release_dir: Path) -> str | None:
+    """SHA релиза: из файла RELEASE_SHA, иначе из имени hw-run-release-<sha8>-<дата>."""
+    try:  # маркер мог подменить чужой: не по ссылке, только обычный файл, только SHA
+        fd = os.open(release_dir / "RELEASE_SHA", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        fd = None
+    if fd is not None:
+        with os.fdopen(fd, "rb") as stream:
+            raw = stream.read(101) if stat.S_ISREG(os.fstat(stream.fileno()).st_mode) else b""
+        if len(raw) > 100:  # длиннее лимита — не маркер
+            raw = b""
+        value = raw.decode("ascii", "replace").strip().lower()
+        if re.fullmatch(r"[0-9a-f]{7,40}", value):
+            return value
+    name = release_dir.name
+    if name.startswith("hw-run-release-"):
+        sha8 = name[len("hw-run-release-"):].split("-", 1)[0].lower()
+        if len(sha8) == 8 and all(c in "0123456789abcdef" for c in sha8):
+            return sha8
+    return None
+
+
+def same_commit(release_sha_value: str, head: str) -> bool:
+    return release_sha_value == head or (len(release_sha_value) == 8 and release_sha_value == head[:8])
+
+
+class Updater:
+    def __init__(self, repo: Path, apply_changes: bool = True, skips: tuple[str, ...] = ()):
+        self.repo = repo
+        self.apply = apply_changes
+        self.skips = set(skips)
+        self.fail: str | None = None
+        self.shas: dict[str, tuple[str, str]] = {}
+        self.planned_hw_run_release: Path | None = None
+        self.planned_hw_run_sha: str | None = None
+        self.planned_native_links: list[tuple[Path, Path]] = []
+        # Обе ссылки одного выпуска — для общей строки отката в сводке.
+        self.hw_run_rollback: tuple[str, Path] | None = None
+        self.hw_run_new_target: str | None = None
+        self.release_receipt: Path | None = None
+
+    # каркас ------------------------------------------------------------------
+
+    def run(self) -> int:
+        for step in STEPS:
+            if self.fail:
+                self.status("SKIP", step, f"не выполнялся: раньше был FAIL {self.fail}")
+                continue
+            if step in self.skips:
+                self.status("SKIP", step, "--skip")
+                continue
+            try:
+                getattr(self, f"step_{step.replace('-', '_')}")()
+            except (StepFail, OSError, subprocess.SubprocessError) as exc:
+                reason = str(exc)
+                if step == "plugins" and self.release_receipt is None and self.hw_run_new_target is not None:
+                    old, motor = self.hw_run_rollback
+                    entry = (str(motor), old, self.hw_run_new_target)
+                    try:
+                        self._undo_link(entry)
+                    except (StepFail, OSError) as rollback_exc:
+                        reason += f"; откат hw-run не выполнен: {rollback_exc}"
+                        try:
+                            self.release_receipt = self._release_receipt(
+                                {"motor": entry, "stable": None, "stable_started": False,
+                                 "links": [], "json": [], "dirs": [], "codex": None}, None)
+                        except (StepFail, OSError) as receipt_exc:
+                            reason += (f"; нет квитанции отката: {receipt_exc}; сверьте {motor}: "
+                                       f"прежняя цель {old!r}, опубликованная {entry[2]!r}")
+                    else:
+                        self._clear_motor_update()
+                self.fail_step(step, reason)
+        self.summary()
+        return 1 if self.fail else 0
+
+    def _clear_motor_update(self) -> None:
+        self.shas.pop("hw-run", None)
+        self.hw_run_rollback = None
+        self.hw_run_new_target = None
+
+    def status(self, kind: str, step: str, reason: str) -> None:
+        print(f"{kind} {step}: {reason}")
+
+    def fail_step(self, step: str, reason: str) -> None:
+        self.fail = step
+        self.status("FAIL", step, reason)
+
+    @staticmethod
+    def planned(step: str, plan: str) -> None:
+        print(f"SKIP {step}: dry-run: {plan}")
+
+    def summary(self) -> None:
+        print("== сводка hw-update ==")
+        pending_plugin_rollback = self.fail == "plugins" and self.hw_run_new_target is not None
+        if not self.shas and self.release_receipt is None and not pending_plugin_rollback:
+            print("изменений нет" + (" (dry-run)" if not self.apply else ""))
+        for step, (old, new) in self.shas.items():
+            if step == "hw-run":
+                print(f"hw-run: релиз {old} -> {new}")
+            else:
+                print(f"{step}: {old} -> {new}")
+        if pending_plugin_rollback:
+            print("шаг plugins не выполнен; откат hw-run не подтверждён")
+        if self.release_receipt is not None:
+            print("откат выпуска: " + shlex.join([sys.executable, str(Path(__file__).resolve()),
+                                                   "--rollback-release", str(self.release_receipt)]))
+        elif not pending_plugin_rollback and self.hw_run_rollback is not None:
+            failed_after_motor = self.fail is not None and self.fail != "hw-run"
+            if failed_after_motor:
+                print(f"шаг {self.fail} не выполнен, а hw-run уже на новом выпуске")
+            if failed_after_motor or self.hw_run_new_target is not None:
+                print("откат: " + self._rollback_command(*self.hw_run_rollback))
+
+    # шаги --------------------------------------------------------------------
+
+    def step_agents(self) -> None:
+        if tracked_changes(self.repo):
+            raise StepFail("в чекауте есть изменения в отслеживаемых файлах: закоммить или отложи их")
+        branch = branch_of(self.repo)
+        # Отсоединённый HEAD (branch_of → "HEAD") допустим: живой чекаут бывает отдельным
+        # worktree, а ветку main держит основной чекаут. Перемотка та же — ff-only до
+        # origin/main с проверкой равенства, локальный коммит даёт отказ.
+        if branch not in ("main", "HEAD"):
+            raise StepFail(f"ветка {branch}, а не main; переключись: git switch main")
+        if not self.apply:
+            self.planned("agents", "были бы git fetch origin и git merge --ff-only origin/main")
+            return
+        old, new = ff_to_origin_main(self.repo)
+        self.shas["agents"] = (old, new)
+        reason = f"{old} -> {new}" if new != old else f"уже на origin/main ({new})"
+        self.status("OK", "agents", reason)
+
+    def step_bootstrap(self) -> None:
+        script = os.path.abspath(os.environ.get("HW_UPDATE_BOOTSTRAP") or str(self.repo / "install" / "bootstrap.sh"))
+        if not self.apply:
+            self.planned("bootstrap", f"был бы bash {script} с AGENTS_HOME={self.repo}")
+            return
+        result = subprocess.run(["bash", script], cwd=str(self.repo),
+                                env=dict(os.environ, AGENTS_HOME=str(self.repo)),
+                                capture_output=True, text=True)
+        if result.returncode:
+            raise StepFail(failure_log("bootstrap", result))
+        self.status("OK", "bootstrap", script)
+
+    def step_hw_run(self) -> None:
+        link = Path(os.path.abspath(os.environ.get("HW_RUN_LINK") or Path(os.environ["HOME"]) / ".local" / "bin" / "hw-run"))
+        current: str | None = None
+        current_release: Path | None = None
+        if link.parent.exists():
+            _safe_dir(link.parent)  # до первого запуска чего-либо по ссылке
+        old_target = self._link_value(link)
+        if old_target:
+            target = (link.parent / old_target).resolve()
+            candidate = target.parent.parent if target.parent.name == "bin" else None
+            if candidate is None or not candidate.is_dir():
+                raise StepFail(f"ссылка {link} ведёт не в релиз ({target}); разберись руками")
+            _safe_dir(candidate.parent)
+            current_release = candidate
+            current = release_sha(current_release)
+            if current is None:
+                raise StepFail(f"не могу определить SHA релиза {current_release}")
+        elif old_target is None:
+            raise StepFail(f"{link} существует, но это не ссылка; молча заменять нельзя")
+        head = git(self.repo, "rev-parse", "HEAD")
+        if current is not None and same_commit(current, head) and self.healthy(target):
+            if self._link_value(link) != old_target:
+                raise StepFail(f"{link}: ссылка изменена во время проверки")
+            if "plugins" not in self.skips:
+                self._native_links(self._native_profiles(), current_release, sha=head)
+            self.status("SKIP", "hw-run", f"HEAD уже совпадает с релизом {current[:8]}")
+            return
+        # Новый релиз кладётся рядом с текущим (родитель каталога релиза), не внутри него.
+        parent = os.environ.get("HW_RUN_RELEASES") or (str(current_release.parent) if current_release else "")
+        if not parent:
+            raise StepFail("нет ссылки ~/.local/bin/hw-run; укажи каталог релизов: "
+                           "export HW_RUN_RELEASES=<путь к hw-run-release-*>")
+        parent_path = Path(os.path.abspath(parent))
+        new_release = parent_path / f"hw-run-release-{head[:8]}-{time.strftime('%Y%m%d')}"
+        if current_release == new_release and (new_release.exists() or new_release.is_symlink()):
+            new_release = parent_path / f"{new_release.name}-{time.time_ns()}"
+        links = [] if "plugins" in self.skips else self._native_links(self._native_profiles(), sha=head)
+        if not self.apply:
+            self.planned_hw_run_release = new_release
+            self.planned_hw_run_sha = head
+            self.planned_native_links = links
+            self.planned("hw-run", f"был бы релиз {new_release} и переключение ссылки на {head[:8]}")
+            return
+        self.extract_release(head, new_release)
+        self.switch_link(link, new_release, old_target)
+        self.shas["hw-run"] = (current or "(нет)", head)
+        self.status("OK", "hw-run", f"релиз {new_release.name}, ссылка {link}")
+
+    @staticmethod
+    def healthy(path: Path) -> bool:
+        real = path.resolve()
+        if not trusted_binary(real) or not os.access(real, os.X_OK):
+            return False  # trusted_binary сам отказывает (StepFail), если файл или путь пишут чужие
+        try:
+            return subprocess.run([str(real), "--help"], capture_output=True, timeout=30).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+    def extract_release(self, head: str, new_release: Path) -> None:
+        """git archive HEAD во временный каталог; проверка --help до публикации."""
+        parent_path = new_release.parent
+        staging_parent = parent_path
+        while not os.path.lexists(staging_parent):
+            staging_parent = staging_parent.parent
+        _safe_dir(staging_parent)
+        if new_release.exists() or new_release.is_symlink():
+            raise StepFail(f"каталог релиза уже существует: {new_release}; он не изменён")
+        tmp = Path(tempfile.mkdtemp(prefix=f".{new_release.name}.", dir=staging_parent))
+        try:
+            archive = subprocess.run(["git", "-C", str(self.repo), "archive", head], capture_output=True)
+            if archive.returncode:
+                raise StepFail(failure_log("git", archive))
+            # Релиз не зависит от umask запустившего (у части лаунчеров 0002):
+            # распаковка и маркер пишутся при 022, иначе tar-каталоги и RELEASE_SHA
+            # выходят group-writable и trusted_binary блокирует обновления (issue 918).
+            old_umask = os.umask(0o022)
+            try:
+                with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:
+                    tar.extractall(tmp, filter="data")
+                (tmp / "RELEASE_SHA").write_text(head + "\n", encoding="utf-8")
+            finally:
+                os.umask(old_umask)
+            if "plugins" not in self.skips:
+                for _, rel in self._native_links(self._native_profiles(), tmp, sha=head):
+                    if rel in CODEX_ROLES:
+                        self._verified_role(tmp, rel)
+            _compile_release(tmp)
+            if not self.healthy(tmp / "bin" / "hw-run"):
+                raise StepFail("проверка bin/hw-run --help в новом релизе упала; ссылка не тронута")
+            _make_safe_dir(parent_path)
+            if new_release.exists() or new_release.is_symlink():
+                raise StepFail(f"каталог релиза уже существует: {new_release}; он не изменён")
+            os.rename(tmp, new_release)
+        finally:
+            if tmp.exists():
+                shutil.rmtree(tmp)
+
+    @staticmethod
+    def _rollback_command(old_target: str, link: Path) -> str:
+        """Команда ручного отката одной ссылки: вернуть прежнюю цель или
+        удалить созданную (ссылки раньше не было)."""
+        if old_target:
+            return f"ln -sfn {shlex.quote(old_target)} {shlex.quote(str(link))}"
+        return f"rm -f {shlex.quote(str(link))}"  # ссылки раньше не было
+
+    def switch_link(self, link: Path, new_release: Path, old_target: str) -> None:
+        _make_safe_dir(link.parent)
+        new_target = str(new_release / "bin" / "hw-run")
+        tmp_link = link.parent / f".hw-run-link-{secrets.token_hex(8)}"
+        os.symlink(new_target, tmp_link)
+        created = True
+        try:
+            current = self._link_value(link)
+            if current is None:
+                raise StepFail(f"появился обычный файл, не заменяю: {link}")
+            if current != old_target:
+                raise StepFail(f"{link}: ссылка изменена до записи")
+            try:
+                os.replace(tmp_link, link)
+                created = False
+                if not self.healthy(Path(new_target)) or self._link_value(link) != new_target:
+                    raise StepFail("проверка ссылки hw-run --help упала")
+            except BaseException:
+                # опубликована ли ссылка — смотрим на неё саму, а не на флаг
+                current = self._link_value(link)
+                if current == old_target:
+                    raise  # замена не случилась
+                if current != new_target:
+                    raise StepFail(f"ссылку {link} уже изменил кто-то другой, откат не делаю — разбери руками")
+                raise StepFail(f"проверка ссылки hw-run --help упала; {self.rollback_link(link, old_target, new_target)}")
+        finally:
+            if created:
+                with contextlib.suppress(FileNotFoundError):
+                    tmp_link.unlink()
+        self.hw_run_rollback = (old_target, link)
+        self.hw_run_new_target = new_target
+
+    def rollback_link(self, link: Path, old_target: str, new_target: str) -> str:
+        """Откат только своей ссылки: если цель уже не наша, её не трогаем."""
+        if not link.is_symlink() or os.readlink(link) != new_target:
+            return f"ссылку {link} уже изменил кто-то другой, откат не делаю — разбери руками"
+        if not old_target:
+            link.unlink()
+            return "ссылка удалена: раньше её не было"
+        self._switch_plugin_link(link, new_target, old_target, prefix=".hw-run-link-")
+        try:
+            ok = self.healthy(link)
+        except StepFail as unsafe:
+            return f"ссылка восстановлена, но не запускаю её: {unsafe}"
+        if ok:
+            return "ссылка восстановлена и проверена"
+        return f"ссылка восстановлена, но проверка упала — разбери руками: ln -sfn {shlex.quote(old_target)} {shlex.quote(str(link))}"
+
+    def step_truthsource(self) -> None:
+        link = Path(os.path.abspath(os.environ.get("TRUTHSOURCE_LINK") or Path(os.environ["HOME"]) / ".truthsource" / "repository"))
+        try:
+            ts = link.resolve(strict=True)
+        except OSError:
+            self.status("SKIP", "truthsource", f"нет ссылки {link}")
+            return
+        if not ts.is_dir():
+            self.status("SKIP", "truthsource", f"{link} не ведёт в каталог")
+            return
+        if tracked_changes(ts):
+            raise StepFail("чекаут TruthSource грязный: закоммить или отложи изменения")
+        branch = branch_of(ts)
+        if branch != "main":
+            raise StepFail(f"ветка {branch}, а не main; переключись: git switch main")
+        if not self.apply:
+            self.planned("truthsource", "были бы git fetch, ff-only до origin/main и scripts/refresh.py")
+            return
+        old, new = ff_to_origin_main(ts)
+        refresh = subprocess.run([sys.executable, "scripts/refresh.py"], cwd=str(ts),
+                                 capture_output=True, text=True)
+        if refresh.returncode:
+            raise StepFail(failure_log("refresh", refresh))
+        self.shas["truthsource"] = (old, new)
+        reason = f"{old} -> {new}" if new != old else f"уже на origin/main ({new})"
+        self.status("OK", "truthsource", reason)
+
+    @staticmethod
+    def _native_profiles() -> dict[str, Path]:
+        home = Path(os.environ["HOME"])
+        agy = home / ".gemini/config"
+        codex = Path(os.path.abspath(os.environ.get("CODEX_HOME") or home / ".codex"))
+        profiles = {}
+        if ((agy / "plugins").is_dir() or (home / ".gemini/antigravity-cli").is_dir()
+                or (home / ".gemini/antigravity").is_dir()):
+            profiles["AGY"] = agy
+        auth = codex / "auth.json"  # profile marker only; never open it
+        if (os.path.lexists(codex / "config.toml") or (codex / "sessions").is_dir()
+                or (not auth.is_symlink() and auth.is_file())
+                or any(os.path.lexists(codex / "agents" / rel.name) for rel in CODEX_ROLES)):
+            profiles["Codex"] = codex
+        return profiles
+
+    def _native_links(self, profiles: dict[str, Path], release: Path | None = None,
+                      *, sha: str | None = None) -> list[tuple[Path, Path]]:
+        if not profiles:
+            return []
+        # Only the selected Git tree can distinguish a legacy release from an entirely truncated one.
+        tracked = {}
+        native_dirs = (AGY_PAYLOAD, CODEX_PAYLOAD)
+        if release is None or not any(os.path.lexists(release / p) for p in native_dirs):
+            sha = sha or (release_sha(release) if release is not None else None)
+            if sha is None:
+                raise StepFail(f"не могу подтвердить состав старого релиза: {release}")
+            git_cmd = ["git", "-C", str(self.repo)]
+            paths = ["--", *map(str, native_dirs)]
+            result = subprocess.run([*git_cmd, "ls-tree", "-rz", f"{sha}^{{tree}}", *paths], capture_output=True)
+            if result.returncode:
+                raise StepFail(f"не могу проверить файлы плагинов в Git-дереве {sha}")
+            for entry in result.stdout.split(b"\0")[:-1]:
+                metadata, name = entry.split(b"\t", 1)
+                tracked[Path(os.fsdecode(name))] = metadata.split()[0]
+            if not tracked:
+                history = subprocess.run([*git_cmd, "rev-list", "--full-history", "-1", sha, *paths],
+                                         capture_output=True)
+                if history.returncode:
+                    raise StepFail(f"не могу проверить историю плагинов для {sha}")
+                if not history.stdout:
+                    return []  # both trees are absent, and neither has appeared in this release's history
+
+        agy = AGY_PAYLOAD / "hw-run"
+        links = []
+        for shell, root in profiles.items():
+            if shell == "AGY":
+                required = (agy / "plugin.json",)
+                links.append((root / "plugins/hw-run", agy))
+            else:
+                required = (*CODEX_ROLES, CODEX_PAYLOAD / ".agents/plugins/marketplace.json",
+                            CODEX_PAYLOAD / "hw-run/.codex-plugin/plugin.json")
+                links.extend((root / "agents" / rel.name, rel) for rel in CODEX_ROLES)
+                links.append((root / "hw-run-plugins", CODEX_PAYLOAD))
+            for rel in required:
+                path = release / rel if release is not None else None
+                if path is not None and path.is_file() and not path.is_symlink():
+                    _safe_dir(path.parent)
+                elif path is not None or tracked.get(rel) not in (b"100644", b"100755"):
+                    raise StepFail(f"{shell}: нет обычного файла плагина {rel} в {release or sha}")
+        return links
+
+    def _role_blob(self, sha: str | None, rel: Path) -> bytes:
+        command = ["git", "-C", str(self.repo)]
+        entry = (subprocess.run([*command, "ls-tree", sha, "--", str(rel)], capture_output=True)
+                 if sha else None)
+        fields = entry.stdout.split(maxsplit=3) if entry and not entry.returncode else []
+        if len(fields) == 4 and fields[0] in (b"100644", b"100755") and fields[1] == b"blob":
+            blob = subprocess.run([*command, "cat-file", "blob", os.fsdecode(fields[2])], capture_output=True)
+            if not blob.returncode:
+                return blob.stdout
+        raise StepFail(f"Codex: не подтверждён файл роли {rel} в Git-дереве {sha}")
+
+    def _verified_role(self, release: Path, rel: Path) -> bytes:
+        _safe_dir(release)
+        read = self._read_json_file(release / rel, release_file=True)
+        if read is None or read[0] != self._role_blob(release_sha(release), rel):
+            raise StepFail(f"Codex: файл роли не совпадает с Git-деревом выпуска: {release / rel}")
+        return read[0]
+
+    @staticmethod
+    def _role_value(path: Path) -> tuple[dict | None, bytes | None]:
+        if not os.path.lexists(path):
+            return None, None
+        _safe_dir(path.parent)
+        info = path.lstat()
+        identity = [info.st_dev, info.st_ino]
+        if stat.S_ISLNK(info.st_mode) and info.st_uid == os.getuid():
+            value, raw = {"link": os.readlink(path), "id": identity}, None
+        elif stat.S_ISREG(info.st_mode):
+            read = Updater._read_json_file(path)
+            if read is None:
+                raise StepFail(f"Codex: роль исчезла во время чтения: {path}")
+            raw, mode = read
+            value = {"sha256": hashlib.sha256(raw).hexdigest(), "mode": mode, "id": identity}
+        else:
+            raise StepFail(f"Codex: чужой объект на месте роли {path}")
+        current = path.lstat()
+        if (current.st_dev, current.st_ino, current.st_ctime_ns) != (*identity, info.st_ctime_ns):
+            raise StepFail(f"Codex: роль изменена во время чтения: {path}")
+        return value, raw
+
+    def _plan_role(self, path: Path, rel: Path, release: Path, stable: Path) -> tuple | None:
+        raw = (self._role_blob(self.planned_hw_run_sha, rel) if release == self.planned_hw_run_release
+               else self._verified_role(release, rel))
+        before, previous = self._role_value(path)
+        if previous == raw:
+            return None
+        if before is not None:
+            if "link" in before:
+                def points_to(target: Path) -> bool:
+                    return before["link"] in (str(target), os.path.relpath(target, path.parent))
+
+                if not (points_to(stable / rel) or points_to(self.repo.absolute() / rel)):
+                    for old in stable.parent.glob("hw-run-release-*"):
+                        if points_to(old / rel):
+                            self._verified_role(old, rel)
+                            break
+                    else:
+                        raise StepFail(f"Codex: чужая ссылка роли {path}")
+            else:
+                for old in stable.parent.glob("hw-run-release-*"):
+                    with contextlib.suppress(StepFail, OSError):
+                        if previous == self._verified_role(old, rel):
+                            break
+                else:
+                    raise StepFail(f"Codex: содержимое роли не из известного выпуска: {path}")
+        return path, before, previous, raw
+
+    def step_plugins(self) -> None:
+        """Маркетплейс Claude hw-run-tools указывает на постоянную ссылку
+        <релизы>/hw-run-current, а она — на релиз, на который смотрит
+        ~/.local/bin/hw-run (её уже переключил шаг hw-run; релиз собирается
+        git archive всего репозитория, плагины там есть). При каждом выпуске
+        переставляется только ссылка: пути в JSON остаются стабильными, и
+        открытые сессии не держат путь папки конкретного выпуска — старые
+        папки релизов можно убирать. Ссылка переставляется атомарно (временная
+        ссылка рядом, затем os.replace), откат печатается строкой; при сбое
+        после замены ссылка возвращается на прежнюю цель тем же атомарным
+        способом (не было — удаляется созданная).
+        Меняются только ключи hw-run-tools в settings.json и
+        known_marketplaces.json; записей без hw-run-tools не создаём; перед
+        записью — копии обоих файлов."""
+        home = Path(os.environ["HOME"])
+        claude = Path(os.path.abspath(os.environ.get("CLAUDE_CONFIG_DIR") or home / ".claude"))
+        settings_path = claude / "settings.json"
+        known_path = claude / "plugins" / "known_marketplaces.json"
+        jobs = []
+        absent: list[str] = []
+        entries = []
+        for path, keys in (
+            (settings_path, ("extraKnownMarketplaces", "hw-run-tools", "source", "path")),
+            (known_path, ("hw-run-tools", "source", "path")),
+        ):
+            read = self._read_json_file(path, claude_state=self.apply)
+            if read is None:
+                absent.append(path.name)
+                continue
+            raw, mode = read
+            data, indent, newline = self._parse_settings(raw, path)
+            old_path = self._entry_string(data, *keys)
+            if old_path is None:
+                absent.append(path.name)
+                continue
+            entries.append((path, keys, old_path, data, raw, indent, newline, mode))
+        for name in absent:
+            self.status("SKIP", "plugins", f"в {name} нет записи hw-run-tools — не создаю")
+        profiles = self._native_profiles()
+        if not entries and not profiles:
+            self.status("SKIP", "plugins", "нет настроенных оболочек для hw-run-tools; ничего не создаю")
+            return
+        if not self.apply and self.planned_hw_run_release is not None:
+            release = self.planned_hw_run_release
+        else:
+            # Релиз определяет ссылка HW_RUN_LINK (иначе ~/.local/bin/hw-run);
+            # _release_plugins_dir проверяет, что в релизе есть маркетплейс.
+            release = self._release_plugins_dir(require_claude=bool(entries)).parent.parent
+        self._check_motor()
+        if self.hw_run_new_target is not None and str(release / "bin/hw-run") != self.hw_run_new_target:
+            raise StepFail("ссылка hw-run изменена другим процессом после обновления")
+        stable_link = release.parent / "hw-run-current"
+        new_path = str(stable_link / "tools" / "claude-plugins")
+        links = (self.planned_native_links if release == self.planned_hw_run_release
+                 else self._native_links(profiles, release))
+        if profiles and not links:
+            self.status("SKIP", "plugins", f"{', '.join(profiles)}: релиз до появления нативных плагинов")
+        if not entries and not links:
+            return
+        link_jobs = []
+        role_jobs = []
+        for link, rel in links:
+            if rel in CODEX_ROLES:
+                job = self._plan_role(link, rel, release, stable_link)
+                if job is not None:
+                    role_jobs.append(job)
+                continue
+            target = str(stable_link / rel)
+            old = os.readlink(link) if link.is_symlink() else ""
+            if os.path.lexists(link) and not link.is_symlink():
+                raise StepFail(f"на месте {link} стоит не симлинк")
+            if old and old != target:
+                absolute = Path(os.path.abspath(link.parent / old))
+                checkout = Path(os.path.abspath(self.repo / rel))
+                prefix = absolute
+                for _ in rel.parts:
+                    prefix = prefix.parent
+                if absolute != checkout and not (absolute == prefix / rel and
+                        prefix.parent == stable_link.parent and
+                        (prefix == stable_link or prefix.name.startswith("hw-run-release-")) and
+                        not prefix.is_symlink() and prefix.is_dir()):
+                    raise StepFail(f"чужая ссылка {link}: {old}")
+            if old != target:
+                link_jobs.append((link, old, target))
+        if self.apply:
+            # Права родителя — до любых изменений шага: и при замене ссылки,
+            # и при миграции JSON (когда замена ссылки не нужна), и при
+            # пропущенном шаге hw-run.
+            _make_safe_dir(stable_link.parent)
+        if stable_link.is_symlink():
+            old_target = os.readlink(stable_link)
+            if not self._own_stable_target(stable_link, old_target):
+                raise StepFail(f"{stable_link} ведёт на {old_target}, а не на папку "
+                               f"hw-run-release-* рядом: чужая ссылка, менять её "
+                               f"не буду; разберись руками")
+            link_needs_switch = old_target != str(release)
+        elif os.path.lexists(stable_link):
+            raise StepFail(f"на месте {stable_link} стоит не симлинк, "
+                           f"молча заменять и удалять не буду; разберись руками")
+        else:
+            old_target = ""
+            link_needs_switch = True
+        for path, keys, old_path, data, raw, indent, newline, mode in entries:
+            location = data["hw-run-tools"].get("installLocation", new_path) if keys[0] == "hw-run-tools" else new_path
+            if old_path == new_path and location == new_path:
+                continue
+            fields = [(keys, [old_path], [new_path])]
+            if keys[0] == "hw-run-tools":
+                node = data["hw-run-tools"]
+                fields.append((("hw-run-tools", "installLocation"),
+                               [node["installLocation"]] if "installLocation" in node else [], [new_path]))
+            self._patch_json(data, fields)
+            # Кодируем до любых изменений: ошибка кодирования (например, непарный
+            # суррогат в постороннем поле) — отказ шага, а не полупримененная миграция.
+            try:
+                encoded = (json.dumps(data, ensure_ascii=False, indent=indent)
+                           + ("\n" if newline else "")).encode("utf-8")
+            except (ValueError, UnicodeError) as exc:
+                raise StepFail(f"не могу записать {path.name}: {exc}") from exc
+            jobs.append((path, old_path, encoded, raw, mode, fields))
+        has_codex_payload = any(rel == CODEX_PAYLOAD for _, rel in links)
+        codex_cli = (shutil.which("codex") if has_codex_payload and
+                     os.environ.get("HW_UPDATE_SKIP_CODEX_CLI") != "1" else None)
+        plan = "; ".join(f"{path.name}: {old} -> {new_path}" for path, old, *_rest in jobs)
+        for link, _old, target in link_jobs:
+            plan += f"; {link} -> {target}"
+        for path, *_ in role_jobs:
+            plan += f"; опубликовать обычный файл роли Codex {path}"
+        if link_needs_switch:
+            link_plan = (f"переставить ссылку {stable_link} -> {release}" if old_target
+                         else f"создать ссылку {stable_link} -> {release}")
+            plan = f"{plan}; {link_plan}" if plan else link_plan
+        if codex_cli:
+            plan += "; проверить и подготовить локальный плагин Codex"
+        elif has_codex_payload:
+            self.status("SKIP", "plugins", "нативный Codex CLI отключён или не найден; только ссылки и файлы ролей")
+        if not self.apply and (jobs or link_needs_switch or link_jobs or role_jobs or codex_cli):
+            self.planned("plugins", plan)
+            return
+        workspace = None
+        codex_job = None
+        if codex_cli:
+            codex_config = profiles["Codex"]
+            _safe_dir(codex_config)
+            workspace = Path(tempfile.mkdtemp(prefix=".hw-update-release-", dir=codex_config))
+            try:
+                codex_job = self._prepare_codex(codex_cli, codex_config, release / CODEX_PAYLOAD,
+                                                stable_link / CODEX_PAYLOAD, workspace)
+            finally:
+                if codex_job is None:
+                    shutil.rmtree(workspace)
+                    workspace = None
+        if not jobs and not link_needs_switch and not link_jobs and not role_jobs and not codex_job:
+            self.status("SKIP", "plugins",
+                        f"маркетплейс hw-run-tools уже указывает на постоянный путь: {new_path}")
+            return
+        journal = {"stable": (str(stable_link), old_target, str(release)), "stable_started": False,
+                   "links": [], "roles": [], "json": [], "dirs": [], "motor": None, "codex": codex_job}
+        json_entries = []
+        if self.hw_run_rollback is not None:
+            old, motor = self.hw_run_rollback
+            journal["motor"] = (str(motor), old, str(release / "bin/hw-run"))
+        try:
+            self._check_motor()
+            if jobs:
+                backups = claude / "backups"
+                _make_safe_dir(backups)
+                backup = Path(tempfile.mkdtemp(prefix="hw-update-plugins-", dir=backups))
+                for path, _old, encoded, raw, mode, fields in jobs:
+                    copy = backup / path.name
+                    self._atomic_write(copy, raw, mode)
+                    json_entries.append((str(path), str(copy), hashlib.sha256(encoded).hexdigest(), fields))
+            receipt = self._release_receipt(journal, workspace)
+        except BaseException:
+            if workspace is not None:
+                shutil.rmtree(workspace)
+            raise
+        writing_json = False
+        try:
+            self._check_motor()
+            if link_needs_switch:
+                journal["stable_started"] = True
+                self._save_journal(receipt, journal)
+                self._switch_stable_link(stable_link, str(release), old_target, require_claude=bool(entries))
+            for link, old, target in link_jobs:
+                self._plugin_parent(link.parent, receipt, journal)
+                if self._link_value(link) != old:
+                    raise StepFail(f"{link}: ссылка изменена до записи")
+                journal["links"].append((str(link), old, target))
+                self._save_journal(receipt, journal)
+                self._switch_plugin_link(link, old, target)
+            for path, before, previous, raw in role_jobs:
+                self._publish_role(path, before, previous, raw, receipt, journal)
+            if codex_job:
+                self._apply_codex(codex_job, receipt, journal)
+            if jobs:
+                print(f"откат: копии старых файлов в {backup}")
+                writing_json = True
+                for (path, old, encoded, raw, mode, _fields), entry in zip(jobs, json_entries, strict=True):
+                    if self._read_json_file(path, claude_state=True) != (raw, mode):
+                        raise StepFail(f"{path}: файл изменился до записи")
+                    journal["json"].append(entry)
+                    self._save_journal(receipt, journal)
+                    self._atomic_write(path, encoded, mode)
+                    print(f"plugins: {path.name}: {old} -> {new_path}")
+                print("напоминание: в открытых сессиях Claude выполни /reload-plugins; "
+                      "новые типы субагентов подхватятся после перезапуска сессии")
+            self.status("OK", "plugins", f"маркетплейс hw-run-tools указывает на релиз: {plan}")
+        except BaseException as exc:
+            self.release_receipt = receipt
+            try:
+                self._restore_release(journal)
+                self._clear_motor_update()
+                shutil.rmtree(receipt.parent)
+                self.release_receipt = None
+            except (StepFail, OSError) as restore_exc:
+                raise StepFail(f"ошибки отката: {restore_exc}; исходная ошибка: {exc}") from exc
+            if writing_json and not isinstance(exc, BrokenPipeError):
+                raise StepFail(f"запись прервана, восстановлена из копий {backup}: {exc}") from exc
+            raise
+        self.release_receipt = receipt
+        if journal["stable_started"]:
+            record_release_event("install", str(release))
+
+    @staticmethod
+    def _codex_command(cli: str, stage: Path, *args: str) -> dict:
+        # Never pass live credentials, environment overrides or the caller's workspace.
+        try:
+            result = subprocess.run([cli, *args, "--json"], cwd=stage,
+                                    env={"HOME": str(stage), "CODEX_HOME": str(stage / ".codex"),
+                                         "PATH": os.environ.get("PATH", os.defpath)},
+                                    capture_output=True, timeout=30)
+            if result.returncode:
+                raise StepFail(f"Codex {' '.join(args[:3])}: код {result.returncode}")
+            value = json.loads(result.stdout)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            raise StepFail(f"Codex {' '.join(args[:3])}: не удалось получить JSON") from exc
+        if not isinstance(value, dict):
+            raise StepFail("Codex: ожидался JSON-объект")
+        return value
+
+    @staticmethod
+    def _codex_toml(raw: bytes) -> dict:
+        try:
+            return tomllib.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeError) as exc:
+            raise StepFail("Codex: нераспознанный config.toml, не меняю") from exc
+
+    @staticmethod
+    def _codex_table(data: dict, table: str) -> dict:
+        entries = data.get(table, {})
+        if not isinstance(entries, dict):
+            raise StepFail(f"Codex: нераспознанная таблица {table}")
+        return entries
+
+    @staticmethod
+    def _cache_hash(path: Path) -> str | None:
+        if not os.path.lexists(path):
+            return None
+        _safe_dir(path)
+        digest = hashlib.sha256()
+
+        def visit(entry: Path) -> None:
+            info = entry.lstat()
+            digest.update(os.fsencode(entry.relative_to(path)) + b"\0" + str(info.st_mode).encode() + b"\0")
+            if info.st_uid != os.getuid() or info.st_mode & 0o022:
+                raise StepFail(f"Codex: небезопасный файл в кэше: {entry}")
+            if stat.S_ISDIR(info.st_mode):
+                for child in sorted(entry.iterdir()):
+                    visit(child)
+                return
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise StepFail(f"Codex: не обычный файл в кэше: {entry}")
+            with os.fdopen(os.open(entry, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+                opened = os.fstat(stream.fileno())
+                if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                    raise StepFail(f"Codex: файл кэша изменён: {entry}")
+                digest.update(hashlib.file_digest(stream, "sha256").digest())
+
+        visit(path)
+        return digest.hexdigest()
+
+    @staticmethod
+    def _own_codex_market(entry: object, source: str) -> bool:
+        return isinstance(entry, dict) and entry.get("source_type") == "local" and entry.get("source") == source
+
+    def _prepare_codex(self, cli: str, root: Path, source: Path, stable: Path, workspace: Path) -> dict | None:
+        config = root / "config.toml"
+        current = self._read_json_file(config)
+        raw, mode = current or (b"", 0o600)
+        data = self._codex_toml(raw)
+        markets = self._codex_table(data, "marketplaces")
+        plugins = self._codex_table(data, "plugins")
+        cache = root / CODEX_CACHE
+        market = markets.get(MARKET)
+        if MARKET in markets and not self._own_codex_market(market, str(stable)):
+            raise StepFail(f"Codex: чужой маркетплейс {MARKET}, не меняю")
+        if market is None and (CODEX_PLUGIN in plugins or os.path.lexists(cache)):
+            raise StepFail("Codex: настройки или кэш hw-run без нашего маркетплейса, не меняю")
+        if CODEX_PLUGIN in plugins and (not isinstance(plugins[CODEX_PLUGIN], dict) or
+                                        type(plugins[CODEX_PLUGIN].get("enabled", True)) is not bool):
+            raise StepFail("Codex: нераспознанные настройки hw-run, не меняю")
+        before = self._cache_hash(cache)
+        self._cache_hash(source)  # require a local payload without links or writable-by-others files
+        version = self._codex_manifest(source / "hw-run")
+        trusted_cli = Path(cli).resolve(strict=True)
+        _safe_dir(trusted_cli.parent)
+        info = trusted_cli.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.getuid()) or info.st_mode & 0o022:
+            raise StepFail("Codex: небезопасный исполняемый файл")
+        stage = workspace / "staging"
+        (stage / ".codex").mkdir(parents=True, mode=0o700)
+        native = str(trusted_cli)
+        self._codex_command(native, stage, "plugin", "marketplace", "add", str(source))
+        listed = self._codex_command(native, stage, "plugin", "marketplace", "list").get("marketplaces")
+        origin = {"sourceType": "local", "source": str(source)}
+        if (not isinstance(listed, list) or len(listed) != 1 or not isinstance(listed[0], dict) or
+                listed[0].get("name") != MARKET or listed[0].get("root") != str(source) or
+                listed[0].get("marketplaceSource") != origin):
+            raise StepFail("Codex: не подтверждён локальный источник hw-run-tools")
+        self._codex_command(native, stage, "plugin", "add", CODEX_PLUGIN)
+        listed = self._codex_command(native, stage, "plugin", "list", "--marketplace", MARKET)
+        installed = listed.get("installed")
+        expected = {"pluginId": CODEX_PLUGIN, "marketplaceName": MARKET, "name": "hw-run", "version": version,
+                    "installed": True, "enabled": True, "marketplaceSource": origin,
+                    "source": {"source": "local", "path": str(source / "hw-run")}}
+        if (not isinstance(installed, list) or len(installed) != 1 or not isinstance(installed[0], dict) or
+                not isinstance(listed.get("available"), list) or
+                any(type(installed[0].get(key)) is not type(value) or installed[0][key] != value
+                    for key, value in expected.items())):
+            raise StepFail("Codex: не подтверждён установленный плагин hw-run")
+        staged_home = stage / ".codex"
+        staged_cache = staged_home / CODEX_CACHE
+        after = self._cache_hash(staged_cache)
+        if after is None or self._codex_manifest(staged_cache / version) != version:
+            raise StepFail("Codex: не подтверждён кэш hw-run")
+        staged_config = self._read_json_file(staged_home / "config.toml")
+        native_data = self._codex_toml(staged_config[0]) if staged_config else {}
+        native_markets = self._codex_table(native_data, "marketplaces")
+        local = self._codex_table(native_markets, MARKET)
+        if (set(native_data) != {"marketplaces", "plugins"} or set(native_markets) != {MARKET}
+                or set(local) - {"source_type", "source", "last_updated"}
+                or local.get("source_type") != "local" or local.get("source") != str(source)
+                or native_data["plugins"] != {CODEX_PLUGIN: {"enabled": True}}):
+            raise StepFail("Codex: нераспознанный формат записи нативного CLI")
+        # Only the two documented tables move to the real config. Never copy a config.toml preimage to disk.
+        blocks = []
+        if market is None:
+            blocks.append(("marketplaces", MARKET, f'\n[marketplaces.{MARKET}]\nsource_type = "local"\n'
+                           f'source = {json.dumps(str(stable), ensure_ascii=False)}\n'))
+        if CODEX_PLUGIN not in plugins:
+            blocks.append(("plugins", CODEX_PLUGIN, f'\n[plugins."{CODEX_PLUGIN}"]\nenabled = true\n'))
+        if blocks:
+            self._patch_codex_toml(raw, blocks, undo=False)
+        if before == after and not blocks:
+            return None
+        stage_info = stage.lstat()
+        return {"config": str(config), "config_hash": hashlib.sha256(raw).hexdigest(), "mode": mode,
+                "stage_id": (stage_info.st_dev, stage_info.st_ino),
+                "config_existed": current is not None, "blocks": blocks, "cache": str(cache),
+                "source": str(stable), "market_existed": market is not None,
+                "before": before, "after": after, "staged": str(staged_cache),
+                "cache_started": False, "cache_published": False, "config_started": False,
+                "saved": str(workspace / "previous-cache"), "discard": str(workspace / "rolled-back-cache")}
+
+    def _codex_manifest(self, plugin: Path) -> str:
+        path = plugin / ".codex-plugin/plugin.json"
+        read = self._read_json_file(path)
+        data = self._parse_settings(read[0], path)[0] if read else {}
+        version = data.get("version")
+        if (data.get("name") != "hw-run" or not isinstance(version, str) or
+                not re.fullmatch(r"[0-9][0-9A-Za-z.+-]*", version)):
+            raise StepFail("Codex: нераспознанный манифест hw-run")
+        return version
+
+    def _patch_codex_toml(self, raw: bytes, blocks: list, *, undo: bool) -> bytes:
+        expected = self._codex_toml(raw)
+        if undo and any(table == "marketplaces" for table, _, _ in blocks):
+            others = self._codex_table(expected, "plugins").keys() - {CODEX_PLUGIN}
+            if any(key.endswith(f"@{MARKET}") for key in others):
+                raise StepFail("Codex: другой плагин использует маркетплейс hw-run-tools")
+        for table, key, block in blocks:
+            value = self._codex_toml(block.encode())[table][key]
+            current = self._codex_table(expected, table)
+            if undo:
+                if key not in current:
+                    continue  # never published or already restored
+                needle = block.encode()
+                if current[key] != value or raw.count(needle) != 1:
+                    raise StepFail(f"Codex: запись {key} изменена другим процессом")
+                del current[key]
+                raw = raw.replace(needle, b"", 1)
+            else:
+                if key in current:
+                    raise StepFail(f"Codex: запись {key} уже существует")
+                expected.setdefault(table, {})[key] = value
+                raw += block.encode()
+        actual = self._codex_toml(raw)
+        for table in ("marketplaces", "plugins"):
+            if not expected.get(table):
+                expected.pop(table, None)
+                if not actual.get(table):
+                    actual.pop(table, None)
+        if actual != expected:
+            raise StepFail("Codex: изменение затронуло бы посторонние настройки")
+        return raw
+
+    def _apply_codex(self, job: dict, receipt: Path, journal: dict) -> None:
+        config, cache, staged, saved = (Path(job[key]) for key in ("config", "cache", "staged", "saved"))
+        current = self._read_json_file(config)
+        raw, mode = current or (b"", 0o600)
+        if ((current is not None, hashlib.sha256(raw).hexdigest(), mode) !=
+                (job["config_existed"], job["config_hash"], job["mode"])):
+            raise StepFail("Codex: config.toml изменён до установки")
+        if job["before"] != job["after"]:
+            self._plugin_parent(cache.parent, receipt, journal)
+            if cache.parent.stat().st_dev != staged.stat().st_dev:
+                raise StepFail("Codex: кэш и квитанция должны быть на одной файловой системе")
+            if self._cache_hash(cache) != job["before"] or self._cache_hash(staged) != job["after"]:
+                raise StepFail("Codex: кэш изменился до установки")
+            job["cache_started"] = True
+            self._save_journal(receipt, journal)
+            if job["before"] is not None:
+                os.rename(cache, saved)
+            os.rename(staged, cache)
+            job["cache_published"] = True
+            self._save_journal(receipt, journal)
+        if job["blocks"]:
+            encoded = self._patch_codex_toml(raw, job["blocks"], undo=False)
+            if self._read_json_file(config) != current:
+                raise StepFail("Codex: config.toml изменён до записи")
+            job["config_started"] = True
+            self._save_journal(receipt, journal)
+            self._atomic_write(config, encoded, mode)
+        shutil.rmtree(receipt.parent / "staging")
+
+    def _undo_codex(self, job: dict) -> None:
+        config, cache, saved, discard = (Path(job[key]) for key in ("config", "cache", "saved", "discard"))
+        before, after = job["before"], job["after"]
+        current = self._cache_hash(cache) if job["cache_started"] else before
+        if current != before:
+            interrupted = current is None and (not job["cache_published"] or self._cache_hash(discard) == after)
+            if (current != after and not interrupted) or self._cache_hash(saved) != before:
+                raise StepFail("Codex: кэш изменён другим процессом или нет исходной копии")
+        if job["config_started"] or current != before:
+            read = self._read_json_file(config)
+            markets = self._codex_table(self._codex_toml(read[0] if read else b""), "marketplaces")
+            if (MARKET in markets or job["market_existed"]) and not self._own_codex_market(markets.get(MARKET), job["source"]):
+                raise StepFail("Codex: источник hw-run-tools изменён другим процессом")
+            if job["config_started"] and read is not None:
+                raw, mode = read
+                restored = self._patch_codex_toml(raw, job["blocks"], undo=True)
+                if restored != raw:
+                    if self._read_json_file(config) != read:
+                        raise StepFail("Codex: config.toml изменён перед откатом")
+                    if not restored and not job["config_existed"]:
+                        config.unlink()
+                    else:
+                        self._atomic_write(config, restored, mode)
+        if current != before:
+            _safe_dir(cache.parent)
+            if self._cache_hash(cache) != current:
+                raise StepFail("Codex: кэш изменился перед откатом")
+            if current is not None:
+                os.rename(cache, discard)
+            if before is not None:
+                os.rename(saved, cache)
+
+    @staticmethod
+    def _patch_json(data: dict, fields: list) -> bool:
+        """Change only owned fields. Check all of them before changing any."""
+        updates = []
+        for keys, before, after in fields:
+            node = data
+            for key in keys[:-1]:
+                node = node.get(key) if isinstance(node, dict) else None
+            name = keys[-1]
+            if not isinstance(node, dict):
+                raise StepFail("изменена запись hw-run-tools")
+            value = [node[name]] if name in node else []
+            if value == after:
+                continue
+            if value != before:
+                raise StepFail("изменена запись hw-run-tools")
+            updates.append((node, name, after))
+        for node, name, value in updates:
+            if value:
+                node[name] = value[0]
+            else:
+                del node[name]
+        return bool(updates)
+
+    def _release_receipt(self, journal: dict, workspace: Path | None) -> Path:
+        if workspace is None:
+            state = Path(os.path.abspath(os.environ.get("XDG_STATE_HOME") or
+                         Path(os.environ["HOME"]) / ".local/state")) / "hw-update"
+            _make_safe_dir(state)
+            workspace = Path(tempfile.mkdtemp(prefix="release-", dir=state))
+        receipt = workspace / "rollback.json"
+        self._save_journal(receipt, journal)
+        return receipt
+
+    def _save_journal(self, receipt: Path, journal: dict) -> None:
+        self._atomic_write(receipt, json.dumps(journal).encode(), 0o600)
+
+    def _plugin_parent(self, directory: Path, receipt: Path, journal: dict) -> None:
+        if not os.path.lexists(directory):
+            self._plugin_parent(directory.parent, receipt, journal)
+            try:
+                directory.mkdir(mode=0o700)
+            except FileExistsError:
+                pass
+            else:
+                info = directory.lstat()
+                journal["dirs"].append((str(directory), info.st_dev, info.st_ino))
+                self._save_journal(receipt, journal)
+        _safe_dir(directory)
+
+    @staticmethod
+    def _link_value(link: Path) -> str | None:
+        return os.readlink(link) if link.is_symlink() else None if os.path.lexists(link) else ""
+
+    def _undo_link(self, entry: tuple) -> None:
+        name, old, new = entry
+        link = Path(name)
+        if self._link_value(link) == old:
+            return  # already restored, or publication never happened
+        _safe_dir(link.parent)
+        note = self._restore_stable_link(link, old, new)
+        if not note:
+            raise StepFail(f"{link}: ссылка изменена другим процессом")
+        with contextlib.suppress(OSError):
+            print(note)
+
+    def _publish_role(self, path: Path, before: dict | None, previous: bytes | None,
+                      raw: bytes, receipt: Path, journal: dict) -> None:
+        self._plugin_parent(path.parent, receipt, journal)
+        backup = None
+        if previous is not None:
+            backup = receipt.parent / f"previous-{path.name}"
+            self._atomic_write(backup, previous, 0o600)
+        with self._staged_file(path, raw, 0o600) as staged:
+            after, staged_bytes = self._role_value(staged)
+            if staged_bytes != raw:
+                raise StepFail(f"Codex: файл роли изменён при подготовке: {path}")
+            journal["roles"].append((str(path), before, str(backup) if backup else None, after, str(staged)))
+            self._save_journal(receipt, journal)
+            if self._role_value(path)[0] != before:
+                raise StepFail(f"Codex: роль изменена до записи: {path}")
+            if before is None:
+                os.link(staged, path)  # unlike replace, cannot overwrite a concurrent first install
+            else:
+                os.replace(staged, path)
+        if self._role_value(path)[0] != after:
+            raise StepFail(f"Codex: файл роли изменён после записи: {path}")
+
+    def _undo_role(self, entry: tuple) -> None:
+        name, before, backup, after, staged = entry
+        path = Path(name)
+        staged = Path(staged)
+        # A first install can be interrupted between the no-clobber link and temp cleanup.
+        with contextlib.suppress(FileNotFoundError):
+            _safe_dir(path.parent)
+            info = staged.lstat()
+            if [info.st_dev, info.st_ino] == after["id"]:
+                staged.unlink()
+        current, _ = self._role_value(path)
+        # A previous rollback may have restored the bytes or link with a new inode.
+        def without_id(value):
+            return {key: field for key, field in value.items() if key != "id"} if value is not None else None
+
+        if without_id(current) == without_id(before):
+            return
+        if current != after:
+            raise StepFail(f"Codex: роль изменена другим процессом: {path}")
+        if before is None:
+            path.unlink()
+        elif "link" in before:
+            tmp = path.parent / f".hw-update-role-{secrets.token_hex(8)}"
+            tmp.symlink_to(before["link"])
+            try:
+                if self._role_value(path)[0] != after:
+                    raise StepFail(f"Codex: роль изменена перед откатом: {path}")
+                os.replace(tmp, path)
+            finally:
+                tmp.unlink(missing_ok=True)
+        else:
+            read = self._read_json_file(Path(backup))
+            if read is None or hashlib.sha256(read[0]).hexdigest() != before["sha256"]:
+                raise StepFail(f"Codex: копия не совпадает с исходным файлом роли: {path}")
+            with self._staged_file(path, read[0], before["mode"]) as staged:
+                if self._role_value(path)[0] != after:
+                    raise StepFail(f"Codex: роль изменена перед откатом: {path}")
+                os.replace(staged, path)
+
+    def _undo_json(self, entry: tuple) -> None:
+        path, copy, digest, fields = entry
+        path = Path(path)
+        _safe_dir(path.parent)
+        current = self._read_json_file(path, claude_state=True)
+        if current is None:
+            raise StepFail(f"{path}: файл удалён другим процессом")
+        raw, mode = current
+        data, indent, newline = self._parse_settings(raw, path)
+        if not self._patch_json(data, [(keys, after, before) for keys, before, after in fields]):
+            return
+        if hashlib.sha256(raw).hexdigest() == digest:
+            backup = Path(copy)
+            _safe_dir(backup.parent)
+            restored = self._read_json_file(backup, claude_state=True)
+            if restored is None or self._parse_settings(restored[0], backup)[0] != data:
+                raise StepFail(f"{path}: копия не совпадает с исходными настройками")
+            encoded = restored[0]
+        else:
+            encoded = (json.dumps(data, ensure_ascii=True, indent=indent) + ("\n" if newline else "")).encode()
+        if self._read_json_file(path, claude_state=True) != current:
+            raise StepFail(f"{path}: файл изменился перед откатом")
+        self._atomic_write(path, encoded, mode)
+
+    def _check_motor(self) -> None:
+        if self.hw_run_new_target is not None:
+            _, motor = self.hw_run_rollback
+            if self._link_value(motor) != self.hw_run_new_target:
+                raise StepFail(f"{motor}: ссылка изменена другим процессом после обновления")
+
+    def _restore_release(self, journal: dict) -> None:
+        stable = journal["stable"]
+        motor = journal["motor"]
+        for anchor in (stable, motor):
+            if anchor and self._link_value(Path(anchor[0])) not in anchor[1:]:
+                raise StepFail(f"{anchor[0]}: ссылка изменена другим процессом")
+        errors = []
+        for method, entries in ((self._undo_json, journal["json"]),
+                                (self._undo_codex, [journal["codex"]] if journal["codex"] else []),
+                                (self._undo_role, journal.get("roles", [])),
+                                (self._undo_link, journal["links"])):
+            for entry in reversed(entries):
+                try:
+                    method(entry)
+                except (StepFail, OSError) as exc:
+                    errors.append(str(exc))
+        for name, device, inode in reversed(journal["dirs"]):
+            directory = Path(name)
+            with contextlib.suppress(OSError, StepFail):
+                _safe_dir(directory)
+                info = directory.lstat()
+                if (info.st_dev, info.st_ino) == (device, inode):
+                    directory.rmdir()  # only empty directories created by this run
+        if errors:
+            raise StepFail("; ".join(errors))
+        if journal["stable_started"]:
+            self._undo_link(stable)
+        if motor is not None:
+            self._undo_link(motor)
+
+    def rollback_release(self, receipt: Path) -> int:
+        try:
+            _safe_dir(receipt.parent)
+            info = receipt.parent.stat()
+            if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                raise StepFail("квитанция должна лежать в личном каталоге с правами 0700")
+            read = self._read_json_file(receipt)
+            if read is None or read[1] != 0o600 or receipt.stat().st_uid != os.getuid():
+                raise StepFail("нет квитанции отката с правами 0600")
+            journal = json.loads(read[0])
+            if not journal.get("restored"):
+                self._restore_release(journal)
+                stage_id = (journal["codex"] or {}).get("stage_id")
+                if stage_id:
+                    stage = receipt.parent / "staging"
+                    with contextlib.suppress(FileNotFoundError):
+                        info = stage.lstat()
+                        if (stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+                                and (info.st_dev, info.st_ino) == tuple(stage_id)):
+                            shutil.rmtree(stage)
+                self._save_journal(receipt, {"restored": True})
+                if journal.get("stable_started") and journal.get("stable"):
+                    # откат вернул прежний выпуск; правка одних настроек — не откат выпуска
+                    record_release_event("rollback", str(journal["stable"][2]))
+        except (StepFail, OSError, ValueError, KeyError, TypeError) as exc:
+            self.status("FAIL", "rollback", str(exc))
+            return 1
+        self.status("OK", "rollback", str(receipt))
+        return 0
+
+    def _switch_plugin_link(self, link: Path, old_target: str, target: str,
+                            prefix: str = ".hw-update-link-") -> None:
+        tmp = link.parent / f"{prefix}{secrets.token_hex(8)}"
+        created = False
+        try:
+            os.symlink(target, tmp)
+            created = True
+            current = os.readlink(link) if link.is_symlink() else ""
+            if current != old_target or (not current and os.path.lexists(link)):
+                raise StepFail(f"ссылка {link} изменилась, не заменяю")
+            os.replace(tmp, link)
+            created = False
+        finally:
+            if created:
+                with contextlib.suppress(FileNotFoundError):
+                    tmp.unlink()
+
+    def _switch_stable_link(self, link: Path, target: str, old_target: str, require_claude: bool = True) -> None:
+        """Проверить маркетплейс новой цели до атомарной замены ссылки."""
+        marketplace = Path(target) / "tools" / "claude-plugins" / ".claude-plugin" / "marketplace.json"
+        if require_claude and not marketplace.is_file():
+            raise StepFail(f"в новой цели {target} нет маркетплейса плагинов: {marketplace}")
+        self._switch_plugin_link(link, old_target, target, prefix=".hw-run-current-")
+
+    @staticmethod
+    def _own_stable_target(link: Path, target: str) -> bool:
+        """Своя ссылка hw-run-current — только симлинк на папку hw-run-release-*
+        в том же каталоге; иначе это чужая ссылка, и шаг её не меняет."""
+        resolved = Path(target)
+        if not resolved.is_absolute():
+            resolved = link.parent / resolved
+        return (resolved.parent == link.parent
+                and resolved.name.startswith("hw-run-release-")
+                and not resolved.is_symlink()  # соседняя ссылка с релизным именем — чужая
+                and resolved.is_dir())
+
+    def _restore_stable_link(self, link: Path, old_target: str, new_target: str) -> str:
+        """Вернуть ссылку на прежнее состояние после сбоя шага: тем же атомарным
+        способом (временная ссылка + os.replace). Трогаем только если на месте
+        ссылки всё ещё ссылка с нашей новой целью; чужой объект не трогаем.
+        Ссылки не было — удаляем созданную. Возвращает строку для вывода
+        (печатает вызывающий: обрыв вывода не мешает самому восстановлению)."""
+        if not link.is_symlink() or os.readlink(link) != new_target:
+            return ""  # замены не было или ссылку уже изменил кто-то другой
+        if not old_target:
+            link.unlink()
+            return f"откат: ссылка {link} удалена (ссылки не было)"
+        self._switch_plugin_link(link, new_target, old_target, prefix=".hw-update-rollback-link-")
+        return f"откат: ссылка {link} возвращена на прежнюю цель {old_target}"
+
+    @staticmethod
+    def _release_plugins_dir(require_claude: bool = True) -> Path:
+        """Папка плагинов текущего релиза: релиз определяет ссылка HW_RUN_LINK
+        (иначе ~/.local/bin/hw-run). Нет релиза или маркетплейса в нём — StepFail."""
+        link = Path(os.path.abspath(os.environ.get("HW_RUN_LINK")
+                                    or Path(os.environ["HOME"]) / ".local" / "bin" / "hw-run"))
+        release = None
+        if link.is_symlink():
+            target = link.resolve()
+            candidate = target.parent.parent if target.parent.name == "bin" else None
+            if candidate is not None and candidate.is_dir():
+                release = candidate
+        if release is None:
+            raise StepFail(f"нет релиза hw-run по ссылке {link}; "
+                           f"маркетплейс плагинов не обновлён")
+        marketplace = release / "tools" / "claude-plugins" / ".claude-plugin" / "marketplace.json"
+        if require_claude and not marketplace.is_file():
+            raise StepFail(f"в релизе нет маркетплейса плагинов: {marketplace}")
+        return release / "tools" / "claude-plugins"
+
+    @staticmethod
+    def _read_json_file(path: Path, *, release_file: bool = False,
+                        claude_state: bool = False) -> tuple[bytes, int] | None:
+        """Байты и права обычного файла, максимум 1 МиБ.
+        Симлинки и другие объекты не читаем. Нет файла — None.
+        Только для файлов состояния плагинов Claude (claude_state=True) и только
+        если это обычный файл владельца с записью группы и без записи остальных,
+        а его группа — личная первичная группа без членов: права сужаются на
+        уже открытом дескрипторе до чтения, остальные случаи прежний отказ."""
+        if not os.path.lexists(path):
+            return None
+        fd = None
+        try:
+            _safe_dir(path.parent)
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or (info.st_uid != os.getuid() and
+                                                  not (release_file and info.st_uid == 0)):
+                raise StepFail(f"не читаю {path}: нужен обычный файл владельца профиля или доверенного выпуска")
+            if info.st_nlink != 1:
+                raise StepFail(f"не читаю {path}: нужен отдельный обычный файл без жёстких ссылок")
+            tighten = (claude_state and not release_file and path.name in CLAUDE_PLUGIN_STATE
+                       and info.st_uid == os.getuid() and bool(info.st_mode & 0o020)
+                       and not info.st_mode & 0o002 and _private_primary_group(info))
+            if info.st_mode & 0o022 and not tighten:
+                raise StepFail(f"не читаю {path}: открыта запись для группы или остальных")
+            if tighten:
+                # Claude Code пишет файл состояния с umask запустившего процесса:
+                # сужаем права на открытом дескрипторе, chmod по пути не делаем.
+                old = stat.S_IMODE(info.st_mode)
+                os.fchmod(fd, old & ~0o022)
+                info = os.fstat(fd)
+                print(f"права {path} сужены: запись группы снята "
+                      f"({old:o} → {stat.S_IMODE(info.st_mode):o})")
+            with os.fdopen(fd, "rb") as stream:
+                fd = None  # файл закрыт через fdopen
+                raw = stream.read(1024 * 1024 + 1)
+        except OSError as exc:
+            detail = ("симлинк вместо обычного файла" if exc.errno == errno.ELOOP
+                      else exc.strerror or str(exc))
+            raise StepFail(f"не читаю {path}: {detail}") from exc
+        finally:
+            if fd is not None:
+                os.close(fd)
+        if len(raw) > 1024 * 1024:
+            raise StepFail(f"не читаю {path}: файл больше 1 МиБ")
+        return raw, info.st_mode & 0o777
+
+    @staticmethod
+    def _parse_settings(raw: bytes, path: Path) -> tuple[dict, str, bool]:
+        """JSON настроек, его отступ (сохраняем чужой) и признак перевода строки
+        в конце; битый файл не правим вслепую."""
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise StepFail(f"{path} не читается как JSON: не правлю вслепую") from exc
+        if not isinstance(data, dict):
+            raise StepFail(f"{path}: жду JSON-объект, а не {type(data).__name__}")
+        indent = "  "
+        for line in raw.decode("utf-8", errors="replace").splitlines()[1:]:
+            stripped = line.lstrip(" ")
+            if stripped and len(stripped) != len(line):
+                indent = line[: len(line) - len(stripped)]
+                break
+        return data, indent, raw.endswith(b"\n")
+
+    @staticmethod
+    def _entry_string(data: dict, *keys: str) -> str | None:
+        """Строка по цепочке ключей среди словарей; None — цепочки нет."""
+        node: object = data
+        for key in keys[:-1]:
+            if not isinstance(node, dict) or not isinstance(node.get(key), dict):
+                return None
+            node = node[key]
+        value = node.get(keys[-1]) if isinstance(node, dict) else None
+        return value if isinstance(value, str) and value else None
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _staged_file(path: Path, content: bytes, mode: int):
+        _safe_dir(path.parent)
+        fd, name = tempfile.mkstemp(prefix=".hw-update-", dir=str(path.parent))
+        staged = Path(name)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(content)
+                os.fchmod(stream.fileno(), mode)
+            yield staged
+        finally:
+            staged.unlink(missing_ok=True)
+
+    @staticmethod
+    def _atomic_write(path: Path, content: bytes, mode: int) -> None:
+        """Запись через временный файл в том же каталоге + os.replace."""
+        with Updater._staged_file(path, content, mode) as staged:
+            os.replace(staged, path)
+
+
+def _assert_live_checkout(repo: Path) -> bool:
+    home_value = os.environ.get("HOME")
+    if not home_value:
+        print("FAIL: hw-update запускается только из живого чекаута (нет HOME)")
+        return False
+    try:
+        live = agents_home.live_home(Path(os.path.abspath(home_value)))
+    except agents_home.LiveHomeError as error:
+        print("FAIL: hw-update запускается только из живого чекаута")
+        print(f"живая папка по отметке: не определена ({error})")
+        print(f"запущено из: {repo}")
+        print(f"исправление: если главная — {repo}: {repo}/bin/hw-home set {repo}")
+        return False
+    if live == repo.resolve():
+        return True
+    print("FAIL: hw-update запускается только из живого чекаута")
+    print(f"живая папка по отметке: {live}")
+    print(f"запущено из: {repo}")
+    print(f"исправление: запусти {live}/bin/hw-update; "
+          f"или, если главная — {repo}: {repo}/bin/hw-home set {repo}")
+    return False
+
+
+def main(argv: list[str] | None = None) -> int:
+    sys.dont_write_bytecode = True  # импорт orchestration не пишет __pycache__ в чекаут/релиз (issue 918)
+    for key in ("HOME", "AGENTS_HOME", "HW_RUN_LINK", "HW_RUN_RELEASES", "TRUTHSOURCE_LINK", "HW_UPDATE_BOOTSTRAP"):
+        if os.environ.get(key):
+            os.environ[key] = os.path.abspath(os.environ[key])
+    repo = Path(__file__).resolve().parents[1]
+    global agents_home
+    sys.path.insert(0, str(repo))
+    try:
+        from orchestration import agents_home  # noqa: PLC0415 — путь своего чекаута
+    except ImportError:
+        print("FAIL: hw-update запускается только из живого чекаута")
+        print(f"запущено из: {repo} (нет orchestration/agents_home.py — сторож не прочтёт отметку)")
+        return 2
+    if not _assert_live_checkout(repo):
+        return 2
+    parser = argparse.ArgumentParser(
+        prog="hw-update",
+        description="Обновить все общие глобальные решения из одного источника (SSOT — hollywool-agents).")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--dry-run", action="store_true", help="только план, ноль изменений")
+    modes.add_argument("--rollback-release", type=Path, metavar="КВИТАНЦИЯ", help="откатить выпуск по квитанции")
+    parser.add_argument("--skip", action="append", choices=STEPS, metavar="ШАГ",
+                        help="пропустить шаг (можно указывать несколько раз)")
+    args = parser.parse_args(argv)
+    updater = Updater(repo,
+                      apply_changes=not args.dry_run, skips=tuple(args.skip or ()))
+    if args.rollback_release is not None:
+        return updater.rollback_release(args.rollback_release.absolute())
+    return updater.run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

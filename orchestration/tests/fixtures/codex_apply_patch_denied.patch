@@ -1,0 +1,133 @@
+*** Begin Patch
+*** Update File: <workspaces>/Skills/w3b-stop-codex-pi/unlazy/test/hooks.test.mjs
+@@
+-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from "node:fs";
++import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, copyFileSync } from "node:fs";
+@@
+ test("install-hooks --sync copies source into ~/.claude/skills/unlazy", () => {
+@@
+   rmSync(fakeHome, { recursive: true, force: true });
+ });
++
++test("Codex install is idempotent and uninstall keeps foreign hooks", () => {
++  const home = sandbox();
++  const codexHome = join(home, "codex");
++  mkdirSync(codexHome);
++  const configPath = join(codexHome, "hooks.json");
++  const foreign = { hooks: { Stop: [{ hooks: [{ type: "command", command: "foreign-stop" }] }], SessionStart: [{ hooks: [{ type: "command", command: "foreign-start" }] }], } };
++  writeFileSync(configPath, JSON.stringify(foreign));
++  const env = { ...process.env, HOME: home, CODEX_HOME: codexHome };
++  for (let i = 0; i < 2; i++) {
++    const result = spawnSync("node", [join(SCRIPTS, "install-hooks.mjs"), "--codex"], { env, encoding: "utf8" });
++    assert.equal(result.status, 0, result.stderr);
++  }
++  const installed = JSON.parse(readFileSync(configPath, "utf8"));
++  assert.equal(installed.hooks.Stop.filter((entry) => entry.hooks.some((hook) => hook.command.includes("unlazy-stop-guard"))).length, 1);
++  assert.equal(installed.hooks.Stop.some((entry) => entry.hooks.some((hook) => hook.command === "foreign-stop")), true);
++  assert.deepEqual(installed.hooks.SessionStart, foreign.hooks.SessionStart);
++  assert.deepEqual(JSON.parse(readFileSync(`${configPath}.bak-unlazy`, "utf8")), foreign);
++  const removed = spawnSync("node", [join(SCRIPTS, "install-hooks.mjs"), "--codex", "--uninstall"], { env, encoding: "utf8" });
++  assert.equal(removed.status, 0, removed.stderr);
++  const after = JSON.parse(readFileSync(configPath, "utf8"));
++  assert.deepEqual(after.hooks.Stop, foreign.hooks.Stop);
++  assert.deepEqual(after.hooks.SessionStart, foreign.hooks.SessionStart);
++  rmSync(home, { recursive: true, force: true });
++});
++
++test("Pi install copies the extension and uninstall removes it", () => {
++  const home = sandbox();
++  const piAgentDir = join(home, "pi-agent");
++  const env = { ...process.env, HOME: home, PI_AGENT_DIR: piAgentDir };
++  const install = spawnSync("node", [join(SCRIPTS, "install-hooks.mjs"), "--pi"], { env, encoding: "utf8" });
++  assert.equal(install.status, 0, install.stderr);
++  const target = join(piAgentDir, "extensions", "unlazy-stop.ts");
++  assert.equal(readFileSync(target, "utf8"), readFileSync(join(SCRIPTS, "..", "pi", "unlazy-stop.ts"), "utf8"));
++  const remove = spawnSync("node", [join(SCRIPTS, "install-hooks.mjs"), "--pi", "--uninstall"], { env, encoding: "utf8" });
++  assert.equal(remove.status, 0, remove.stderr);
++  assert.equal(existsSync(target), false);
++  rmSync(home, { recursive: true, force: true });
++});
++
++function runPiExtension(home, cwd, settles) {
++  const temp = sandbox();
++  const source = readFileSync(join(SCRIPTS, "..", "pi", "unlazy-stop.ts"), "utf8")
++    .replace(/^import type \{ ExtensionAPI \} from .*;\n/m, "")
++    .replace("function unlazyStop(pi: ExtensionAPI)", "function unlazyStop(pi)");
++  const extension = join(temp, "unlazy-stop.mjs");
++  writeFileSync(extension, source);
++  const runner = join(temp, "run.mjs");
++  writeFileSync(runner, `import { pathToFileURL } from "node:url";
++const { default: activate } = await import(pathToFileURL(process.argv[2]));
++const events = new Map();
++const messages = [];
++const pi = { on: (name, callback) => events.set(name, callback), sendUserMessage: async (text, options) => messages.push({ text, options }) };
++activate(pi);
++for (let i = 0; i < Number(process.argv[4]); i++) await events.get("agent_settled")({}, { cwd: process.argv[3], isIdle: () => true });
++console.log(JSON.stringify(messages));
++`);
++  const env = { ...process.env, HOME: home };
++  const result = spawnSync("node", [runner, extension, cwd, String(settles)], { env, encoding: "utf8" });
++  rmSync(temp, { recursive: true, force: true });
++  assert.equal(result.status, 0, result.stderr);
++  return JSON.parse(result.stdout);
++}
++
++function installPiHook(home) {
++  const hook = join(home, ".pi", "agent", "skills", "unlazy", "scripts", "stop-hook.mjs");
++  mkdirSync(dirname(hook), { recursive: true });
++  copyFileSync(join(SCRIPTS, "stop-hook.mjs"), hook);
++}
++
++test("Pi extension sends the lane block reason as a follow-up", () => {
++  const home = sandbox();
++  const cwd = sandbox();
++  installPiHook(home);
++  makeLane(cwd);
++  const messages = runPiExtension(home, cwd, 1);
++  assert.equal(messages.length, 1);
++  assert.match(messages[0].text, /GATES_task_abc123\.md/);
++  assert.deepEqual(messages[0].options, { deliverAs: "followUp" });
++  rmSync(home, { recursive: true, force: true });
++  rmSync(cwd, { recursive: true, force: true });
++});
++
++test("Pi extension sends one final message after the block limit", () => {
++  const home = sandbox();
++  const cwd = sandbox();
++  installPiHook(home);
++  makeLane(cwd);
++  const messages = runPiExtension(home, cwd, 8);
++  assert.equal(messages.length, 6);
++  assert.equal(messages.slice(0, 5).every((message) => /GATES_task_abc123\.md/.test(message.text)), true);
++  assert.equal(messages[5].text, "unlazy: остановлено без результата");
++  assert.deepEqual(messages[5].options, { deliverAs: "followUp" });
++  rmSync(home, { recursive: true, force: true });
++  rmSync(cwd, { recursive: true, force: true });
++});
++
++test("Pi extension sends nothing when the workspace has no registered lane", () => {
++  const home = sandbox();
++  const cwd = sandbox();
++  installPiHook(home);
++  const messages = runPiExtension(home, cwd, 2);
++  assert.deepEqual(messages, []);
++  rmSync(home, { recursive: true, force: true });
++  rmSync(cwd, { recursive: true, force: true });
++});
++
++test("install-hooks without target exits 2 and creates no agent configuration", () => {
++  const home = sandbox();
++  const cwd = sandbox();
++  const codexHome = join(home, "codex");
++  const piAgentDir = join(home, "pi-agent");
++  const env = { ...process.env, HOME: home, CODEX_HOME: codexHome, PI_AGENT_DIR: piAgentDir };
++  const result = spawnSync("node", [join(SCRIPTS, "install-hooks.mjs")], { cwd, env, encoding: "utf8" });
++  assert.equal(result.status, 2);
++  assert.match(result.stderr, /Usage:/);
++  assert.equal(existsSync(join(codexHome, "hooks.json")), false);
++  assert.equal(existsSync(join(piAgentDir, "extensions", "unlazy-stop.ts")), false);
++  assert.equal(existsSync(join(cwd, ".agents", "hooks.json")), false);
++  rmSync(home, { recursive: true, force: true });
++  rmSync(cwd, { recursive: true, force: true });
++});
+*** End Patch

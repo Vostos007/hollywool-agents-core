@@ -3,7 +3,7 @@
 11 вердиктов. Источники — настоящие артефакты (главный чекаут — только чтение):
 
 - `evidenced/*.md` — 5 настоящих `VERDICT.md` от 21.09 из
-  `/var/lib/orca/Dev/hollywool-agents/.agent/artifacts/<task>/VERDICT.md`,
+  `/ws/demo-repo/.agent/artifacts/<task>/VERDICT.md`,
   дословные копии: `task_13dd0d85ddc5`, `task_5e7bcc42fc5f`,
   `task_9f8f1f607bf3`, `task_dd33af1a318b`, `task_e3b593dfd2c2`.
   Все — ПРИНЯТО с собственной секцией замера проверяющего.

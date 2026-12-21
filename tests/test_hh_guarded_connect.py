@@ -30,6 +30,18 @@ def offline_home(monkeypatch, tmp_path):
     short = tmp_path.parent / f"hh-{os.getpid()}"
     short.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("HOME", str(short))
+    # Keep work runtime/handoff roots inside the test home so main() never
+    # tries to publish into /opt or /example on hosts without those paths.
+    orig_load_routes = listener.load_routes
+
+    def _isolated_routes(path):
+        routes = orig_load_routes(path)
+        work = dict(routes.get("work") or {})
+        work["runtime_root"] = str(tmp_path / "work-runtime")
+        work["handoff_root"] = str(tmp_path / "work-handoff")
+        return {**routes, "work": work}
+
+    monkeypatch.setattr(listener, "load_routes", _isolated_routes)
     yield short
     import shutil
 

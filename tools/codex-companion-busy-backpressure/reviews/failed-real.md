@@ -37,7 +37,7 @@ Frozen state rechecked:
 - v2 runtime patch e7de9a1ef726986a491efcbb85dbd6e50ad4561a5297fc8075e63591ff57507e
 - broker a3e8df4f6e25f8042c0b2a77f84cff06aa149b09653f5b15b5a400359a53bb53
 - codex.mjs d1963d47c81799e7d28f63530bbe8d0bff0773906c299cf6edbe8a1d080225f8
-- published package repo clean at4472fb3c5a83025110dd5e25feec8b40b858a5ca
+- published package repo clean at0000000000000000000000000000000000000000
 - frozen Companion repo clean ata9f46fcfbcb4e5a33a073a7f4ae9fa015ff274cb
 
 Remaining blocker is incomplete real-v2 acceptance after an exhausted single-attempt authorization. No rerun was attempted. Further runtime evidence requires explicit renewed authorization after resolving the harness/isolation questions.

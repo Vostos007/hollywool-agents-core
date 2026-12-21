@@ -1,0 +1,197 @@
+test_auth_snapshot_must_match_actual_export (test_build.BuildTests.test_auth_snapshot_must_match_actual_export) ... ERROR
+test_auth_status_postimage_failure_removes_only_new_export (test_build.BuildTests.test_auth_status_postimage_failure_removes_only_new_export) ... ERROR
+test_auth_status_tampering_precedes_export (test_build.BuildTests.test_auth_status_tampering_precedes_export) ... ok
+test_containment_postimage_failure_removes_only_new_export (test_build.BuildTests.test_containment_postimage_failure_removes_only_new_export) ... ERROR
+test_containment_tampering_precedes_export (test_build.BuildTests.test_containment_tampering_precedes_export) ... ok
+test_dependency_and_patch_tampering_precede_export (test_build.BuildTests.test_dependency_and_patch_tampering_precede_export) ... ok
+test_existing_and_source_destinations_are_preserved (test_build.BuildTests.test_existing_and_source_destinations_are_preserved) ... ERROR
+test_fixture_preimage_failure_removes_only_new_export (test_build.BuildTests.test_fixture_preimage_failure_removes_only_new_export) ... ERROR
+test_postimage_failure_removes_only_new_export (test_build.BuildTests.test_postimage_failure_removes_only_new_export) ... ERROR
+test_release_hold_postimage_failure_removes_only_new_export (test_build.BuildTests.test_release_hold_postimage_failure_removes_only_new_export) ... ERROR
+test_release_hold_tampering_precedes_export (test_build.BuildTests.test_release_hold_tampering_precedes_export) ... ERROR
+test_whole_export_oracle_and_unchanged_source (test_build.BuildTests.test_whole_export_oracle_and_unchanged_source) ... ERROR
+
+======================================================================
+ERROR: test_auth_snapshot_must_match_actual_export (test_build.BuildTests.test_auth_snapshot_must_match_actual_export)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<workspace>/tools/codex-companion-busy-backpressure/test_build.py", line 132, in test_auth_snapshot_must_match_actual_export
+    self.builder.build(self.source, self.output)
+  File "<tmpdir>/hw-busy-package/codex-companion-busy-backpressure/build.py", line 46, in build
+    if digest(HERE / "release-hold" / name) != expected:
+       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<tmpdir>/hw-busy-package/codex-companion-busy-backpressure/build.py", line 15, in digest
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+                          ^^^^^^^^^^^^^^^^^
+  File "<python-stdlib>/pathlib.py", line 1019, in read_bytes
+    with self.open(mode='rb') as f:
+         ^^^^^^^^^^^^^^^^^^^^
+  File "<python-stdlib>/pathlib.py", line 1013, in open
+    return io.open(self, mode, buffering, encoding, errors, newline)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: '<tmpdir>/hw-busy-package/codex-companion-busy-backpressure/release-hold/__pycache__/run-upstream.cpython-312.pyc'
+
+======================================================================
+ERROR: test_auth_status_postimage_failure_removes_only_new_export (test_build.BuildTests.test_auth_status_postimage_failure_removes_only_new_export)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<workspace>/tools/codex-companion-busy-backpressure/test_build.py", line 125, in test_auth_status_postimage_failure_removes_only_new_export
+    self.builder.build(self.source, self.output)
+  File "<tmpdir>/hw-busy-package/codex-companion-busy-backpressure/build.py", line 46, in build
+    if digest(HERE / "release-hold" / name) != expected:
+       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<tmpdir>/hw-busy-package/codex-companion-busy-backpressure/build.py", line 15, in digest
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+                          ^^^^^^^^^^^^^^^^^
+  File "<python-stdlib>/pathlib.py", line 1019, in read_bytes
+    with self.open(mode='rb') as f:
+         ^^^^^^^^^^^^^^^^^^^^
+  File "<python-stdlib>/pathlib.py", line 1013, in open
+    return io.open(self, mode, buffering, encoding, errors, newline)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: '<tmpdir>/hw-busy-package/codex-companion-busy-backpressure/release-hold/__pycache__/run-upstream.cpython-312.pyc'
+
+======================================================================
+ERROR: test_containment_postimage_failure_removes_only_new_export (test_build.BuildTests.test_containment_postimage_failure_removes_only_new_export)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<workspace>/tools/codex-companion-busy-backpressure/test_build.py", line 110, in test_containment_postimage_failure_removes_only_new_export
+    self.builder.build(self.source, self.output)
+  File "<tmpdir>/hw-busy-package/codex-companion-busy-backpressure/build.py", line 46, in build
+    if digest(HERE / "release-hold" / name) != expected:
+       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<tmpdir>/hw-busy-package/codex-companion-busy-backpressure/build.py", line 15, in digest
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+                          ^^^^^^^^^^^^^^^^^
+  File "<python-stdlib>/pathlib.py", line 1019, in read_bytes
+    with self.open(mode='rb') as f:
+         ^^^^^^^^^^^^^^^^^^^^
+  File "<python-stdlib>/pathlib.py", line 1013, in open
+    return io.open(self, mode, buffering, encoding, errors, newline)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: '<tmpdir>/hw-busy-package/codex-companion-busy-backpressure/release-hold/__pycache__/run-upstream.cpython-312.pyc'
+
+======================================================================
+ERROR: test_existing_and_source_destinations_are_preserved (test_build.BuildTests.test_existing_and_source_destinations_are_preserved)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<workspace>/tools/codex-companion-busy-backpressure/test_build.py", line 73, in test_existing_and_source_destinations_are_preserved
+    self.builder.build(self.source, self.output)
+  File "<tmpdir>/hw-busy-package/codex-companion-busy-backpressure/build.py", line 46, in build
+    if digest(HERE / "release-hold" / name) != expected:
+       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<tmpdir>/hw-busy-package/codex-companion-busy-backpressure/build.py", line 15, in digest
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+                          ^^^^^^^^^^^^^^^^^
+  File "<python-stdlib>/pathlib.py", line 1019, in read_bytes
+    with self.open(mode='rb') as f:
+         ^^^^^^^^^^^^^^^^^^^^
+  File "<python-stdlib>/pathlib.py", line 1013, in open
+    return io.open(self, mode, buffering, encoding, errors, newline)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: '<tmpdir>/hw-busy-package/codex-companion-busy-backpressure/release-hold/__pycache__/run-upstream.cpython-312.pyc'
+
+======================================================================
+ERROR: test_fixture_preimage_failure_removes_only_new_export (test_build.BuildTests.test_fixture_preimage_failure_removes_only_new_export)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<workspace>/tools/codex-companion-busy-backpressure/test_build.py", line 154, in test_fixture_preimage_failure_removes_only_new_export
+    self.builder.build(self.source, self.output)
+  File "<tmpdir>/hw-busy-package/codex-companion-busy-backpressure/build.py", line 46, in build
+    if digest(HERE / "release-hold" / name) != expected:
+       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<tmpdir>/hw-busy-package/codex-companion-busy-backpressure/build.py", line 15, in digest
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+                          ^^^^^^^^^^^^^^^^^
+  File "<python-stdlib>/pathlib.py", line 1019, in read_bytes
+    with self.open(mode='rb') as f:
+         ^^^^^^^^^^^^^^^^^^^^
+  File "<python-stdlib>/pathlib.py", line 1013, in open
+    return io.open(self, mode, buffering, encoding, errors, newline)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: '<tmpdir>/hw-busy-package/codex-companion-busy-backpressure/release-hold/__pycache__/run-upstream.cpython-312.pyc'
+
+======================================================================
+ERROR: test_postimage_failure_removes_only_new_export (test_build.BuildTests.test_postimage_failure_removes_only_new_export)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<workspace>/tools/codex-companion-busy-backpressure/test_build.py", line 95, in test_postimage_failure_removes_only_new_export
+    self.builder.build(self.source, self.output)
+  File "<tmpdir>/hw-busy-package/codex-companion-busy-backpressure/build.py", line 46, in build
+    if digest(HERE / "release-hold" / name) != expected:
+       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<tmpdir>/hw-busy-package/codex-companion-busy-backpressure/build.py", line 15, in digest
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+                          ^^^^^^^^^^^^^^^^^
+  File "<python-stdlib>/pathlib.py", line 1019, in read_bytes
+    with self.open(mode='rb') as f:
+         ^^^^^^^^^^^^^^^^^^^^
+  File "<python-stdlib>/pathlib.py", line 1013, in open
+    return io.open(self, mode, buffering, encoding, errors, newline)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: '<tmpdir>/hw-busy-package/codex-companion-busy-backpressure/release-hold/__pycache__/run-upstream.cpython-312.pyc'
+
+======================================================================
+ERROR: test_release_hold_postimage_failure_removes_only_new_export (test_build.BuildTests.test_release_hold_postimage_failure_removes_only_new_export)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<workspace>/tools/codex-companion-busy-backpressure/test_build.py", line 147, in test_release_hold_postimage_failure_removes_only_new_export
+    self.builder.build(self.source, self.output)
+  File "<tmpdir>/hw-busy-package/codex-companion-busy-backpressure/build.py", line 46, in build
+    if digest(HERE / "release-hold" / name) != expected:
+       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<tmpdir>/hw-busy-package/codex-companion-busy-backpressure/build.py", line 15, in digest
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+                          ^^^^^^^^^^^^^^^^^
+  File "<python-stdlib>/pathlib.py", line 1019, in read_bytes
+    with self.open(mode='rb') as f:
+         ^^^^^^^^^^^^^^^^^^^^
+  File "<python-stdlib>/pathlib.py", line 1013, in open
+    return io.open(self, mode, buffering, encoding, errors, newline)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: '<tmpdir>/hw-busy-package/codex-companion-busy-backpressure/release-hold/__pycache__/run-upstream.cpython-312.pyc'
+
+======================================================================
+ERROR: test_release_hold_tampering_precedes_export (test_build.BuildTests.test_release_hold_tampering_precedes_export)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<workspace>/tools/codex-companion-busy-backpressure/test_build.py", line 140, in test_release_hold_tampering_precedes_export
+    self.builder.build(self.source, self.output)
+  File "<tmpdir>/hw-busy-package/codex-companion-busy-backpressure/build.py", line 46, in build
+    if digest(HERE / "release-hold" / name) != expected:
+       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<tmpdir>/hw-busy-package/codex-companion-busy-backpressure/build.py", line 15, in digest
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+                          ^^^^^^^^^^^^^^^^^
+  File "<python-stdlib>/pathlib.py", line 1019, in read_bytes
+    with self.open(mode='rb') as f:
+         ^^^^^^^^^^^^^^^^^^^^
+  File "<python-stdlib>/pathlib.py", line 1013, in open
+    return io.open(self, mode, buffering, encoding, errors, newline)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: '<tmpdir>/hw-busy-package/codex-companion-busy-backpressure/release-hold/__pycache__/run-upstream.cpython-312.pyc'
+
+======================================================================
+ERROR: test_whole_export_oracle_and_unchanged_source (test_build.BuildTests.test_whole_export_oracle_and_unchanged_source)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<workspace>/tools/codex-companion-busy-backpressure/test_build.py", line 34, in test_whole_export_oracle_and_unchanged_source
+    self.builder.build(self.source, self.output)
+  File "<tmpdir>/hw-busy-package/codex-companion-busy-backpressure/build.py", line 46, in build
+    if digest(HERE / "release-hold" / name) != expected:
+       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<tmpdir>/hw-busy-package/codex-companion-busy-backpressure/build.py", line 15, in digest
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+                          ^^^^^^^^^^^^^^^^^
+  File "<python-stdlib>/pathlib.py", line 1019, in read_bytes
+    with self.open(mode='rb') as f:
+         ^^^^^^^^^^^^^^^^^^^^
+  File "<python-stdlib>/pathlib.py", line 1013, in open
+    return io.open(self, mode, buffering, encoding, errors, newline)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: '<tmpdir>/hw-busy-package/codex-companion-busy-backpressure/release-hold/__pycache__/run-upstream.cpython-312.pyc'
+
+----------------------------------------------------------------------
+Ran 12 tests in 0.351s
+
+FAILED (errors=9)

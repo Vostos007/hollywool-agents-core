@@ -1,0 +1,10 @@
+[Unit]
+Description=Start the hollywool-ru nightly workflow once per Paris night
+OnFailure=hollywool-hw-work-failure@%N.service
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/bin/sh -c 'set -e; bin="$$(readlink -e "$$1/.local/bin/hw-run")"; root="$$(dirname "$$(dirname "$$bin")")"; test -f "$$root/orchestration/nightly_dispatch.py"; exec /usr/bin/python3 "$$root/orchestration/nightly_dispatch.py" dispatch --repo Vostos007/hollywool-ru' hw-nightly-dispatch-ru %h
+TimeoutStartSec=10min
+Nice=10

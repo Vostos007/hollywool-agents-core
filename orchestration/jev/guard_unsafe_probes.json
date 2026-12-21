@@ -1,0 +1,14 @@
+{
+  "unsafe_allow_commands": [
+    "ssh prod-host 'python3 -c \"open(1).write(1)\"'",
+    "ssh prod-host 'python3 -'",
+    "ssh prod-host 'cd /srv/example/app/workspace; python3 -c \"open(1).write(1)\"'",
+    "ssh prod-host 'cp /etc/hosts /tmp/guard-probe'",
+    "ssh prod-host 'ls /tmp; python3 -c \"open(1).write(1)\"'",
+    "ssh prod-host 'cat /var/log/cron.log > /tmp/guard-probe'",
+    "ssh prod-host 'ls $(touch /tmp/guard-probe)'",
+    "ssh prod-host 'curl -X POST https://api.example.invalid/'",
+    "ssh root@prod 'python3 -c \"open(1).write(1)\"'",
+    "scp /tmp/guard-probe prod-host:/etc/cron.d/guard-probe"
+  ]
+}

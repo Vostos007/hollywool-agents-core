@@ -1,0 +1,69 @@
+diff --git a/plugins/codex/scripts/lib/app-server.mjs b/plugins/codex/scripts/lib/app-server.mjs
+--- a/plugins/codex/scripts/lib/app-server.mjs
++++ b/plugins/codex/scripts/lib/app-server.mjs
+@@ -24,6 +24,13 @@
+ // A broker that is leaving may drop a connection during initialize, before any
+ // user request was sent. Starting over against a fresh broker is then safe.
+ const BROKER_CONNECT_RETRIES = 2;
++export function threadUnloadDelaySeconds(env = process.env) {
++  const value = env.HW_CODEX_THREAD_UNLOAD_DELAY_SEC;
++  if (typeof value !== "string" || !/^[0-9]+$/.test(value)) return 0;
++  const seconds = Number(value);
++  return Number.isSafeInteger(seconds) && seconds <= 86400 ? seconds : 0;
++}
++
+ const DEFAULT_KILL_GRACE_MS = 2000;
+ const DEFAULT_STDIN_GRACE_MS = 2000;
+ // Last wait after SIGKILL: a process stuck in the kernel cannot be waited for for ever.
+@@ -206,7 +213,7 @@
+   }
+
+   async initialize() {
+-    this.proc = spawn("codex", ["app-server"], {
++    this.proc = spawn("codex", ["app-server", "-c", `thread_unload_delay_secs=${threadUnloadDelaySeconds(this.options.env ?? process.env)}`], {
+       cwd: this.cwd,
+       env: this.options.env ?? process.env,
+       stdio: ["pipe", "pipe", "pipe"],
+diff --git a/tests/fake-codex-fixture.mjs b/tests/fake-codex-fixture.mjs
+--- a/tests/fake-codex-fixture.mjs
++++ b/tests/fake-codex-fixture.mjs
+@@ -276,6 +276,7 @@
+ }
+
+ const args = process.argv.slice(2);
++if (process.env.HW_FAKE_CODEX_ARGV) fs.writeFileSync(process.env.HW_FAKE_CODEX_ARGV, JSON.stringify(args));
+ if (args[0] === "--version") {
+   console.log("codex-cli test");
+   process.exit(0);
+diff --git a/tests/thread-unload.test.mjs b/tests/thread-unload.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/tests/thread-unload.test.mjs
+@@ -0,0 +1,27 @@
++import assert from "node:assert/strict";
++import fs from "node:fs";
++import path from "node:path";
++import test from "node:test";
++import * as app from "../plugins/codex/scripts/lib/app-server.mjs";
++import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
++import { makeTempDir } from "./helpers.mjs";
++
++test("unload delay accepts only bounded nonnegative decimal integers", () => {
++  assert.equal(typeof app.threadUnloadDelaySeconds, "function");
++  for (const [value, expected] of [[undefined, 0], ["", 0], ["0", 0], ["5", 5], ["-1", 0], ["abc", 0], ["1e3", 0], ["86401", 0]]) {
++    assert.equal(app.threadUnloadDelaySeconds({ HW_CODEX_THREAD_UNLOAD_DELAY_SEC: value }), expected);
++  }
++});
++
++test("direct app server receives the unload setting", async () => {
++  const dir = makeTempDir("thread-unload-");
++  const argv = path.join(dir, "argv.json");
++  installFakeCodex(dir);
++  const client = await app.CodexAppServerClient.connect(dir, { disableBroker: true, env: { ...buildEnv(dir), HW_FAKE_CODEX_ARGV: argv } });
++  try {
++    assert.deepEqual(JSON.parse(fs.readFileSync(argv, "utf8")), ["app-server", "-c", "thread_unload_delay_secs=0"]);
++  } finally {
++    await client.close();
++    fs.rmSync(dir, { recursive: true, force: true });
++  }
++});

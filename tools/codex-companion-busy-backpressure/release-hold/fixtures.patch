@@ -1,0 +1,372 @@
+--- a/tests/broker-endpoint.test.mjs
++++ b/tests/broker-endpoint.test.mjs
+@@ -1,4 +1,4 @@
+-import test from "node:test";
++import test from "./hw-release-hold/with-case-timeout.mjs";
+ import assert from "node:assert/strict";
+
+ import { createBrokerEndpoint, parseBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-endpoint.mjs";
+--- a/tests/broker-expansion.test.mjs
++++ b/tests/broker-expansion.test.mjs
+@@ -3,9 +3,10 @@
+ import net from "node:net";
+ import os from "node:os";
+ import path from "node:path";
+-import test from "node:test";
++import test from "./hw-release-hold/with-case-timeout.mjs";
+ import { spawn } from "node:child_process";
+ import { fileURLToPath } from "node:url";
++import { saveBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
+
+ const ROOT = fileURLToPath(new URL("..", import.meta.url));
+ const EVIDENCE = process.env.BUSY_EVIDENCE_DIR || path.join(ROOT, "evidence", "busy");
+@@ -112,6 +113,17 @@
+     assert.deepEqual(receipt.owned_live_after_cleanup, [], "owned fixture identities survived cleanup");
+   });
+   assert.equal(await waitFor(() => fs.existsSync(endpoint)), true, "broker never listened");
++  // This fixture started this exact broker. Record its identity before workers
++  // use explicit endpoints; an ambient socket path alone no longer authorizes reuse.
++  const previousData = process.env.CLAUDE_PLUGIN_DATA;
++  try {
++    process.env.CLAUDE_PLUGIN_DATA = env.CLAUDE_PLUGIN_DATA;
++    saveBrokerSession(cwd, { endpoint: "unix:" + endpoint, scriptPath: path.join(ROOT,
++      "plugins/codex/scripts/app-server-broker.mjs"), pid: broker.proc.pid });
++  } finally {
++    if (previousData === undefined) delete process.env.CLAUDE_PLUGIN_DATA;
++    else process.env.CLAUDE_PLUGIN_DATA = previousData;
++  }
+   return { dir, env, endpoint, readEvents, starts, run, release: () => fs.writeFileSync(release, "release"),
+     delayReads: (values) => fs.writeFileSync(readDelays, JSON.stringify(values)),
+     lease: async () => { const c = await rpc(endpoint); sockets.push(c.socket); return c; } };
+--- a/tests/broker-subscriptions.test.mjs
++++ b/tests/broker-subscriptions.test.mjs
+@@ -2,7 +2,7 @@
+ import fs from "node:fs";
+ import net from "node:net";
+ import path from "node:path";
+-import test from "node:test";
++import test from "./hw-release-hold/with-case-timeout.mjs";
+ import { spawn } from "node:child_process";
+ import { fileURLToPath } from "node:url";
+
+@@ -250,7 +250,7 @@
+   await waitForUnsubscribes(broker.statePath, [threadId]);
+ });
+
+-test("broker serializes a resume behind an in-flight unsubscribe", async (t) => {
++test("broker holds a resume until an in-flight unsubscribe is confirmed", async (t) => {
+   const broker = startBroker("unsubscribe-delayed");
+   t.after(() => broker.stop());
+   assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
+@@ -264,6 +264,9 @@
+   assert.equal(unsubscribeStarted, true, "unsubscribe request was not observed");
+
+   const secondClient = await connectClient(broker.socketPath);
++  await assert.rejects(secondClient.request("thread/resume", { threadId }), /resource release is unconfirmed/);
++  assert.deepEqual(readState(broker.statePath).requestOrder, []);
++  assert.equal(await waitFor(() => readState(broker.statePath).requestOrder.includes("unsubscribe:response")), true);
+   await secondClient.request("thread/resume", { threadId });
+   assert.deepEqual(readState(broker.statePath).requestOrder, ["unsubscribe:response", "thread/resume"]);
+   assert.deepEqual(readState(broker.statePath).subscriptions, [threadId]);
+@@ -273,7 +276,7 @@
+   assert.deepEqual(readState(broker.statePath).subscriptions, []);
+ });
+
+-test("broker cancels a retry when a client reacquires the thread", async (t) => {
++test("broker holds a reacquire until its failed release retry is acknowledged", async (t) => {
+   const broker = startBroker("unsubscribe-fails-once");
+   t.after(() => broker.stop());
+   assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
+@@ -287,6 +290,9 @@
+   assert.equal(firstAttemptObserved, true, "initial unsubscribe request was not observed");
+
+   const secondClient = await connectClient(broker.socketPath);
++  await assert.rejects(secondClient.request("thread/resume", { threadId }), /resource release is unconfirmed/);
++  assert.equal(await waitFor(() => readState(broker.statePath)?.unsubscribeRequests?.length === 2
++    && readState(broker.statePath)?.subscriptions?.length === 0), true);
+   await secondClient.request("thread/resume", { threadId });
+   await delay(3000);
+   assert.deepEqual(readState(broker.statePath).subscriptions, [threadId]);
+@@ -430,16 +436,18 @@
+   const firstThreadId = (
+     await firstClient.request("thread/start", { cwd: process.cwd(), ephemeral: true })
+   ).thread.id;
++  // Admit the unrelated owner's root before any cleanup debt. Its later turn
++  // is existing work and must survive the first client's delayed child release.
++  const secondClient = await connectClient(broker.socketPath);
++  const secondThreadId = (
++    await secondClient.request("thread/start", { cwd: process.cwd(), ephemeral: true })
++  ).thread.id;
+   await firstClient.request("turn/start", {
+     threadId: firstThreadId,
+     input: [{ type: "text", text: "create a delayed child" }]
+   });
+   firstClient.destroy();
+
+-  const secondClient = await connectClient(broker.socketPath);
+-  const secondThreadId = (
+-    await secondClient.request("thread/start", { cwd: process.cwd(), ephemeral: true })
+-  ).thread.id;
+   await secondClient.request("turn/start", {
+     threadId: secondThreadId,
+     input: [{ type: "text", text: "remain active while the first child arrives" }]
+@@ -516,10 +524,12 @@
+
+   const secondClient = await connectClient(broker.socketPath);
+   const secondStarted = await waitWithTimeout(
+-    secondClient.request("thread/start", { cwd: process.cwd(), ephemeral: false }),
++    secondClient.request("thread/start", { cwd: process.cwd(), ephemeral: false }).then(
++      () => ({ accepted: true }), error => ({ error })),
+     2000
+   );
+-  assert.notEqual(secondStarted, null, "broker remained busy after the failed resume");
++  assert.notEqual(secondStarted, null, "cleanup HOLD must reply promptly");
++  assert.match(secondStarted.error?.message ?? "", /resource release is unconfirmed/);
+
+   const unsubscribeStarted = await waitFor(() =>
+     readState(broker.statePath)?.unsubscribeRequests?.includes(threadId)
+@@ -636,17 +646,19 @@
+   );
+   assert.notEqual(resumed, null, "resume never settled while the upstream unsubscribe hung");
+   assert.equal(resumed.status, "rejected");
+-  assert.match(resumed.error.message, /still being released upstream/);
+-  assert.ok(Date.now() - startedAt >= 4000, "resume did not wait for the in-flight unsubscribe");
++  assert.match(resumed.error.message, /resource release is unconfirmed/);
++  assert.ok(Date.now() - startedAt < 2000, "new admission did not receive prompt cleanup HOLD");
+   // The resume was never sent upstream, so the fake still lists only the original subscription.
+   assert.deepEqual(readState(broker.statePath).subscriptions, [threadId]);
+
+   const thirdClient = await connectClient(broker.socketPath);
+   const thirdStarted = await waitWithTimeout(
+-    thirdClient.request("thread/start", { cwd: process.cwd(), ephemeral: false }),
++    thirdClient.request("thread/start", { cwd: process.cwd(), ephemeral: false }).then(
++      () => ({ accepted: true }), error => ({ error })),
+     2000
+   );
+-  assert.notEqual(thirdStarted, null, "broker remained busy after the bounded wait");
++  assert.notEqual(thirdStarted, null, "cleanup HOLD must reply promptly");
++  assert.match(thirdStarted.error?.message ?? "", /resource release is unconfirmed/);
+   await thirdClient.end();
+   await secondClient.end();
+ });
+@@ -681,10 +693,10 @@
+   // follow-up cleanup that must stay pending; a retry must still be rejected.
+   const first = await attempt();
+   assert.equal(first?.status, "rejected");
+-  assert.match(first.error.message, /still being released upstream/);
++  assert.match(first.error.message, /resource release is unconfirmed/);
+   const retry = await attempt();
+   assert.equal(retry?.status, "rejected", "a retry slipped past the still-outstanding unsubscribe");
+-  assert.match(retry.error.message, /still being released upstream/);
++  assert.match(retry.error.message, /resource release is unconfirmed/);
+   assert.deepEqual(readState(broker.statePath).requestOrder, []);
+   assert.deepEqual(readState(broker.statePath).subscriptions, [threadId]);
+ });
+@@ -716,10 +728,12 @@
+
+   const thirdClient = await connectClient(broker.socketPath);
+   const thirdStarted = await waitWithTimeout(
+-    thirdClient.request("thread/start", { cwd: process.cwd(), ephemeral: false }),
++    thirdClient.request("thread/start", { cwd: process.cwd(), ephemeral: false }).then(
++      () => ({ accepted: true }), error => ({ error })),
+     2000
+   );
+-  assert.notEqual(thirdStarted, null, "broker remained busy after the rejected explicit unsubscribe");
++  assert.notEqual(thirdStarted, null, "cleanup HOLD must reply promptly");
++  assert.match(thirdStarted.error?.message ?? "", /resource release is unconfirmed/);
+   // Only the original hung request reached upstream; nothing else was queued.
+   assert.deepEqual(readState(broker.statePath).unsubscribeRequests, [threadId]);
+   await thirdClient.end();
+@@ -825,14 +839,14 @@
+   await first.end();
+   assert.equal(await waitFor(() => readState(broker.statePath)?.unsubscribeRequests.length === 1), true);
+   const second = await connectClient(broker.socketPath);
+-  void second.request("thread/resume", { threadId }).catch(() => {});
+-  await delay(50);
++  await assert.rejects(second.request("thread/resume", { threadId }), /resource release is unconfirmed/);
+   second.destroy();
+   assert.equal(await waitFor(() => {
+     const state = readState(broker.statePath);
+-    return state?.requestOrder?.includes("thread/resume") && state?.subscriptions?.length === 0
+-      && state?.requestOrder.filter((item) => item === "unsubscribe:response").length >= 2;
+-  }), true, "late resume subscription was retained after disconnect in gate");
++    return state?.subscriptions?.length === 0 &&
++      state?.requestOrder.filter((item) => item === "unsubscribe:response").length === 1;
++  }), true, "held resume changed the cleanup lifecycle");
++  assert.equal(readState(broker.statePath).requestOrder.includes("thread/resume"), false);
+ });
+
+ test("broker rolls back existing descendants acquired by a failed parent resume", async (t) => {
+@@ -863,10 +877,12 @@
+   const childId = readState(broker.statePath).threads.find((thread) => thread.parentThreadId === parentId).id;
+   await assert.rejects(first.request("thread/unsubscribe", { threadId: childId }), /unsubscribe failed/);
+   const second = await connectClient(broker.socketPath);
+-  await second.request("thread/resume", { threadId: parentId });
++  // The failed child release now prevents a NEW parent's owner. The restored
++  // existing owner may still resume/finish, and final close releases both.
++  await assert.rejects(second.request("thread/resume", { threadId: parentId }), /resource release is unconfirmed/);
++  await first.request("thread/resume", { threadId: parentId });
++  assert.deepEqual(readState(broker.statePath).subscriptions.sort(), [parentId, childId].sort());
+   await first.end();
+-  await delay(200);
+-  assert.deepEqual(readState(broker.statePath).subscriptions.sort(), [parentId, childId].sort());
++  await waitForUnsubscribes(broker.statePath, [childId, parentId, childId]);
+   await second.end();
+-  await waitForUnsubscribes(broker.statePath, [childId, parentId, childId]);
+-});
++});
+--- a/tests/bump-version.test.mjs
++++ b/tests/bump-version.test.mjs
+@@ -1,6 +1,6 @@
+ import fs from "node:fs";
+ import path from "node:path";
+-import test from "node:test";
++import test from "./hw-release-hold/with-case-timeout.mjs";
+ import assert from "node:assert/strict";
+ import { fileURLToPath } from "node:url";
+
+--- a/tests/commands.test.mjs
++++ b/tests/commands.test.mjs
+@@ -1,6 +1,6 @@
+ import fs from "node:fs";
+ import path from "node:path";
+-import test from "node:test";
++import test from "./hw-release-hold/with-case-timeout.mjs";
+ import assert from "node:assert/strict";
+ import { fileURLToPath } from "node:url";
+
+--- a/tests/fake-codex-fixture.mjs
++++ b/tests/fake-codex-fixture.mjs
+@@ -296,6 +296,15 @@
+ }
+ const bootState = loadState();
+ bootState.appServerStarts = (bootState.appServerStarts || 0) + 1;
++// Test-only process receipts. The sandbox runner supplies a fresh private path.
++if (process.env.COMPANION_TEST_JOURNAL) {
++  const ticks = fs.readFileSync("/proc/" + process.pid + "/stat", "utf8").split(") ")[1].split(" ")[19];
++  const record = event => fs.appendFileSync(process.env.COMPANION_TEST_JOURNAL,
++    JSON.stringify({event, pid:process.pid, start_ticks:ticks}) + "\\n");
++  record("fake-app-server-start");
++  process.on("exit", () => record("fake-app-server-exit"));
++}
++
+ saveState(bootState);
+
+ const rl = readline.createInterface({ input: process.stdin });
+--- a/tests/git.test.mjs
++++ b/tests/git.test.mjs
+@@ -1,6 +1,6 @@
+ import fs from "node:fs";
+ import path from "node:path";
+-import test from "node:test";
++import test from "./hw-release-hold/with-case-timeout.mjs";
+ import assert from "node:assert/strict";
+
+ import { collectReviewContext, resolveReviewTarget } from "../plugins/codex/scripts/lib/git.mjs";
+--- a/tests/helpers.mjs
++++ b/tests/helpers.mjs
+@@ -1,3 +1,6 @@
++import { afterEach } from "node:test";
++import net from "node:net";
++import { fileURLToPath } from "node:url";
+ import fs from "node:fs";
+ import os from "node:os";
+ import path from "node:path";
+@@ -30,3 +33,39 @@
+   run("git", ["config", "commit.gpgsign", "false"], { cwd });
+   run("git", ["config", "tag.gpgsign", "false"], { cwd });
+ }
++
++// Opt-in fixture cleanup only; never scan personal state or signal a process.
++// The runner supplies an exclusive, initially empty TMPDIR and no credentials.
++if (process.env.COMPANION_TEST_SANDBOX) {
++  if (path.resolve(process.env.TMPDIR) !== path.join(path.resolve(process.env.COMPANION_TEST_SANDBOX), "tmp")) {
++    throw new Error("fixture sandbox/TMPDIR identity differs");
++  }
++  const expectedScript = fileURLToPath(new URL("../plugins/codex/scripts/app-server-broker.mjs", import.meta.url));
++  const stateRoot = path.join(process.env.TMPDIR, "codex-companion");
++  afterEach(async () => {
++    if (!fs.existsSync(stateRoot)) return;
++    for (const dir of fs.readdirSync(stateRoot, { withFileTypes: true })) {
++      if (!dir.isDirectory()) continue;
++      const file = path.join(stateRoot, dir.name, "broker.json");
++      if (!fs.existsSync(file)) continue;
++      const recorded = fs.readFileSync(file, "utf8");
++      const session = JSON.parse(recorded);
++      if (session.scriptPath !== expectedScript || !session.endpoint?.startsWith("unix:") ||
++          !path.resolve(session.endpoint.slice(5)).startsWith(path.resolve(process.env.TMPDIR) + path.sep)) continue;
++      await new Promise((resolve, reject) => {
++        const socket = net.createConnection({ path: session.endpoint.slice(5) });
++        const timer = setTimeout(() => { socket.destroy(); reject(new Error("owned fixture broker did not close")); }, 3000);
++        socket.once("connect", () => socket.write(JSON.stringify({ id: 1, method: "broker/shutdown", params: {} }) + "\n"));
++        socket.on("data", () => socket.end());
++        socket.on("error", error => {
++          if (!["ENOENT", "ECONNREFUSED"].includes(error.code)) reject(error);
++        });
++        socket.once("close", () => { clearTimeout(timer); resolve(); });
++      });
++      // Each upstream case is isolated. A later case may reuse ROOT as cwd but
++      // install another fake provider; do not leave our stopped identity there.
++      if (fs.readFileSync(file, "utf8") !== recorded) throw new Error("fixture broker metadata changed during cleanup");
++      fs.unlinkSync(file);
++    }
++  });
++}
+--- a/tests/process.test.mjs
++++ b/tests/process.test.mjs
+@@ -1,4 +1,4 @@
+-import test from "node:test";
++import test from "./hw-release-hold/with-case-timeout.mjs";
+ import assert from "node:assert/strict";
+
+ import { terminateProcessTree } from "../plugins/codex/scripts/lib/process.mjs";
+--- a/tests/render.test.mjs
++++ b/tests/render.test.mjs
+@@ -1,4 +1,4 @@
+-import test from "node:test";
++import test from "./hw-release-hold/with-case-timeout.mjs";
+ import assert from "node:assert/strict";
+
+ import { renderReviewResult, renderStoredJobResult } from "../plugins/codex/scripts/lib/render.mjs";
+--- a/tests/runtime.test.mjs
++++ b/tests/runtime.test.mjs
+@@ -1,6 +1,6 @@
+ import fs from "node:fs";
+ import path from "node:path";
+-import test from "node:test";
++import test from "./hw-release-hold/with-case-timeout.mjs";
+ import assert from "node:assert/strict";
+ import { spawn } from "node:child_process";
+ import { fileURLToPath } from "node:url";
+@@ -41,7 +41,10 @@
+   const payload = JSON.parse(result.stdout);
+   assert.equal(payload.ready, true);
+   assert.match(payload.codex.detail, /advanced runtime available/);
+-  assert.equal(payload.sessionRuntime.mode, "direct");
++  assert.equal(payload.sessionRuntime.mode, "shared");
++  const session = loadBrokerSession(ROOT);
++  assert.equal(session?.scriptPath, path.join(PLUGIN_ROOT, "scripts/app-server-broker.mjs"));
++  assert.equal(payload.sessionRuntime.endpoint, session.endpoint);
+ });
+
+ test("setup is ready without npm when Codex is already installed and authenticated", () => {
+@@ -131,7 +134,7 @@
+   assert.equal(result.status, 0, result.stderr);
+   const payload = JSON.parse(result.stdout);
+   assert.equal(payload.ready, false);
+-  assert.equal(payload.auth.loggedIn, false);
++  assert.equal(payload.auth.loggedIn, null);
+   assert.equal(payload.auth.source, "app-server");
+   assert.match(payload.auth.detail, /config\/read failed for cwd/);
+ });
+--- a/tests/state.test.mjs
++++ b/tests/state.test.mjs
+@@ -1,7 +1,7 @@
+ import fs from "node:fs";
+ import os from "node:os";
+ import path from "node:path";
+-import test from "node:test";
++import test from "./hw-release-hold/with-case-timeout.mjs";
+ import assert from "node:assert/strict";
+
+ import { makeTempDir } from "./helpers.mjs";

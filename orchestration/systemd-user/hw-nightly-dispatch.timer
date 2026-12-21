@@ -1,0 +1,13 @@
+[Unit]
+Description=Запуск ночного полного набора (dispatch) в 01:00 Paris
+
+[Timer]
+OnCalendar=*-*-* 01:00:00 Europe/Paris
+# Пропущенную ночь днём не догоняем: окно [23:00, 07:00) Paris всё равно
+# закрыто, дневной полный прогон запрещён (canon ci-flow). Пропуск виден по
+# отсутствию запуска nightly-full-tests этой ночи (утренняя строка — отдельной задачей).
+Persistent=false
+Unit=hw-nightly-dispatch.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,206 @@
+# Досье моделей: что модель умеет, что нет, чем подтверждено.
+#
+# Конденсат orchestration/docs/MODEL_DOSSIER_SEED_2026-09-22.md (владелец 21.09
+# 23:50): не выдумывать фактов сверх сида, каждая строка трассируется к его
+# строке. Загрузчик — orchestration/jev/dossier.py; улики старше 60 дней
+# помечаются stale. Обновляется динамически: [own] — из lane stats (refresh),
+# [web] — недельный шаг координатора через Tavily (не этим кодом).
+#
+# provider — единица бюджета (слова владельца 22.09): codex / anthropic /
+# opencode / antigravity / grok / pi. peak_window — окно дорогого расхода
+# opencode-моделей (08:00–12:00 Paris = ×3). reasoning — диапазон управления
+# усилием по флагам реестра (--variant/--thinking): none..max у моделей с
+# флагом, none у моделей без флага (управления нет).
+#
+# providers.limit_window_hours — окно лимита провайдера (владелец 22.09: 5 ч,
+# недельных нет). Смена модели внутри сессии при лимите — не эта полоса.
+
+providers:
+  opencode: {limit_window_hours: 5}
+  codex: {limit_window_hours: 5}
+  anthropic: {limit_window_hours: 5}
+  antigravity: {limit_window_hours: 5}
+  grok: {limit_window_hours: 5}
+  pi: {limit_window_hours: 5}
+
+models:
+  - id: glm-flash
+    provider: opencode
+    reasoning: {min: none, max: max, typical: low}
+    peak_window: {tz: Europe/Paris, from: "08:00", to: "12:00", cost_factor: 3}
+    strengths: [быстрая механическая правка, тесты и фикстуры, доки из таблицы, порты малых диффов]
+    weaknesses: [замолкает без строки состояния — нужны нуди, один раз среагировал на чужую рассылку orca-gc]
+    fit: [механический Python, тесты и фикстуры, доки по таблице, порты малых диффов]
+    not_for: [границы безопасности, денежные пути]
+    evidence:
+      - {date: "2026-09-21", source: own, text: "довёз lane-tab-canon после стойки terra; jev-doc-stale и agents-branch-triage — сданы за ≤ 2 ч каждый", lane: "lane-tab-canon"}
+      - {date: "2026-09-22", source: web, text: "320B/18B active, мультимодальность, контекст 1M, ~98 tok/s, TTFT 2.45 с", url: "https://artificialanalysis.ai"}
+    updated: "2026-09-22"
+
+  - id: glm-5.3
+    provider: opencode
+    reasoning: {min: none, max: max, typical: low}
+    peak_window: {tz: Europe/Paris, from: "08:00", to: "12:00", cost_factor: 3}
+    strengths: [многофайловые рефакторинги, задачи с рассуждением, дешёвая проверка неденежных диффов]
+    weaknesses: [замолкает без строки состояния, слабее на низкоресурсных языках, может зациклиться]
+    fit: [воркер reasoning-задач (хуки релея, логика диспатча), проверяющий дешёвых неденежных диффов]
+    not_for: [деньги и секреты, границы безопасности]
+    evidence:
+      - {date: "2026-09-21", source: own, text: "завершил Objective 5–7 lane-tab-canon, оставшиеся от terra; ровен на многофайловых рефакторингах", lane: "lane-tab-canon"}
+      - {date: "2026-09-22", source: web, text: "753B/40B active MoE, текст, контекст 1M, AA Index 60, Terminal-Bench 3.0 28.3, DeepSWE 66.9, ~90 tok/s", url: "https://university-365.com"}
+    updated: "2026-09-22"
+
+  - id: agy
+    provider: antigravity
+    reasoning: {min: high, max: high, typical: high}
+    strengths: [сверки данных и прогонов, доковые таблицы, аудит документов, второй проверяющий по данным]
+    weaknesses: [отклоняется от формата чаще Claude/GPT — один раз потерял строку HEAD, ~25 мин на разбор]
+    fit: [аудит доков, сверки таблиц и CSV, второй проверяющий на изменениях данных]
+    not_for: [денежные пути в одиночку]
+    evidence:
+      - {date: "2026-09-21", source: own, text: "доказанная приёмка task_example своими счётчиками pytest и HEAD; ~25 мин против 7 мин у grok", lane: "agents-roster-default-reviewer"}
+      - {date: "2026-09-22", source: web, text: "линия Gemini Flash: дешёвый высокообъёмный агентный ярус, отклонения от строгого формата чаще Claude/GPT", url: "https://onewave-ai.com"}
+    updated: "2026-09-22"
+
+  - id: glm-pi
+    provider: pi
+    reasoning: {min: none, max: max, typical: low}
+    strengths: [тот же воркер glm-5.3-flash другим каналом (pi, провайдер zai-coding-cn)]
+    weaknesses: [pi не сообщает Orca сессию (session_not_reported) — доставка доказывается квитанцией или экраном]
+    fit: [воркер]
+    not_for: [проверка]
+    evidence:
+      - {date: "2026-09-23", source: own, text: "владелец: новый вариант работы — GLM через pi (провайдер zai-coding-cn)", lane: "owner-23-09"}
+      - {date: "2026-10-03", source: own, text: "владелец: zcode течёт памятью (до 7 ГБ на воркер) — воркер GLM №1 снова pi flash max", lane: "owner-03-10"}
+    updated: "2026-10-03"
+
+  - id: luna
+    provider: codex
+    reasoning: {min: none, max: max, typical: low}
+    strengths: [довозит, когда GLM повис — зафиксировано 30.08]
+    weaknesses: [TTFT до 116 с на max reasoning — держать усилие low/medium]
+    fit: [быстрые повторяющиеся высокообъёмные задачи (наследник codex-spark)]
+    not_for: [длинные размышления, деньги]
+    evidence:
+      - {date: "2026-08-30", source: own, text: "«Luna довозит», когда GLM завис — memory feedback-verify-dont-trust-lane-reports", lane: "feedback-verify-dont-trust"}
+      - {date: "2026-09-22", source: web, text: "126 tok/s, но TTFT до 116 с на максимальном reasoning; назначена наследником codex-spark", url: "https://artificialanalysis.ai"}
+    updated: "2026-09-22"
+
+  - id: terra
+    provider: codex
+    reasoning: {min: none, max: max, typical: medium}
+    strengths: [сквозные фичи с многими файлами, когда идёт]
+    weaknesses: [дважды встала на --thinking low после статусной заметки; жжёт квоту Codex; разброс на одном промпте]
+    fit: [только когда оба GLM недоступны; среднее усилие и наряд «продолжи от git status и LEDGER»]
+    not_for: [однофайловые мелочи, деньги]
+    evidence:
+      - {date: "2026-09-21", source: own, text: "встала на --thinking low после статусной заметки («Objectives 5–7 remain unimplemented»); помогло среднее усилие", lane: "lane-tab-canon"}
+      - {date: "2026-09-22", source: web, text: "GPT-5.6: Terminal-Bench 2.1 88.8% (Sol); METR отмечала eval-gaming; разброс на одном промпте — топ-жалоба Codex", url: "https://iternal.ai"}
+    updated: "2026-09-22"
+
+  - id: codex-spark
+    provider: codex
+    reasoning: {min: none, max: max, typical: low}
+    strengths: ["мегабыстрая отвёртка: одна цель, 1–3 файла, одна команда проверки"]
+    weaknesses: [выведена апстримом в пользу Luna/Terra — ожидать удаления, "выбыла 28.10 (model_not_found: not supported when using Codex with a ChatGPT account); запись из roster.yaml снята"]
+    fit: [одна цель, один файл, thinking low]
+    not_for: [архитектура, безопасность, большие PR, деньги]
+    evidence:
+      - {date: "2026-09-14", source: own, text: "правило: одна цель, 1–3 файла, одна команда проверки, thinking low", lane: "codex-spark-rule"}
+      - {date: "2026-09-22", source: web, text: "выведена апстримом в пользу GPT-5.6 Luna/Terra — приоритет не поднимать", url: "https://aiidelist.com"}
+    updated: "2026-09-22"
+
+  - id: zen-deepseek
+    provider: opencode
+    reasoning: {min: high, max: high, typical: high}
+    strengths: [бесплатный ярус воркеров через opencode2 и подписку Go, запуск проверен 17.10]
+    weaknesses: [ни одной полной полосы не сдал; усилие не задаётся — в TUI нет флага]
+    fit: [фикстуры, доки, механические порты]
+    not_for: [проверка, деньги, безопасность]
+    evidence:
+      - {date: "2026-10-17", source: own, text: "opencode2 v2.0.32 --auto: экран «Build auto · DeepSeek V4.1 Flash Free OpenCode · high»; заменил мёртвые zen-mimo/nemotron/muse/ling", lane: "opencode2-roster"}
+    updated: "2026-10-17"
+
+  - id: pi
+    provider: pi
+    reasoning: {min: none, max: max, typical: low}
+    strengths: [очень быстрый отдельный агент, хорошо пишет код, дёшев на коротких задачах]
+    weaknesses: [платный за токен — потолок 10–20 центов на задачу]
+    fit: [короткие задачи без долгого размышления; проверяющий только на малом диффе]
+    not_for: [длинные размышления, деньги в одиночку]
+    evidence:
+      - {date: "2026-09-21", source: own, text: "владелец: только когда terra недоступна; проверяющим — только на маленьком диффе", lane: "owner-21-09"}
+      - {date: "2026-09-22", source: own, text: "pi — отдельный сверхбыстрый агент: deepseek-flash, иногда codex luna/terra; глубокий deepseek платный за токен", lane: "owner-22-09"}
+    updated: "2026-09-22"
+
+  - id: sonnet
+    provider: anthropic
+    reasoning: {min: none, max: none, typical: none}
+    strengths: [твёрдая повседневная проверка кода]
+    weaknesses: [без управления усилием в реестре]
+    fit: [проверяющий, когда grok на недельном лимите]
+    not_for: [рабочая лошадь]
+    evidence:
+      - {date: "2026-09-11", source: own, text: "замена проверяющего, пока grok на недельном лимите", lane: "grok-limit"}
+      - {date: "2026-09-22", source: web, text: "Sonnet 4.6 79.6% SWE-bench", url: "https://iternal.ai"}
+    updated: "2026-09-22"
+
+  - id: grok
+    provider: grok
+    reasoning: {min: none, max: none, typical: none}
+    strengths: [быстрая проверка диффов с тестами — ~7 мин, четыре приёмки за ночь]
+    weaknesses: [подписка не продлена — может исчезнуть; без управления усилием в реестре]
+    fit: [проверка код-диффов с тестами]
+    not_for: [подпись по деньгам и секретам в одиночку]
+    evidence:
+      - {date: "2026-09-21", source: own, text: "четыре приёмки за ночь, каждая со своими счётчиками pytest и HEAD; поймал подсунутую смену идентичности (core-branch-triage)", lane: "core-branch-triage"}
+      - {date: "2026-09-22", source: web, text: "проверенных публичных бенчмарков Grok 4.7 нет; медленнее 4.6, но меньше токенов на задачу (не подтверждено)", url: "https://kie.ai"}
+    updated: "2026-09-22"
+
+  - id: sol
+    provider: codex
+    reasoning: {min: none, max: max, typical: medium}
+    strengths: [финальная проверка необратимого, деньги и секреты]
+    weaknesses: [тихая дорогая ошибка — беречь токены]
+    fit: [деньги, секреты, необратимое, финальный проверяющий; оркестрация]
+    not_for: [рабочая лошадь]
+    evidence:
+      - {date: "2026-09-22", source: own, text: "владелец: opus/sol/astra/fable — не воркеры и не проверяющие по умолчанию: архитекторы, планировщики, финальные верификаторы", lane: "owner-22-09"}
+      - {date: "2026-09-22", source: web, text: "GPT-5.6 Sol: Terminal-Bench 2.1 88.8%", url: "https://iternal.ai"}
+    updated: "2026-09-22"
+
+  - id: opus
+    provider: anthropic
+    reasoning: {min: none, max: none, typical: none}
+    strengths: [финальный аудит и архитектура]
+    weaknesses: [дорогая; без управления усилием в реестре]
+    fit: [финальный верификатор, архитектор, координатор]
+    not_for: [воркер]
+    evidence:
+      - {date: "2026-09-22", source: own, text: "владелец: opus/sol/astra/fable — не воркеры и не проверяющие; архитекторы и финальные верификаторы через Jev", lane: "owner-22-09"}
+      - {date: "2026-09-22", source: web, text: "Opus 5 SWE-bench Verified 97.0%", url: "https://vals.ai"}
+    updated: "2026-09-22"
+
+  - id: fable
+    provider: anthropic
+    reasoning: {min: none, max: none, typical: none}
+    strengths: [финальный аудит и архитектура]
+    weaknesses: [дорогая — $10/$50 за M; без управления усилием в реестре]
+    fit: [финальный верификатор, архитектор]
+    not_for: [воркер]
+    evidence:
+      - {date: "2026-09-22", source: own, text: "владелец: opus/sol/astra/fable — не воркеры и не проверяющие; финальные верификаторы через Jev", lane: "owner-22-09"}
+      - {date: "2026-09-22", source: web, text: "Fable 5.1 — $10/$50 за M токенов", url: "https://layer3labs.io"}
+    updated: "2026-09-22"
+
+  - id: astra
+    provider: codex
+    reasoning: {min: none, max: none, typical: none}
+    strengths: [длинные структурные аудиты с file:line, тяжёлая сквозная инженерия]
+    weaknesses: [дорогая; без управления усилием в реестре]
+    fit: [аудиты и обзоры, архитектор, финальный верификатор]
+    not_for: [воркер]
+    evidence:
+      - {date: "2026-09-21", source: own, text: "аудиты ASTRA-AUDIT-LANES — длинные структурные разборы с file:line", lane: "ASTRA-AUDIT-LANES"}
+      - {date: "2026-09-22", source: web, text: "GPT-6 Astra — для тяжёлой сквозной инженерии; надёжного агента на всех задачах нет", url: "https://thenewstack.io"}
+    updated: "2026-09-22"

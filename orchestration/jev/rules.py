@@ -466,7 +466,7 @@ def catalog_shadow_threshold(kind: str) -> float:
         raise ValueError(f"unknown catalog task kind: {kind}") from exc
 
 
-# Наряд jev-text-standard (task_f58666c0fd8d): отдельный вид задачи
+# Наряд jev-text-standard: отдельный вид задачи
 # catalog_text_standard_v2 — четыре вопроса по стандарту владельца 25.09
 # (OWNER_STANDARD-20260925.md): filler, fact_state, purchase_completeness,
 # type_named_in_locale. Намеренно НЕ в CATALOG_TASK_KINDS и отдельный словарь:

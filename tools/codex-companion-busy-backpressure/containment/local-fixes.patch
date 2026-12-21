@@ -1,0 +1,502 @@
+--- a/plugins/codex/scripts/lib/codex.mjs
++++ b/plugins/codex/scripts/lib/codex.mjs
+@@ -612,15 +612,18 @@
+ 
+ async function withAppServer(cwd, fn) {
+   let client = null;
++  let operationStarted = false;
+   try {
+     client = await CodexAppServerClient.connect(cwd);
++    // Never replay an operation whose execution or result may already exist.
++    operationStarted = true;
+     const result = await fn(client);
+     await client.close();
+     return result;
+   } catch (error) {
+     const brokerRequested = client?.transport === "broker" || Boolean(process.env[BROKER_ENDPOINT_ENV]);
+     const shouldRetryDirect =
+-      (brokerRequested && (error?.code === "ENOENT" || error?.code === "ECONNREFUSED"));
++      (!operationStarted && brokerRequested && (error?.code === "ENOENT" || error?.code === "ECONNREFUSED"));
+ 
+     if (client) {
+       await client.close().catch(() => {});
+--- a/plugins/codex/scripts/lib/broker-lifecycle.mjs
++++ b/plugins/codex/scripts/lib/broker-lifecycle.mjs
+@@ -3,6 +3,7 @@
+ import os from "node:os";
+ import path from "node:path";
+ import process from "node:process";
++import { performance } from "node:perf_hooks";
+ import { spawn } from "node:child_process";
+ import { fileURLToPath } from "node:url";
+ import { createBrokerEndpoint, parseBrokerEndpoint } from "./broker-endpoint.mjs";
+@@ -22,20 +23,34 @@
+ }
+ 
+ export async function waitForBrokerEndpoint(endpoint, timeoutMs = 2000) {
+-  const start = Date.now();
+-  while (Date.now() - start < timeoutMs) {
++  if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
++    throw new TypeError("timeoutMs must be a finite non-negative number");
++  }
++  const deadline = performance.now() + timeoutMs;
++  while (performance.now() < deadline) {
++    const remaining = deadline - performance.now();
+     const ready = await new Promise((resolve) => {
+       const socket = connectToEndpoint(endpoint);
+-      socket.on("connect", () => {
+-        socket.end();
+-        resolve(true);
+-      });
+-      socket.on("error", () => resolve(false));
++      let settled = false;
++      let timer;
++      const finish = (value) => {
++        if (settled) return;
++        settled = true;
++        clearTimeout(timer);
++        if (value) socket.end();
++        else socket.destroy();
++        resolve(value);
++      };
++      timer = setTimeout(() => finish(false), Math.min(150, remaining));
++      socket.once("connect", () => finish(true));
++      socket.on("error", () => finish(false));
++      socket.once("close", () => finish(false));
+     });
+-    if (ready) {
+-      return true;
+-    }
+-    await new Promise((resolve) => setTimeout(resolve, 50));
++    if (ready) return true;
++    const remainingAfterProbe = deadline - performance.now();
++    if (remainingAfterProbe > 0) {
++      await new Promise((resolve) => setTimeout(resolve, Math.min(50, remainingAfterProbe)));
++    }
+   }
+   return false;
+ }
+@@ -86,6 +101,20 @@
+   }
+ }
+ 
++// Metadata validation only: never probe, spawn, remove or rebind an endpoint.
++export function getVerifiedBrokerSession(cwd, expectedEndpoint = null) {
++  const session = loadBrokerSession(cwd);
++  const expectedScriptPath = fileURLToPath(new URL("../app-server-broker.mjs", import.meta.url));
++  if (!session || typeof session.endpoint !== "string" || !session.endpoint ||
++      session.scriptPath !== expectedScriptPath ||
++      (expectedEndpoint !== null && session.endpoint !== expectedEndpoint)) {
++    const error = new Error("Companion broker identity is missing or differs; reconcile before connecting.");
++    error.code = "BROKER_IDENTITY_UNVERIFIED";
++    throw error;
++  }
++  return session;
++}
++
+ export function saveBrokerSession(cwd, session) {
+   const stateDir = resolveStateDir(cwd);
+   fs.mkdirSync(stateDir, { recursive: true });
+@@ -110,22 +139,90 @@
+   }
+ }
+ 
++// Serialize startup across callers sharing the canonical state directory.
++// A crashed holder deliberately leaves a lock: never guess it is stale and
++// spawn another backend. Recovery requires explicit reconciliation.
++async function acquireBrokerStartLock(cwd, options) {
++  const stateDir = resolveStateDir(cwd);
++  fs.mkdirSync(stateDir, { recursive: true });
++  const lockDir = path.join(stateDir, "broker-start.lock");
++  const timeoutMs = options.startupLockTimeoutMs ?? 5000;
++  if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
++    throw new TypeError("startupLockTimeoutMs must be a finite non-negative number");
++  }
++  const started = performance.now();
++  while (true) {
++    try {
++      fs.mkdirSync(lockDir, { mode: 0o700 });
++      const owned = fs.lstatSync(lockDir);
++      let released = false;
++      return () => {
++        if (released) throw new Error("Companion startup lock already released");
++        const current = fs.lstatSync(lockDir);
++        if (current.dev !== owned.dev || current.ino !== owned.ino) {
++          const error = new Error("Companion startup lock identity changed; leaving it untouched.");
++          error.code = "BROKER_START_LOCK_CHANGED";
++          throw error;
++        }
++        fs.rmdirSync(lockDir);
++        released = true;
++      };
++    } catch (error) {
++      if (error?.code !== "EEXIST") throw error;
++      if (performance.now() - started >= timeoutMs) {
++        const error = new Error("Companion broker startup is locked; reconcile the existing startup before retrying.");
++        error.code = "BROKER_START_IN_PROGRESS";
++        throw error;
++      }
++      await new Promise((resolve) => setTimeout(resolve, 25));
++    }
++  }
++}
++
+ export async function ensureBrokerSession(cwd, options = {}) {
++  const release = await acquireBrokerStartLock(cwd, options);
++  let startupError;
++  try {
++    return await ensureBrokerSessionLocked(cwd, options);
++  } catch (error) {
++    startupError = error;
++    throw error;
++  } finally {
++    try {
++      release();
++    } catch (cause) {
++      const error = new AggregateError(
++        startupError ? [startupError, cause] : [cause],
++        "Companion startup lock release is unconfirmed; reconcile before retrying."
++      );
++      error.code = "BROKER_START_LOCK_CHANGED";
++      throw error;
++    }
++  }
++}
++
++async function ensureBrokerSessionLocked(cwd, options = {}) {
++  const scriptPath = path.resolve(cwd, options.scriptPath ??
++    fileURLToPath(new URL("../app-server-broker.mjs", import.meta.url)));
+   const existing = loadBrokerSession(cwd);
++  if (existing && existing.scriptPath !== scriptPath) {
++    const error = new Error("Companion broker script identity is unknown or differs; reconcile before reuse.");
++    error.code = "BROKER_SCRIPT_MISMATCH";
++    throw error;
++  }
++  if (!existing && fs.existsSync(resolveBrokerStateFile(cwd))) {
++    const error = new Error("Companion broker state is unreadable; reconcile it before replacement.");
++    error.code = "BROKER_SESSION_UNREADABLE";
++    throw error;
++  }
+   if (existing && (await isBrokerEndpointReady(existing.endpoint))) {
+     return existing;
+   }
+ 
+   if (existing) {
+-    teardownBrokerSession({
+-      endpoint: existing.endpoint ?? null,
+-      pidFile: existing.pidFile ?? null,
+-      logFile: existing.logFile ?? null,
+-      sessionDir: existing.sessionDir ?? null,
+-      pid: existing.pid ?? null,
+-      killProcess: options.killProcess ?? null
+-    });
+-    clearBrokerSession(cwd);
++    const error = new Error("Existing Companion broker is unavailable; reconcile it before replacement.");
++    error.code = "BROKER_SESSION_UNAVAILABLE";
++    throw error;
+   }
+ 
+   const sessionDir = createBrokerSessionDir();
+@@ -133,40 +230,40 @@
+   const endpoint = endpointFactory(sessionDir, options.platform);
+   const pidFile = path.join(sessionDir, "broker.pid");
+   const logFile = path.join(sessionDir, "broker.log");
+-  const scriptPath =
+-    options.scriptPath ??
+-    fileURLToPath(new URL("../app-server-broker.mjs", import.meta.url));
+-
+-  const child = spawnBrokerProcess({
+-    scriptPath,
+-    cwd,
+-    endpoint,
+-    pidFile,
+-    logFile,
+-    env: options.env ?? process.env
+-  });
+-
+-  const ready = await waitForBrokerEndpoint(endpoint, options.timeoutMs ?? 2000);
+-  if (!ready) {
+-    teardownBrokerSession({
++  // Persist the intended identity before spawning. If a later step has an
++  // uncertain outcome, keep this evidence rather than silently replace it.
++  const session = { endpoint, pidFile, logFile, sessionDir, pid: null, scriptPath };
++  saveBrokerSession(cwd, session);
++  try {
++    const child = spawnBrokerProcess({
++      scriptPath,
++      cwd,
+       endpoint,
+       pidFile,
+       logFile,
+-      sessionDir,
+-      pid: child.pid ?? null,
+-      killProcess: options.killProcess ?? null
++      env: options.env ?? process.env
+     });
+-    return null;
+-  }
+-
+-  const session = {
+-    endpoint,
+-    pidFile,
+-    logFile,
+-    sessionDir,
+-    pid: child.pid ?? null
+-  };
+-  saveBrokerSession(cwd, session);
++    session.pid = child.pid ?? null;
++    saveBrokerSession(cwd, session);
++  } catch (cause) {
++    const error = new Error("Companion broker startup outcome is unconfirmed; reconcile the recorded endpoint before retrying.", { cause });
++    error.code = "BROKER_START_UNCONFIRMED";
++    throw error;
++  }
++  let ready;
++  try {
++    ready = await waitForBrokerEndpoint(endpoint, options.timeoutMs ?? 2000);
++  } catch (cause) {
++    const error = new Error("Companion startup readiness is unconfirmed; reconcile before retrying.", { cause });
++    error.code = "BROKER_START_UNCONFIRMED";
++    throw error;
++  }
++  if (!ready) {
++    const error = new Error("Companion broker startup is unconfirmed; reconcile it before retrying.");
++    error.code = "BROKER_START_UNCONFIRMED";
++    throw error;
++  }
++
+   return session;
+ }
+ 
+--- a/plugins/codex/scripts/lib/app-server.mjs
++++ b/plugins/codex/scripts/lib/app-server.mjs
+@@ -13,7 +13,7 @@
+ import { spawn } from "node:child_process";
+ import readline from "node:readline";
+ import { parseBrokerEndpoint } from "./broker-endpoint.mjs";
+-import { ensureBrokerSession, loadBrokerSession } from "./broker-lifecycle.mjs";
++import { ensureBrokerSession, getVerifiedBrokerSession } from "./broker-lifecycle.mjs";
+ import { terminateProcessTree } from "./process.mjs";
+ 
+ const PLUGIN_MANIFEST_URL = new URL("../../.claude-plugin/plugin.json", import.meta.url);
+@@ -283,30 +283,59 @@
+   }
+ 
+   async initialize() {
+-    await new Promise((resolve, reject) => {
+-      const target = parseBrokerEndpoint(this.endpoint);
+-      this.socket = net.createConnection({ path: target.path });
+-      this.socket.setEncoding("utf8");
+-      this.socket.on("connect", resolve);
+-      this.socket.on("data", (chunk) => {
+-        this.handleChunk(chunk);
+-      });
+-      this.socket.on("error", (error) => {
+-        if (!this.exitResolved) {
+-          reject(error);
+-        }
+-        this.handleExit(error);
+-      });
+-      this.socket.on("close", () => {
+-        this.handleExit(this.exitError);
+-      });
+-    });
+-
+-    await this.request("initialize", {
+-      clientInfo: this.options.clientInfo ?? DEFAULT_CLIENT_INFO,
+-      capabilities: this.options.capabilities ?? DEFAULT_CAPABILITIES
+-    });
+-    this.notify("initialized", {});
++    const timeoutMs = this.options.brokerInitializeTimeoutMs ?? 5000;
++    if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
++      throw new TypeError("brokerInitializeTimeoutMs must be finite and non-negative");
++    }
++    let timer;
++    const deadline = new Promise((_, reject) => {
++      timer = setTimeout(() => {
++        const error = new Error("Companion broker initialization deadline exceeded.");
++        error.code = "BROKER_INITIALIZE_TIMEOUT";
++        reject(error);
++      }, timeoutMs);
++    });
++    try {
++      await Promise.race([deadline, (async () => {
++        await new Promise((resolve, reject) => {
++          const target = parseBrokerEndpoint(this.endpoint);
++          this.socket = net.createConnection({ path: target.path });
++          this.socket.setEncoding("utf8");
++          this.socket.on("connect", resolve);
++          this.socket.on("data", (chunk) => {
++            this.handleChunk(chunk);
++          });
++          this.socket.on("error", (error) => {
++            reject(error);
++            this.handleExit(error);
++          });
++          this.socket.on("close", () => {
++            const error = this.exitError ?? new Error("Companion broker connection closed during initialization.");
++            // Also settle the pre-connect wait; handleExit only settles RPCs.
++            reject(error);
++            this.handleExit(this.exitError);
++          });
++        });
++        await this.request("initialize", {
++          clientInfo: this.options.clientInfo ?? DEFAULT_CLIENT_INFO,
++          capabilities: this.options.capabilities ?? DEFAULT_CAPABILITIES
++        });
++        this.notify("initialized", {});
++      })()]);
++    } finally {
++      clearTimeout(timer);
++    }
++  }
++
++  abortConnection(error) {
++    this.closed = true;
++    try {
++      this.socket?.destroy();
++    } finally {
++      // An initialization failure may precede socket creation, or the peer may
++      // never emit close. Settle this client's pending work without waiting.
++      this.handleExit(error);
++    }
+   }
+ 
+   async close() {
+@@ -314,12 +343,39 @@
+       await this.exitPromise;
+       return;
+     }
+-
+     this.closed = true;
+-    if (this.socket) {
++    let timer;
++    try {
++      const timeoutMs = this.options.brokerCloseTimeoutMs ?? 1000;
++      if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
++        throw new TypeError("brokerCloseTimeoutMs must be finite and non-negative");
++      }
++      if (!this.socket) {
++        this.handleExit(null);
++        return;
++      }
++      const deadline = new Promise((_, reject) => {
++        timer = setTimeout(() => reject(new Error("Companion client connection did not close before its deadline.")), timeoutMs);
++      });
+       this.socket.end();
+-    }
+-    await this.exitPromise;
++      await Promise.race([this.exitPromise, deadline]);
++    } catch (cause) {
++      let cleanupError;
++      try {
++        this.abortConnection(cause);
++      } catch (error) {
++        cleanupError = error;
++      }
++      // This closes only our transport, not a shared broker or provider task.
++      // The callback may already have completed: never replay it on this error.
++      const error = new Error("Companion client closure is unconfirmed; operation must not be replayed.", {
++        cause: cleanupError ? new AggregateError([cause, cleanupError], "Connection close and local cleanup failed") : cause
++      });
++      error.code = "BROKER_CLOSE_UNCONFIRMED";
++      throw error;
++    } finally {
++      clearTimeout(timer);
++    }
+   }
+ 
+   sendMessage(message) {
+@@ -337,8 +393,8 @@
+     let brokerEndpoint = null;
+     if (!options.disableBroker) {
+       brokerEndpoint = options.brokerEndpoint ?? options.env?.[BROKER_ENDPOINT_ENV] ?? process.env[BROKER_ENDPOINT_ENV] ?? null;
+-      if (!brokerEndpoint && options.reuseExistingBroker) {
+-        brokerEndpoint = loadBrokerSession(cwd)?.endpoint ?? null;
++      if (brokerEndpoint || options.reuseExistingBroker) {
++        brokerEndpoint = getVerifiedBrokerSession(cwd, brokerEndpoint).endpoint;
+       }
+       if (!brokerEndpoint && !options.reuseExistingBroker) {
+         const brokerSession = await ensureBrokerSession(cwd, { env: options.env });
+@@ -348,7 +404,22 @@
+     const client = brokerEndpoint
+       ? new BrokerCodexAppServerClient(cwd, { ...options, brokerEndpoint })
+       : new SpawnedCodexAppServerClient(cwd, options);
+-    await client.initialize();
++    try {
++      await client.initialize();
++    } catch (cause) {
++      if (!brokerEndpoint) throw cause;
++      let cleanupError;
++      try {
++        client.abortConnection(cause);
++      } catch (error) {
++        cleanupError = error;
++      }
++      const error = new Error("Companion broker connection is unconfirmed; do not start a replacement.", {
++        cause: cleanupError ? new AggregateError([cause, cleanupError], "Initialization and connection cleanup failed") : cause
++      });
++      error.code = "BROKER_CONNECT_UNCONFIRMED";
++      throw error;
++    }
+     return client;
+   }
+ }
+--- a/plugins/codex/scripts/session-lifecycle-hook.mjs
++++ b/plugins/codex/scripts/session-lifecycle-hook.mjs
+@@ -4,15 +4,6 @@
+ import process from "node:process";
+ 
+ import { terminateProcessTree } from "./lib/process.mjs";
+-import { BROKER_ENDPOINT_ENV } from "./lib/app-server.mjs";
+-import {
+-  clearBrokerSession,
+-  LOG_FILE_ENV,
+-  loadBrokerSession,
+-  PID_FILE_ENV,
+-  sendBrokerShutdown,
+-  teardownBrokerSession
+-} from "./lib/broker-lifecycle.mjs";
+ import { loadState, resolveStateFile, saveState } from "./lib/state.mjs";
+ import { TRANSCRIPT_PATH_ENV } from "./lib/claude-session-transfer.mjs";
+ import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
+@@ -82,35 +73,11 @@
+ 
+ async function handleSessionEnd(input) {
+   const cwd = input.cwd || process.cwd();
+-  const brokerSession =
+-    loadBrokerSession(cwd) ??
+-    (process.env[BROKER_ENDPOINT_ENV]
+-      ? {
+-          endpoint: process.env[BROKER_ENDPOINT_ENV],
+-          pidFile: process.env[PID_FILE_ENV] ?? null,
+-          logFile: process.env[LOG_FILE_ENV] ?? null
+-        }
+-      : null);
+-  const brokerEndpoint = brokerSession?.endpoint ?? null;
+-  const pidFile = brokerSession?.pidFile ?? null;
+-  const logFile = brokerSession?.logFile ?? null;
+-  const sessionDir = brokerSession?.sessionDir ?? null;
+-  const pid = brokerSession?.pid ?? null;
+-
+-  if (brokerEndpoint) {
+-    await sendBrokerShutdown(brokerEndpoint);
+-  }
+-
++  // The cwd-scoped broker can serve several Claude sessions. SessionEnd
++  // does not prove exclusive ownership, so it must not shut down that broker,
++  // kill its process, unlink its endpoint, or clear shared recovery metadata.
++  // Individual client disconnects release subscriptions in the patched broker.
+   cleanupSessionJobs(cwd, input.session_id || process.env[SESSION_ID_ENV]);
+-  teardownBrokerSession({
+-    endpoint: brokerEndpoint,
+-    pidFile,
+-    logFile,
+-    sessionDir,
+-    pid,
+-    killProcess: terminateProcessTree
+-  });
+-  clearBrokerSession(cwd);
+ }
+ 
+ async function main() {

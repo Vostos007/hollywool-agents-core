@@ -1,26 +1,26 @@
 {
-  "id": "16bafe75-d385-4a4c-a3de-f1f17eef720f",
+  "id": "00000000-0000-0000-0000-000000000001",
   "ok": true,
   "result": {
     "terminal": {
-      "handle": "term_e08991b1-9975-415b-97ed-f0665412ae8d",
+      "handle": "term_00000000-0000-0000-0000-000000000002",
       "status": "running",
       "tail": [
-        "  │ ## Итог: ВОЗВРАТ (attempt 4, c16ee195b1eb451aef7984d36bd593a49291f77a)",
+        "  │ ## Итог: ВОЗВРАТ (attempt 4, 0000000000000000000000000000000000000001)",
         "  │",
         "  │ … +37 lines",
         "  └ (no output)",
         "• Explored",
         "  └ Read VERDICT.md",
         "• Ran lane return --lane ponytail-measure --body 'ВОЗВРАТ, attempt 4. Подробный замер в .agent/",
-        "  │ artifacts/task_8b8a2e6b0dea/VERDICT.md. Исправления spec-broken и тестов подтверждены. Открыт",
+        "  │ artifacts/task_000000000001/VERDICT.md. Исправления spec-broken и тестов подтверждены. Открыт",
         "  │ G9: проба отключённой активации завершилась timeout; hits=0 при total=0 и opportunities=0",
         "  │ … +2 lines",
-        "  └ получатель term_98c93ce0-cd53-472a-b575-8e4b027744f7 не принял бы сообщение: на",
-        "    term_98c93ce0-cd53-472a-b575-8e4b027744f7 нет признаков живого TUI агента (хвост:   Worked for",
+        "  └ получатель term_00000000-0000-0000-0000-000000000003 не принял бы сообщение: на",
+        "    term_00000000-0000-0000-0000-000000000003 нет признаков живого TUI агента (хвост:   Worked for",
         "    10m 26s · 1:02 PM / › Ask Codex to do anything /   GPT-6-Luna medium · ~/orca/workspaces/",
         "    +1 line (ctrl+t to view transcript)",
-        "• Ran cat >> .agent/artifacts/task_8b8a2e6b0dea/VERDICT.md <<'EOF'",
+        "• Ran cat >> .agent/artifacts/task_000000000001/VERDICT.md <<'EOF'",
         "  │",
         "  │ Доставка замечаний через `lane return --lane ponytail-measure` завершилась с rc=2. Relay",
         "  │ … +2 lines",
@@ -42,6 +42,6 @@
     }
   },
   "_meta": {
-    "runtimeId": "c429c9c0-bf7e-4398-81b9-34c19f9f76ca"
+    "runtimeId": "00000000-0000-0000-0000-000000000004"
   }
 }

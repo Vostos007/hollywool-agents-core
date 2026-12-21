@@ -1,0 +1,150 @@
+--- a/plugins/codex/scripts/app-server-broker.mjs
++++ b/plugins/codex/scripts/app-server-broker.mjs
+@@ -155,6 +155,36 @@
+   // later parent resume must inherit children just as an earlier resume does.
+   const threadChildren = new Map();
+   const pendingUnsubscribes = new Map();
++  // A missing acknowledgement is not released capacity. Keep debt across
++  // failed/exhausted retries, and never replace the shared upstream to hide it.
++  const unconfirmedReleases = new Set();
++  // A forwarded creation can acquire an as-yet unknown subscription. Its debt
++  // outlives the downstream socket until the outcome is known and tracked.
++  const pendingCreations = new Set();
++  let uncertainCreationOutcome = false;
++
++  function hasUnconfirmedRelease() {
++    return uncertainCreationOutcome || unconfirmedReleases.size > 0 ||
++      [...pendingCreations].some((entry) => entry.unconfirmed);
++  }
++
++  function permitsDuringReleaseHold(socket, message) {
++    if (!hasUnconfirmedRelease()) return true;
++    if (["thread/read", "thread/list", "thread/name/set", "account/read", "config/read",
++      "turn/interrupt", "thread/unsubscribe"].includes(message.method)) return true;
++    // Existing owners may finish/continue their work. A new owner or review/fork
++    // can expand runtimes, so it must wait for confirmed cleanup first.
++    return ["thread/resume", "turn/start", "thread/compact/start"].includes(message.method) &&
++      socketThreadIds.get(socket)?.has(message.params?.threadId) === true;
++  }
++
++  function rejectUnconfirmedRelease(socket, message) {
++    send(socket, {
++      id: message.id,
++      error: buildJsonRpcError(-32002,
++        "Codex resource release is unconfirmed; new work is held until cleanup is acknowledged.")
++    });
++  }
+   const unsubscribeRetryTimers = new Map();
+   // Threads a socket claimed for a request that has not succeeded yet, plus any
+   // child threads it inherited through those claims while the request was open.
+@@ -245,6 +275,7 @@
+       return previous.request;
+     }
+     const entry = { request: null, sent: false };
++    unconfirmedReleases.add(threadId);
+     const execute = async () => {
+       if (previous) {
+         // Wait without a bound. The pending entry must not settle while any
+@@ -260,12 +291,16 @@
+       }
+       entry.sent = true;
+       const result = await appClient.request("thread/unsubscribe", { threadId });
++      if (!["unsubscribed", "notSubscribed", "notLoaded"].includes(result?.status)) {
++        throw new Error("Codex thread release acknowledgement is invalid.");
++      }
+       return { result, error: null };
+     };
+     entry.request = execute().then(
+       (outcome) => {
+         if (pendingUnsubscribes.get(threadId) === entry) {
+           pendingUnsubscribes.delete(threadId);
++          if (!outcome.skipped) unconfirmedReleases.delete(threadId);
+         }
+         return outcome;
+       },
+@@ -419,6 +454,9 @@
+   }
+
+   function clearSocketOwnership(socket) {
++    for (const entry of pendingCreations) {
++      if (entry.socket === socket) entry.unconfirmed = true;
++    }
+     if (activeRequestSocket === socket) {
+       activeRequestSocket = null;
+     }
+@@ -510,6 +548,15 @@
+       }
+
+       if (message.id === undefined) {
++        return;
++      }
++
++      // Check before claiming a provisional owner, otherwise a new resume could
++      // manufacture an existing-owner exception for itself.
++      const ownedBeforeRequest = socketThreadIds.get(socket)?.has(message.params?.threadId) === true;
++      const permittedDuringReleaseHold = permitsDuringReleaseHold(socket, message);
++      if (!permittedDuringReleaseHold) {
++        rejectUnconfirmedRelease(socket, message);
+         return;
+       }
+
+@@ -595,12 +642,41 @@
+         return;
+       }
+
++      if (socket.destroyed || !sockets.has(socket)) {
++        if (activeRequestSocket === socket) activeRequestSocket = null;
++        rollBackClaim();
++        return;
++      }
++
++      // Cleanup can begin while this request yields at the same-thread gate.
++      // Recheck using ownership from before this request's provisional claims.
++      if (hasUnconfirmedRelease() &&
++          (!permitsDuringReleaseHold(socket, message) ||
++           (["thread/resume", "turn/start", "thread/compact/start"].includes(message.method) && !ownedBeforeRequest))) {
++        rejectUnconfirmedRelease(socket, message);
++        if (activeRequestSocket === socket) activeRequestSocket = null;
++        rollBackClaim();
++        return;
++      }
++
++      const creation = SUBSCRIBING_METHODS.has(message.method) || message.method === "review/start"
++        ? { socket, unconfirmed: false } : null;
++      if (creation) pendingCreations.add(creation);
+       try {
+         const result =
+           message.method === "thread/unsubscribe"
+             ? await handleThreadUnsubscribe(socket, message.params ?? {})
+             : await appClient.request(message.method, message.params ?? {});
++        if (creation) {
++          const threadIds = buildSubscriptionThreadIds(message.method, result);
++          if (threadIds.size === 0 || [...threadIds].some((id) => typeof id !== "string" || !id)) {
++            throw new Error("Codex creation outcome is unconfirmed: subscription identity is missing or invalid.");
++          }
++        }
++        // A detached result records unsubscribe debt synchronously before its
++        // pending creation is retired, leaving no gap before the cleanup ACK.
+         trackSubscriptionResults(socket, message.method, result);
++        pendingCreations.delete(creation);
+         if (provisionalClaims.get(socket) === claim) {
+           provisionalClaims.delete(socket);
+         }
+@@ -613,6 +689,17 @@
+           activeRequestSocket = null;
+         }
+       } catch (error) {
++        if (creation) {
++          // AppServerClientBase preserves the JSON-RPC error object in data.
++          // EOF, parsing and transport failures do not confirm non-creation.
++          if (!(typeof error.rpcCode === "number" && error.data?.code === error.rpcCode &&
++              typeof error.data?.message === "string")) {
++            // Coalesce permanent uncertainty instead of accumulating failed
++            // request/socket entries. Only explicit reconciliation can clear it.
++            uncertainCreationOutcome = true;
++          }
++          pendingCreations.delete(creation);
++        }
+         send(socket, {
+           id: message.id,
+           error: buildJsonRpcError(error.rpcCode ?? -32000, error.message)

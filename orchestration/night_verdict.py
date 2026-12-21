@@ -1,0 +1,722 @@
+#!/usr/bin/env python3
+"""night_verdict: утренняя строка итога ночи (#806, контракт — комментарий
+11.12; правила по классам — ревью #809, круг 4).
+
+Читатель без состояния: ничего не пишет и не помнит прошлых строк — каждое
+срабатывание таймера hw-night-verdict.timer (07:10 и 10:00 Europe/Paris)
+собирает итог последней закрывшейся ночи и доставляет одну строку в сток
+реестра дел. Дубль допустим.
+
+Обещание доставки — точное, не гарантия: две попытки по расписанию (07:10
+и 10:00) плюс OnFailure юнита при отказе стока (код 1). Если обе попытки
+пропущены и к включению хоста закрылась следующая ночь, строка за прошлую
+ночь не придёт и сигнала об этом нет.
+
+Что читается за ночь N = окно [23:00 накануне, 07:00) Europe/Paris
+(night_window: границы календарные по стенке Парижа через ZoneInfo — end
+это последние 07:00 <= now, start 23:00 предыдущих календарных суток, в
+ночь перевода часов окно длится 7 или 9 часов, а не «минус 8 ч»;
+сравнение мгновений — в UTC; key — дата end). Поздний запуск
+(Persistent, хост включили днём) отчитывает только последнюю закрывшуюся
+ночь: более старые пропуски — заявленное ограничение, строка их не
+отчитывает и сигнала о них нет.
+
+Компоненты ночи:
+- GitHub `nightly.yml` на main: hollywool-agents (window-check, full-suite
+  (1/2), full-suite (2/2)), shopware (route / route, nightly-full),
+  hollywool-ru (nightly-full) — обязательные задания по именам, а не «минимум
+  N» (живые наборы сверены 11.12: gh run view 48751939604 -R Vostos007/shopware
+  и 48751944554 -R Vostos007/hollywool-ru). Список запусков — все страницы
+  `runs?branch=main&created=<start>..<end>&per_page=100` (фильтр event не
+  ставится: ночной запуск бывает и schedule), берётся последний по created_at
+  запуск окна; у КАЖДОГО запуска в окне — валидный положительный int id,
+  иначе unknown для репо, не пропуск молча (запуски вне окна id не
+  проверяются: они не выбираются); created_at без явной зоны — unknown:
+  мгновение неопределимо, UTC не подставляется молча; два запуска с
+  одинаковым максимальным created_at — unknown. run_attempt обязателен:
+  целый положительный, иначе unknown, единица не подставляется. Задания —
+  все страницы `/actions/runs/<id>/attempts/<run_attempt>/jobs?per_page=100`,
+  читаются только при зелёном итоге запуска. Зелёный запуск: status ==
+  completed И conclusion == success — общий итог самого GitHub, он покрывает
+  непрочитанные страницы, дубли имён и расхождения счётчиков — И каждое
+  обязательное имя присутствует среди заданий выбранной попытки с conclusion
+  success (ловит пропущенный skipped набор при зелёном итоге запуска: skipped
+  в строке — «пропущен», нет обязательного — «нет задания <имя>»; итог
+  запуска не success — красное с этим итогом). Прочие записи заданий не
+  разбираются: ответы GitHub считаются внутренне согласованными. запуск не
+  completed — running (его отчитает второе срабатывание в 10:00); нет
+  запуска в окне — missing, у hollywool-ru вместо «прогон отсутствует» —
+  «не подключён ночной запуск»: его nightly никто не запускает по
+  расписанию (cron ни разу не срабатывал, таймер запуска ставится только
+  для hollywool-agents), и это НЕ зелёное: его тесты ночью не проверены;
+  ошибка gh/JSON — unknown.
+- ci-night-shift: ~/.local/state/hw-morning/night.json (домашний каталог из
+  passwd, как nightly_dispatch._home). Весь сбор источника идёт под
+  call_timeout(): чтение файла — в отдельном потоке с join(timeout), не
+  дождались — unknown «нет времени»; НЕТ ФАЙЛА — unknown «нет файла», а не
+  missing «прогон отсутствует»: о самом прогоне сказать нечего. Ночь файла —
+  по полю started_at (ISO
+  UTC момента начала смены; пишет night_shift_run до run_shift), а не по
+  mtime; started_at принимается только датой-временем со временем и явным
+  смещением (Z или +hh:mm) — иначе unknown. ок — started_at в окне, верхние
+  repo (непустая строка) и sha (40 hex) на месте, ровно один шаг step ==
+  STEP_FULL (константа night_shift.py) с теми же repo и sha, и result
+  is True; result не True — red (в строку — сам result); ошибки чтения,
+  включая UnicodeDecodeError и OSError, — unknown этого источника, строка
+  всё равно доставляется; нет started_at (старый файл) — unknown «старый
+  формат»; started_at вне окна — missing; непонятная структура — unknown.
+- hw-run-night.service: `systemctl --user show -p ActiveState -p Result
+  -p ExecMainStartTimestamp -p ExecMainExitTimestamp -p ExecMainCode
+  -p ExecMainStatus` (systemctl show печатает ExecMainCode числом,
+  1 = CLD_EXITED; слово CLD_EXITED тоже принимается). Порядок: сначала
+  время старта и окно — «ещё идёт» только для старта в окне; старт вне окна
+  (дневной перезапуск, перезагрузка) — missing «нет данных о ночном
+  запуске»: не зелёный, честно, без журнала, даже если юнит сейчас активен.
+  После ветки running — сначала ЯВНЫЕ признаки отказа: Result != success,
+  ExecMainCode != 1 (CLD_EXITED) или ExecMainStatus != 0 — красное
+  (снимок после reset-failed — Result=success, ExecMainStatus=1, старт и
+  выход в одну секунду — честно красный, а не «неизвестно» из-за равных
+  меток); только потом сравнение меток времени выхода как условие зелёного:
+  метка выхода не разобрана, свойств нет или выход не позже старта —
+  unknown; ActiveState не inactive — red; ок — старт в окне, ActiveState
+  inactive, Result=success, ExecMainCode == 1 (CLD_EXITED),
+  ExecMainStatus == 0 и выход позже старта.
+
+Любой источник собирается под ОДНОЙ обёрткой: любое исключение (Exception,
+включая RecursionError, UnicodeDecodeError, ValueError) — unknown этого
+источника с коротким типом ошибки, остальные источники собираются, строка
+доставляется; разрозненных except по источникам нет.
+
+Граница доверия: night.json пишет только наш night_shift_run через
+json.dump, ответы GitHub считаются внутренне согласованными; повтор ключей
+в JSON и подобная порча — вне цели.
+
+Строка: «Ночь <key>: всё зелёное» или «Ночь <key>: НЕ зелёное — <имя>:
+<статус> [ссылка]; ...» (для GitHub — html_url запуска); hollywool-ru без
+запуска в окне — «не подключён ночной запуск», и это тоже НЕ зелёное: его
+тесты ночью не проверены. Каждый компонент в строке ограничен: detail —
+через _clip до 200 знаков, ссылка — до 200, общая обрезка 1500 больше не
+съедает следующие источники. Перед стоком строка очищается одной функцией:
+управляющие символы (включая перевод строки и нулевой байт) заменяются
+пробелом, длина
+ограничена 1500 символами. Не зелёная ночь — не ошибка юнита: тревога —
+сама строка, код 0, если она доставлена.
+
+Бюджет времени: один абсолютный срок программы 240 с (TimeoutStartSec
+юнита — 5 мин); одна функция call_timeout() = min(30, deadline - 60 - now)
+— её получает КАЖДЫЙ вызов сбора, включая каждую страницу gh, systemctl и
+чтение night.json (отдельным потоком с join(timeout));
+если она <= 0 — вызов не делается, источник unknown «нет времени»: на
+доставку остаётся не меньше 60 с, строка всё равно собирается и
+доставляется. Доставка получает исходный deadline (time.monotonic):
+перед ожиданием замка, show и set hw_duties пересчитывает остаток до
+него. --print не зовёт orca вовсе: печать строки без доставки.
+
+Доставка — как у сторожа дел (tools/hw-run/hw_duties.py): реестр
+config/regular-duties.yaml через hw_duties.load_registry, затем
+deliver_sink; show → merge → set комментария карточки Orca идут под общим
+flock (~/.local/state/hw-run/duties/sink.lock) — сторож дел и эта строка
+не затирают комментарий друг друга (сторож без срока сохраняет свои
+прежние таймауты). Коды выхода: 0 — строка доставлена (или --print);
+1 — сток отказал; 2 — неожиданная ошибка самой программы.
+
+Живое время — только в CLI. stdlib + модули репозитория. Денег, заказов и
+секретов не касается: чтение GitHub Actions, файла ночи и свойств юнита
+плюс одна строка в сток.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pwd
+import re
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+# hw_duties — модуль репозитория из tools/hw-run (доставка как у сторожа дел)
+if str(REPO_ROOT / "tools" / "hw-run") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "tools" / "hw-run"))
+
+from night_shift import STEP_FULL  # noqa: E402
+import hw_duties  # noqa: E402
+
+TZ = ZoneInfo("Europe/Paris")
+WINDOW_END_HOUR = 7
+WINDOW_START_HOUR = 23
+TOTAL_BUDGET_S = 240.0        # общий срок программы; TimeoutStartSec юнита — 5 мин
+DELIVERY_RESERVE_S = 60.0     # минимум, резервируемый на доставку строки
+RUN_TIMEOUT_S = 30.0
+LINE_MAX_CHARS = 1500         # итоговая строка длиннее не доставляется
+CLIP_MARK = "…обрезано"       # видимая пометка обрезки строки
+GH_PER_PAGE = 100
+GH_MAX_PAGES = 10             # страниц по 100: ночному окну хватает с запасом
+DETAIL_LIMIT = 80
+COMPONENT_PART_MAX = 200      # detail и ссылка одного компонента в строке
+
+# Обязательные задания последней попытки по именам, а не «минимум N»:
+# нет обязательного задания — не зелёное, «нет задания <имя>».
+REQUIRED_JOBS = {
+    "Vostos007/hollywool-agents": ("window-check", "full-suite (1/2)",
+                                    "full-suite (2/2)"),
+    "Vostos007/shopware": ("route / route", "nightly-full"),
+    "Vostos007/hollywool-ru": ("nightly-full",),
+}
+
+# его nightly никто не запускает по расписанию: без запуска в окне —
+# «не подключён ночной запуск» — НЕ зелёное (решение 11.12)
+RU_REPO = "Vostos007/hollywool-ru"
+
+CI_NIGHT_NAME = "ci-night-shift"
+HW_RUN_NIGHT_NAME = "hw-run-night"
+HW_RUN_NIGHT_UNIT = "hw-run-night.service"
+
+STATUS_OK = "ok"
+STATUS_RUNNING = "running"
+STATUS_MISSING = "missing"
+STATUS_RED = "red"
+STATUS_UNKNOWN = "unknown"
+
+WORD_RUNNING = "ещё идёт"
+WORD_MISSING = "прогон отсутствует"
+WORD_NO_FILE = "нет файла"
+WORD_NO_NIGHT_DATA = "нет данных о ночном запуске"
+WORD_SKIPPED = "пропущен"
+WORD_RED = "провален"
+WORD_UNKNOWN = "неизвестно"
+WORD_NO_TIME = "нет времени"
+WORD_NOT_CONNECTED = "не подключён ночной запуск"
+
+# systemd печатает метки старта и выхода в зоне хоста; ночь живёт в
+# Europe/Paris, сокращения её зон известны, прочее — честное «неизвестно»
+SYSTEMD_TZ_HOURS = {"CET": 1, "CEST": 2, "UTC": 0, "GMT": 0}
+
+
+# --- общие помощники ------------------------------------------------------------------------------
+
+
+def _run(argv, timeout=RUN_TIMEOUT_S) -> tuple[int, str, str]:
+    """Единственная точка внешних вызовов: gh, systemctl. Тесты её подменяют."""
+    argv = [str(a) for a in argv]
+    try:
+        proc = subprocess.run(argv, timeout=timeout, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, errors="replace",
+                              check=False)
+    except subprocess.TimeoutExpired:
+        return 124, "", "таймаут"
+    except OSError as exc:
+        return 127, "", f"{exc.__class__.__name__}: {exc}"
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+class BudgetRunner:
+    """Все внешние вызовы программы через один бюджет (240 с). Одна функция
+    call_timeout() = min(30, deadline - 60 - now) — таймаут КАЖДОГО вызова
+    сбора, включая каждую страницу gh и systemctl; <= 0 — вызов не делается
+    (rc 124, «нет времени»), источник — unknown «нет времени»: на доставку
+    остаётся не меньше 60 с. deadline — абсолютный срок программы
+    (time.monotonic): доставка получает исходный deadline и пересчитывает
+    остаток перед каждым своим шагом."""
+
+    def __init__(self, budget_s: float = TOTAL_BUDGET_S):
+        self._deadline = time.monotonic() + budget_s
+
+    @property
+    def deadline(self) -> float:
+        """Абсолютный срок программы (time.monotonic), уходит в доставку."""
+        return self._deadline
+
+    def call_timeout(self) -> float:
+        """Таймаут одного вызова сбора: min(30, deadline - 60 - now) —
+        60 с всегда резервируются на доставку строки."""
+        return min(RUN_TIMEOUT_S,
+                   self._deadline - DELIVERY_RESERVE_S - time.monotonic())
+
+    def run(self, argv) -> tuple[int, str, str]:
+        timeout = self.call_timeout()
+        if timeout <= 0:
+            return 124, "", WORD_NO_TIME
+        return _run(argv, timeout)
+
+
+def _now() -> datetime:
+    return datetime.now(TZ)
+
+
+def _to_paris(now: datetime) -> datetime:
+    """Naive now считается уже парижским, aware переводится в Paris."""
+    return now.astimezone(TZ) if now.tzinfo else now.replace(tzinfo=TZ)
+
+
+def night_window(now: datetime) -> tuple[datetime, datetime, str]:
+    """Окно последней закрывшейся ночи [23:00 накануне, 07:00) Europe/Paris.
+
+    Границы — календарные по стенке Парижа (ZoneInfo): end — последние
+    07:00 <= now, start — 23:00 предыдущих календарных суток; в ночь
+    перевода часов окно длится 7 или 9 часов, а не всегда 8. Сравнение
+    мгновений — в UTC (aware datetime), key — дата end. 07:09 11.12 — ночь
+    «2026-12-11», 06:59 11.12 — ещё «2026-12-10»."""
+    paris = _to_paris(now)
+    end = paris.replace(hour=WINDOW_END_HOUR, minute=0, second=0, microsecond=0)
+    if end > paris:
+        end = end - timedelta(days=1)
+    # сутки назад по календарю и 23:00 по стенке: ZoneInfo сама держит
+    # смещение каждой границы (28.03 23:00 CET, 24.10 23:00 CEST)
+    start = (end - timedelta(days=1)).replace(
+        hour=WINDOW_START_HOUR, minute=0, second=0, microsecond=0)
+    return start, end, end.date().isoformat()
+
+
+def _iso_utc(moment: datetime) -> str:
+    """ISO UTC для фильтра created=<start>..<end> в API GitHub."""
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _clip(value, limit=DETAIL_LIMIT) -> str:
+    text = value if isinstance(value, str) else str(value)
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _clean_line(line: str) -> str:
+    """Одна функция очистки итоговой строки перед стоком: управляющие
+    символы (Unicode Cc, включая перевод строки и нулевой байт)
+    заменяются пробелом, длина — не больше LINE_MAX_CHARS."""
+    line = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", line)
+    if len(line) > LINE_MAX_CHARS:  # обрезка всегда видна (круг 6)
+        line = line[:LINE_MAX_CHARS - len(CLIP_MARK)] + CLIP_MARK
+    return line
+
+
+def _created_at(run) -> datetime | None:
+    """created_at из ответа GitHub в aware datetime — только если в строке
+    есть явный часовой пояс («…Z» или смещение): без пояса мгновение
+    неопределимо, UTC не подставляется молча (None)."""
+    raw = run.get("created_at") if isinstance(run, dict) else None
+    if not isinstance(raw, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def _component(name: str, status: str, detail=None, url=None) -> dict:
+    return {"name": name, "status": status, "detail": detail, "url": url}
+
+
+# --- GitHub: nightly.yml ----------------------------------------------------------------------------
+
+
+def _gh_pages(base_url: str, runner: BudgetRunner, list_key: str):
+    """Все страницы ответа gh api (per_page=100): (список, None) либо
+    (None, причина отказа gh; «нет времени» — когда вызов не делался).
+    Порченый ответ (не JSON, не словарь со списком) бросает исключение —
+    его ловит общая обёртка сбора источника и отдаёт unknown с типом
+    ошибки (граница доверия: ответы GitHub считаются внутренне
+    согласованными). Страница короче per_page — последняя; больше
+    GH_MAX_PAGES полных страниц — тоже причина: усечённый список молча
+    не отдаётся."""
+    items: list = []
+    for page in range(1, GH_MAX_PAGES + 1):
+        rc, out, err = runner.run(["gh", "api", f"{base_url}&page={page}"])
+        if rc != 0:
+            return None, err or f"gh rc={rc}"
+        data = json.loads(out)
+        page_items = data[list_key]
+        items.extend(page_items)
+        if len(page_items) < GH_PER_PAGE:
+            return items, None
+    return None, f"больше {GH_MAX_PAGES} страниц ответа"
+
+
+def _github_component(repo: str, required_jobs: tuple[str, ...],
+                      start, end, runner: BudgetRunner) -> dict:
+    name = repo.split("/")[-1]
+    runs_url = (f"repos/{repo}/actions/workflows/nightly.yml/runs"
+                f"?branch=main&created={_iso_utc(start)}..{_iso_utc(end)}"
+                f"&per_page={GH_PER_PAGE}")
+    runs, error = _gh_pages(runs_url, runner, "workflow_runs")
+    if error:
+        return _component(name, STATUS_UNKNOWN, error)
+    # выбор запуска: окно — по created_at с явной зоной; у каждого запуска
+    # В ОКНЕ — валидный положительный int id, иначе unknown для репо, не
+    # пропуск молча (запуски вне окна id не проверяются: не выбираются);
+    # ничья по максимальному created_at — unknown: «первый попавшийся»
+    # был бы произволом
+    in_window = []
+    for run in runs:
+        created = _created_at(run)
+        if created is None:
+            return _component(name, STATUS_UNKNOWN,
+                              "запись запуска без created_at с зоной")
+        if start <= created < end:
+            run_id = run.get("id")
+            if isinstance(run_id, bool) or not isinstance(run_id, int) \
+                    or run_id < 1:
+                return _component(name, STATUS_UNKNOWN,
+                                  "запуск в окне без положительного int id")
+            in_window.append((run, created))
+    if not in_window:
+        # hollywool-ru: nightly никто не запускает по расписанию (cron ни
+        # разу не срабатывал, таймер запуска ставится только для
+        # hollywool-agents) — «не подключён ночной запуск» вместо «прогон
+        # отсутствует»; это НЕ зелёное (тесты ночью не проверены)
+        detail = WORD_NOT_CONNECTED if repo == RU_REPO else None
+        return _component(name, STATUS_MISSING, detail)
+    best_at = max(created for _run, created in in_window)
+    top = [run for run, created in in_window if created == best_at]
+    if len(top) > 1:
+        return _component(name, STATUS_UNKNOWN,
+                          "два запуска с одинаковым created_at")
+    best = top[0]
+    url = best.get("html_url")
+    if not isinstance(url, str):
+        url = None
+    if best.get("status") != "completed":
+        return _component(name, STATUS_RUNNING, url=url)
+    conclusion = best.get("conclusion")
+    if conclusion != "success":
+        # общий итог самого GitHub: с ним не зелёное (он покрывает
+        # непрочитанные страницы, дубли имён, расхождения счётчиков) —
+        # задания не спрашиваются
+        return _component(name, STATUS_RED,
+                          WORD_SKIPPED if conclusion == "skipped"
+                          else str(conclusion), url)
+    attempt = best.get("run_attempt")
+    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1:
+        # попытка обязательна: единица молча не подставляется
+        return _component(name, STATUS_UNKNOWN,
+                          "нет целого положительного run_attempt")
+    jobs_url = (f"repos/{repo}/actions/runs/{best['id']}/attempts/{attempt}"
+                f"/jobs?per_page={GH_PER_PAGE}")
+    jobs, error = _gh_pages(jobs_url, runner, "jobs")
+    if error:
+        return _component(name, STATUS_UNKNOWN, error, url)
+    # зелёное: каждое обязательное имя — среди заданий попытки с conclusion
+    # success (ловит пропущенный skipped набор при зелёном итоге запуска);
+    # прочие записи заданий не разбираются — общий итог запуска их покрывает
+    conclusions = {job.get("name"): job.get("conclusion") for job in jobs}
+    reasons = []
+    for job_name in required_jobs:
+        conclusion = conclusions.get(job_name)
+        if conclusion == "success":
+            continue
+        reason = (f"нет задания {job_name}" if conclusion is None else
+                  WORD_SKIPPED if conclusion == "skipped"
+                  else str(conclusion))
+        if reason not in reasons:
+            reasons.append(reason)
+    if not reasons:
+        return _component(name, STATUS_OK, url=url)
+    return _component(name, STATUS_RED, "; ".join(reasons), url)
+
+
+# --- ci-night-shift: night.json ---------------------------------------------------------------------
+
+
+def _home() -> Path:
+    return Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+
+def _parse_started_at(raw):
+    """started_at (ISO) — принимается только датой-временем со временем и
+    явным смещением (Z или +hh:mm): без пояса мгновение неопределимо,
+    UTC молча не подставляется (None)."""
+    if not isinstance(raw, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def _ci_night_shift_component(start, end, runner: BudgetRunner) -> dict:
+    """Весь сбор под call_timeout(): чтение — в отдельном потоке с
+    join(timeout), не дождались — unknown «нет времени»; нет файла —
+    unknown «нет файла» (о самом прогоне сказать нечего, это не missing);
+    прочие ошибки чтения (OSError, не-UTF-8) и не-JSON бросают исключение —
+    их ловит общая обёртка сбора источника: unknown с типом ошибки."""
+    timeout = runner.call_timeout()
+    if timeout <= 0:
+        return _component(CI_NIGHT_NAME, STATUS_UNKNOWN, WORD_NO_TIME)
+    outcome = {}
+
+    def _read():
+        try:
+            # и поиск дома (getpwuid может зависнуть на NSS) — в потоке под сроком
+            path = _home() / ".local" / "state" / "hw-morning" / "night.json"
+            outcome["text"] = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            outcome["missing"] = True
+        except Exception as exc:  # KeyError, OSError, не-UTF-8 — наружу
+            outcome["exc"] = exc
+
+    reader = threading.Thread(target=_read, daemon=True)
+    reader.start()
+    reader.join(timeout)
+    if reader.is_alive():
+        return _component(CI_NIGHT_NAME, STATUS_UNKNOWN, WORD_NO_TIME)
+    if outcome.get("missing"):
+        return _component(CI_NIGHT_NAME, STATUS_UNKNOWN, WORD_NO_FILE)
+    if "exc" in outcome:
+        raise outcome["exc"]
+    if runner.call_timeout() <= 0:  # разбор тоже под сроком сбора
+        return _component(CI_NIGHT_NAME, STATUS_UNKNOWN, WORD_NO_TIME)
+    data = json.loads(outcome["text"])
+    if not isinstance(data, dict):
+        return _component(CI_NIGHT_NAME, STATUS_UNKNOWN, "не словарь")
+    started_raw = data.get("started_at")
+    if started_raw is None:
+        return _component(CI_NIGHT_NAME, STATUS_UNKNOWN, "старый формат")
+    started = _parse_started_at(started_raw)
+    if started is None:
+        return _component(CI_NIGHT_NAME, STATUS_UNKNOWN, "started_at не разобран")
+    if not start <= started < end:
+        return _component(CI_NIGHT_NAME, STATUS_MISSING)
+    repo = data.get("repo")
+    sha = data.get("sha")
+    if not isinstance(repo, str) or not repo:
+        return _component(CI_NIGHT_NAME, STATUS_UNKNOWN, "нет верхнего repo")
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
+        return _component(CI_NIGHT_NAME, STATUS_UNKNOWN, "sha не 40 hex")
+    steps = data.get("steps")
+    if not isinstance(steps, list):
+        return _component(CI_NIGHT_NAME, STATUS_UNKNOWN, "нет списка шагов")
+    fulls = [s for s in steps
+             if isinstance(s, dict) and s.get("step") == STEP_FULL]
+    if len(fulls) != 1:
+        return _component(CI_NIGHT_NAME, STATUS_UNKNOWN,
+                          f"шагов full: {len(fulls)}")
+    full = fulls[0]
+    if full.get("repo") != repo or full.get("sha") != sha:
+        return _component(CI_NIGHT_NAME, STATUS_UNKNOWN,
+                          "шаг full не из этой смены")
+    result = full.get("result")
+    if result is True:
+        return _component(CI_NIGHT_NAME, STATUS_OK)
+    return _component(CI_NIGHT_NAME, STATUS_RED,
+                      _clip(result) if result else "итог шага full не истинен")
+
+
+# --- hw-run-night.service ---------------------------------------------------------------------------
+
+
+def _systemd_prop(out: str, name: str) -> str | None:
+    prefix = name + "="
+    for line in out.splitlines():
+        if line.startswith(prefix):
+            return line[len(prefix):]
+    return None
+
+
+def _parse_systemd_time(text: str) -> datetime | None:
+    """«Fri 2026-12-11 00:00:00 CET» → aware datetime (смещение — по
+    сокращению зоны); незнакомый формат или зона — None, это «неизвестно»."""
+    parts = text.split()
+    if len(parts) == 4:
+        _weekday, date_s, time_s, zone = parts
+    elif len(parts) == 3:
+        date_s, time_s, zone = parts
+    else:
+        return None
+    hours = SYSTEMD_TZ_HOURS.get(zone)
+    if hours is None:
+        return None
+    try:
+        naive = datetime.fromisoformat(f"{date_s}T{time_s}")
+    except ValueError:
+        return None
+    return naive.replace(tzinfo=timezone(timedelta(hours=hours)))
+
+
+def _hw_run_night_component(start, end, runner: BudgetRunner) -> dict:
+    rc, out, err = runner.run(
+        ["systemctl", "--user", "show", HW_RUN_NIGHT_UNIT,
+         "-p", "ActiveState", "-p", "Result",
+         "-p", "ExecMainStartTimestamp", "-p", "ExecMainExitTimestamp",
+         "-p", "ExecMainCode", "-p", "ExecMainStatus"])
+    if rc != 0:
+        return _component(HW_RUN_NIGHT_NAME, STATUS_UNKNOWN,
+                          err or f"systemctl rc={rc}")
+    active = _systemd_prop(out, "ActiveState")
+    result = _systemd_prop(out, "Result")
+    started_raw = _systemd_prop(out, "ExecMainStartTimestamp")
+    exit_raw = _systemd_prop(out, "ExecMainExitTimestamp")
+    main_code = _systemd_prop(out, "ExecMainCode")
+    main_status = _systemd_prop(out, "ExecMainStatus")
+    if None in (active, result, started_raw, exit_raw, main_code, main_status):
+        return _component(HW_RUN_NIGHT_NAME, STATUS_UNKNOWN, "нет свойств юнита")
+    # порядок: сначала время старта и окно — «ещё идёт» только для старта
+    # в окне, старт вне окна — «нет данных», даже если юнит сейчас активен
+    # (дневной перезапуск, перезагрузка); пустая метка — юнит не запускался
+    # (после перезагрузки метки пусты), Result=success у незапускавшегося
+    # юнита — значение по умолчанию, поэтому старт проверяется раньше итога
+    if not started_raw.strip():
+        return _component(HW_RUN_NIGHT_NAME, STATUS_MISSING, WORD_NO_NIGHT_DATA)
+    started = _parse_systemd_time(started_raw)
+    if started is None:
+        return _component(HW_RUN_NIGHT_NAME, STATUS_UNKNOWN,
+                          f"метка старта не разобрана: {_clip(started_raw, 40)}")
+    if not start <= started < end:
+        return _component(HW_RUN_NIGHT_NAME, STATUS_MISSING, WORD_NO_NIGHT_DATA)
+    if active in ("active", "activating"):
+        return _component(HW_RUN_NIGHT_NAME, STATUS_RUNNING)
+    # после ветки running — сначала ЯВНЫЕ признаки отказа (Result != success,
+    # ExecMainCode != 1/CLD_EXITED, ExecMainStatus != 0): красное; снимок
+    # после reset-failed (Result=success, ExecMainStatus=1, старт и выход в
+    # одну секунду) честно красный, а не «неизвестно» из-за равных меток;
+    # только потом сравнение меток времени выхода как условие зелёного
+    if result != "success":
+        return _component(HW_RUN_NIGHT_NAME, STATUS_RED, f"Result={result}")
+    if main_code.strip() not in ("1", "CLD_EXITED"):
+        return _component(HW_RUN_NIGHT_NAME, STATUS_RED,
+                          f"ExecMainCode={main_code.strip()}")
+    if main_status.strip() != "0":
+        return _component(HW_RUN_NIGHT_NAME, STATUS_RED,
+                          f"ExecMainStatus={main_status.strip()}")
+    # зелёное: ActiveState inactive, выход позже старта, Result=success,
+    # ExecMainCode == 1 (CLD_EXITED — systemctl show печатает числом, слово
+    # тоже принимается) и ExecMainStatus == 0
+    exit_time = _parse_systemd_time(exit_raw) if exit_raw.strip() else None
+    if exit_time is None:
+        return _component(HW_RUN_NIGHT_NAME, STATUS_UNKNOWN, "нет времени выхода")
+    if exit_time <= started:
+        return _component(HW_RUN_NIGHT_NAME, STATUS_UNKNOWN,
+                          "выход не позже старта")
+    if active != "inactive":
+        return _component(HW_RUN_NIGHT_NAME, STATUS_RED, f"ActiveState={active}")
+    return _component(HW_RUN_NIGHT_NAME, STATUS_OK)
+
+
+# --- строка и доставка ------------------------------------------------------------------------------
+
+
+def _status_text(component) -> str:
+    status = component["status"]
+    if status == STATUS_RUNNING:
+        return WORD_RUNNING
+    if status == STATUS_MISSING:
+        return _clip(component["detail"] or WORD_MISSING, COMPONENT_PART_MAX)
+    if status == STATUS_UNKNOWN:
+        return f"{WORD_UNKNOWN}: {_clip(component['detail'], COMPONENT_PART_MAX)}"
+    if status == STATUS_RED:
+        if component["detail"] == WORD_SKIPPED:
+            return WORD_SKIPPED
+        return f"{WORD_RED}: {_clip(component['detail'], COMPONENT_PART_MAX)}"
+    return "зелёный"
+
+
+def _component_text(component) -> str:
+    text = f"{component['name']}: {_status_text(component)}"
+    if component["url"]:
+        text += f" ({_clip(component['url'], COMPONENT_PART_MAX)})"
+    return text
+
+
+def verdict(now: datetime, runner: BudgetRunner | None = None) -> dict:
+    """Итог последней закрывшейся ночи: {key, start, end, components, line};
+    start и end — в UTC (мгновения для сравнения)."""
+    if runner is None:
+        runner = BudgetRunner()
+    start, end, key = night_window(now)
+    start, end = start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+
+    def collect(name: str, source) -> dict:
+        """Единственная обёртка сбора источника (правило 2 круга 4): без
+        времени (call_timeout() <= 0) — unknown «нет времени», вызов не
+        делается; любое исключение (Exception, включая RecursionError,
+        UnicodeDecodeError, ValueError) — unknown с коротким типом ошибки;
+        остальные источники собираются, строка доставляется."""
+        if runner.call_timeout() <= 0:
+            return _component(name, STATUS_UNKNOWN, WORD_NO_TIME)
+        try:
+            return source()
+        except Exception as exc:  # одна обёртка на источник — см. docstring
+            return _component(name, STATUS_UNKNOWN, type(exc).__name__)
+
+    components = []
+    for repo, required in REQUIRED_JOBS.items():
+        components.append(collect(
+            repo.split("/")[-1],
+            lambda repo=repo, required=required:
+                _github_component(repo, required, start, end, runner)))
+    components.append(collect(CI_NIGHT_NAME,
+                              lambda: _ci_night_shift_component(start, end,
+                                                                runner)))
+    components.append(collect(HW_RUN_NIGHT_NAME,
+                              lambda: _hw_run_night_component(start, end,
+                                                              runner)))
+    # hollywool-ru «не подключён ночной запуск» — тоже причина НЕ зелёного:
+    # его тесты ночью не проверены (решение 11.12, заметка наблюдателя)
+    not_ok = [c for c in components if c["status"] != STATUS_OK]
+    if not_ok:
+        line = (f"Ночь {key}: НЕ зелёное — "
+                + "; ".join(_component_text(c) for c in not_ok))
+    else:
+        line = f"Ночь {key}: всё зелёное"
+    return {"key": key, "start": start, "end": end,
+            "components": components, "line": _clean_line(line)}
+
+
+def _deliver(message: str, registry_path=None,
+             runner: BudgetRunner | None = None) -> bool:
+    """Доставка как у сторожа дел: load_registry + deliver_sink (orca-путь —
+    show → merge → set под общим замком sink.lock). Срок программы
+    (deadline BudgetRunner) передаётся в deliver_sink: перед ожиданием
+    замка, show и set остаток пересчитывается до него; без runner — прежние
+    таймауты сторожа. False — сток отказал (включая нечитаемую карточку и
+    не взятый замок)."""
+    registry = hw_duties.load_registry(registry_path)
+    deadline = runner.deadline if runner is not None else None
+    try:
+        return hw_duties.deliver_sink(registry, None, message,
+                                       timeout_s=hw_duties.SINK_TIMEOUT_S,
+                                       deadline=deadline)
+    except hw_duties.SinkUnreadable as exc:
+        print(f"сток: прежний комментарий карточки не прочитан ({exc})",
+              file=sys.stderr)
+        return False
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="night_verdict",
+        description="Утренняя строка итога ночи: читает GitHub, итог ночной "
+                    "смены и hw-run-night, доставляет одну строку в сток "
+                    "реестра дел.")
+    parser.add_argument("--print", action="store_true",
+                        help="только напечатать строку, без доставки "
+                             "(ручная проверка)")
+    args = parser.parse_args(argv)
+    runner = BudgetRunner()
+    try:
+        data = verdict(_now(), runner=runner)
+    except Exception as exc:  # gh, файлы и юнит дают «неизвестно»; сюда
+        # попадает только собственный сбой программы
+        print(f"ОТКАЗ: {exc}", file=sys.stderr)
+        return 2
+    print(data["line"])
+    if args.print:
+        return 0
+    try:
+        delivered = _deliver(data["line"], runner=runner)
+    except hw_duties.DutiesError as exc:
+        print(f"реестр доставки не читается: {exc}", file=sys.stderr)
+        return 2
+    if not delivered:
+        print("сток не принял строку: повтор следующим срабатыванием таймера, "
+              "отказ будит OnFailure", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

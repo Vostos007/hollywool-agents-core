@@ -1,0 +1,292 @@
+diff --git a/plugins/codex/scripts/app-server-broker.mjs b/plugins/codex/scripts/app-server-broker.mjs
+index 635c8ed..06bd896 100644
+--- a/plugins/codex/scripts/app-server-broker.mjs
++++ b/plugins/codex/scripts/app-server-broker.mjs
+@@ -134,6 +134,9 @@ async function main() {
+   // Mirror downstream ownership so one client cannot release another client's thread.
+   const socketThreadIds = new Map();
+   const threadSockets = new Map();
++  // Keep causal edges only while both endpoints have downstream owners. A
++  // later parent resume must inherit children just as an earlier resume does.
++  const threadChildren = new Map();
+   const pendingUnsubscribes = new Map();
+   const unsubscribeRetryTimers = new Map();
+   // Threads a socket claimed for a request that has not succeeded yet, plus any
+@@ -170,7 +173,17 @@ async function main() {
+     return true;
+   }
+ 
+-  function removeThreadOwner(socket, threadId) {
++  function pruneThreadRelationships(threadId) {
++    threadChildren.delete(threadId);
++    for (const [parentId, children] of threadChildren) {
++      children.delete(threadId);
++      if (children.size === 0) {
++        threadChildren.delete(parentId);
++      }
++    }
++  }
++
++  function removeThreadOwner(socket, threadId, preserveRelationships = false) {
+     const ownedThreadIds = socketThreadIds.get(socket);
+     if (!ownedThreadIds?.delete(threadId)) {
+       return false;
+@@ -183,10 +196,28 @@ async function main() {
+     owners?.delete(socket);
+     if (owners?.size === 0) {
+       threadSockets.delete(threadId);
++      if (!preserveRelationships) {
++        pruneThreadRelationships(threadId);
++      }
+     }
+     return true;
+   }
+ 
++  function inheritKnownChildren(socket, roots, inheritedThreadIds) {
++    const visited = new Set(roots);
++    for (const parentId of visited) {
++      for (const childId of threadChildren.get(parentId) ?? []) {
++        if (visited.has(childId) || pendingUnsubscribes.has(childId) || !threadSockets.has(childId)) {
++          continue;
++        }
++        visited.add(childId);
++        if (addThreadOwner(socket, childId)) {
++          inheritedThreadIds.add(childId);
++        }
++      }
++    }
++  }
++
+   function requestThreadUnsubscribe(threadId) {
+     // A request that has already been sent is never reused: the thread may have
+     // been reacquired and released again while it was in flight. A request that
+@@ -305,6 +336,12 @@ async function main() {
+         // subscription is going away. Do not hand it to new owners.
+         continue;
+       }
++      let children = threadChildren.get(sourceThreadId);
++      if (!children) {
++        children = new Set();
++        threadChildren.set(sourceThreadId, children);
++      }
++      children.add(subscribedThreadId);
+       for (const socket of sourceOwners) {
+         if (addThreadOwner(socket, subscribedThreadId)) {
+           // Ownership inherited through a claim that has not succeeded yet is
+@@ -337,7 +374,9 @@ async function main() {
+       return outcome?.result ?? { status: "notSubscribed" };
+     }
+ 
+-    removeThreadOwner(socket, threadId);
++    // A failed explicit unsubscribe restores ownership, so preserve its causal
++    // edges until the request succeeds (or the requester is gone).
++    removeThreadOwner(socket, threadId, true);
+     if (threadSockets.has(threadId)) {
+       return { status: "unsubscribed" };
+     }
+@@ -350,9 +389,15 @@ async function main() {
+         // The requester is gone, so nobody will retry on its behalf. Fall back
+         // to the automatic cleanup path for the now-unowned thread.
+         scheduleUnsubscribeRetry(threadId, 0);
++        if (!threadSockets.has(threadId)) {
++          pruneThreadRelationships(threadId);
++        }
+       }
+       throw outcome.error;
+     }
++    if (!threadSockets.has(threadId)) {
++      pruneThreadRelationships(threadId);
++    }
+     return outcome?.result ?? { status: "unsubscribed" };
+   }
+ 
+@@ -491,6 +536,7 @@ async function main() {
+       const claim = { threadIds: addedProvisionalThreadIds, inheritedThreadIds: new Set() };
+       if (addedProvisionalThreadIds.size > 0) {
+         provisionalClaims.set(socket, claim);
++        inheritKnownChildren(socket, addedProvisionalThreadIds, claim.inheritedThreadIds);
+       }
+       const rollBackClaim = () => {
+         if (provisionalClaims.get(socket) === claim) {
+diff --git a/plugins/codex/scripts/lib/codex.mjs b/plugins/codex/scripts/lib/codex.mjs
+index fead00c..13f3317 100644
+--- a/plugins/codex/scripts/lib/codex.mjs
++++ b/plugins/codex/scripts/lib/codex.mjs
+@@ -589,7 +589,7 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
+       state.threadTurnIds.set(state.threadId, state.turnId);
+     }
+     for (const message of state.bufferedNotifications) {
+-      if (belongsToTurn(state, message)) {
++      if (message.method === "thread/started" || message.method === "thread/name/updated" || belongsToTurn(state, message)) {
+         applyTurnNotification(state, message);
+       } else {
+         if (previousHandler) {
+diff --git a/tests/broker-subscriptions.test.mjs b/tests/broker-subscriptions.test.mjs
+index 93b1998..dd4d4d1 100644
+--- a/tests/broker-subscriptions.test.mjs
++++ b/tests/broker-subscriptions.test.mjs
+@@ -782,3 +782,91 @@ test("broker retries cleanup when a client disconnects during a failing explicit
+   await waitForUnsubscribes(broker.statePath, [threadId, threadId]);
+   assert.deepEqual(readState(broker.statePath).subscriptions, []);
+ });
++
++test("broker preserves an existing child when another client resumes its shared parent", async (t) => {
++  const broker = startBroker("with-subagent");
++  t.after(() => broker.stop());
++  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
++  const first = await connectClient(broker.socketPath);
++  const parentId = (await first.request("thread/start", { cwd: process.cwd(), ephemeral: false })).thread.id;
++  await first.request("turn/start", { threadId: parentId, input: [{ type: "text", text: "delegate" }] });
++  assert.ok(await first.waitForNotification((m) => m.method === "turn/completed" && m.params?.threadId === parentId));
++  const child = readState(broker.statePath).threads.find((thread) => thread.parentThreadId === parentId);
++  assert.ok(child, "subagent thread never started");
++  const second = await connectClient(broker.socketPath);
++  await second.request("thread/resume", { threadId: parentId });
++  await first.end();
++  await delay(200);
++  assert.deepEqual(readState(broker.statePath).subscriptions.sort(), [parentId, child.id].sort());
++  assert.deepEqual(readState(broker.statePath).unsubscribeRequests, []);
++  await second.end();
++  await waitForUnsubscribes(broker.statePath, [parentId, child.id]);
++});
++
++test("broker releases a root returned after its downstream disconnects", async (t) => {
++  const broker = startBroker("thread-start-delayed");
++  t.after(() => broker.stop());
++  assert.equal(await broker.listening(), true);
++  const client = await connectClient(broker.socketPath);
++  void client.request("thread/start", { cwd: process.cwd(), ephemeral: true }).catch(() => {});
++  assert.equal(await waitFor(() => readState(broker.statePath)?.subscriptions.length === 1), true);
++  const threadId = readState(broker.statePath).subscriptions[0];
++  client.destroy();
++  await waitForUnsubscribes(broker.statePath, [threadId]);
++  assert.deepEqual(readState(broker.statePath).subscriptions, []);
++});
++
++test("broker releases a resume whose downstream disconnects during the unsubscribe gate", async (t) => {
++  const broker = startBroker("unsubscribe-delayed");
++  t.after(() => broker.stop());
++  assert.equal(await broker.listening(), true);
++  const first = await connectClient(broker.socketPath);
++  const threadId = (await first.request("thread/start", { cwd: process.cwd(), ephemeral: false })).thread.id;
++  await first.end();
++  assert.equal(await waitFor(() => readState(broker.statePath)?.unsubscribeRequests.length === 1), true);
++  const second = await connectClient(broker.socketPath);
++  void second.request("thread/resume", { threadId }).catch(() => {});
++  await delay(50);
++  second.destroy();
++  assert.equal(await waitFor(() => {
++    const state = readState(broker.statePath);
++    return state?.requestOrder?.includes("thread/resume") && state?.subscriptions?.length === 0
++      && state?.requestOrder.filter((item) => item === "unsubscribe:response").length >= 2;
++  }), true, "late resume subscription was retained after disconnect in gate");
++});
++
++test("broker rolls back existing descendants acquired by a failed parent resume", async (t) => {
++  const broker = startBroker("with-subagent");
++  t.after(() => broker.stop());
++  assert.equal(await broker.listening(), true);
++  const first = await connectClient(broker.socketPath);
++  const threadId = (await first.request("thread/start", { cwd: process.cwd(), ephemeral: false })).thread.id;
++  await first.request("turn/start", { threadId, input: [{ type: "text", text: "delegate" }] });
++  assert.ok(await first.waitForNotification((m) => m.method === "turn/completed" && m.params?.threadId === threadId));
++  const childId = readState(broker.statePath).threads.find((thread) => thread.parentThreadId === threadId).id;
++  const second = await connectClient(broker.socketPath);
++  await assert.rejects(second.request("thread/resume", { threadId, persistFullHistory: true }));
++  await first.end();
++  await waitForUnsubscribes(broker.statePath, [threadId, childId]);
++  assert.deepEqual(readState(broker.statePath).subscriptions, []);
++  await second.end();
++});
++
++test("broker preserves restored child relationships after an explicit unsubscribe fails", async (t) => {
++  const broker = startBroker("with-subagent-unsubscribe-fails-once");
++  t.after(() => broker.stop());
++  assert.equal(await broker.listening(), true);
++  const first = await connectClient(broker.socketPath);
++  const parentId = (await first.request("thread/start", { cwd: process.cwd(), ephemeral: false })).thread.id;
++  await first.request("turn/start", { threadId: parentId, input: [{ type: "text", text: "delegate" }] });
++  assert.ok(await first.waitForNotification((m) => m.method === "turn/completed" && m.params?.threadId === parentId));
++  const childId = readState(broker.statePath).threads.find((thread) => thread.parentThreadId === parentId).id;
++  await assert.rejects(first.request("thread/unsubscribe", { threadId: childId }), /unsubscribe failed/);
++  const second = await connectClient(broker.socketPath);
++  await second.request("thread/resume", { threadId: parentId });
++  await first.end();
++  await delay(200);
++  assert.deepEqual(readState(broker.statePath).subscriptions.sort(), [parentId, childId].sort());
++  await second.end();
++  await waitForUnsubscribes(broker.statePath, [childId, parentId, childId]);
++});
+diff --git a/tests/fake-codex-fixture.mjs b/tests/fake-codex-fixture.mjs
+index 278736e..1167587 100644
+--- a/tests/fake-codex-fixture.mjs
++++ b/tests/fake-codex-fixture.mjs
+@@ -117,7 +117,24 @@ function buildConfigReadResult() {
+   }
+ }
+ 
++let batchedMessages = [];
++let batchTimer = null;
+ function send(message) {
++  if (BEHAVIOR === "with-batched-subagent") {
++    batchedMessages.push(JSON.stringify(message) + "\\n");
++    if (!batchTimer) {
++      batchTimer = setTimeout(() => {
++        process.stdout.write(batchedMessages.join(""));
++        batchedMessages = [];
++        batchTimer = null;
++      }, 0);
++    }
++    return;
++  }
++  if (BEHAVIOR === "thread-start-delayed" && message.result?.thread && message.result?.model) {
++    setTimeout(() => process.stdout.write(JSON.stringify(message) + "\\n"), 150);
++    return;
++  }
+   process.stdout.write(JSON.stringify(message) + "\\n");
+ }
+ 
+@@ -412,7 +429,7 @@ rl.on("line", (line) => {
+         }
+         if (
+           BEHAVIOR === "unsubscribe-fails" ||
+-          (BEHAVIOR === "unsubscribe-fails-once" && state.unsubscribeRequests.length === 1)
++          ((BEHAVIOR === "unsubscribe-fails-once" || BEHAVIOR === "with-subagent-unsubscribe-fails-once") && state.unsubscribeRequests.length === 1)
+         ) {
+           saveState(state);
+           send({ id: message.id, error: { code: -32000, message: "thread unsubscribe failed" } });
+@@ -585,6 +602,8 @@ rl.on("line", (line) => {
+ 
+         if (
+           BEHAVIOR === "with-subagent" ||
++          BEHAVIOR === "with-batched-subagent" ||
++          BEHAVIOR === "with-subagent-unsubscribe-fails-once" ||
+           BEHAVIOR === "with-receiver-only-subagent" ||
+           BEHAVIOR === "with-late-subagent-message" ||
+           BEHAVIOR === "with-subagent-no-main-turn-completed"
+diff --git a/tests/runtime.test.mjs b/tests/runtime.test.mjs
+index 8f27683..4b18b32 100644
+--- a/tests/runtime.test.mjs
++++ b/tests/runtime.test.mjs
+@@ -808,10 +808,11 @@ test("task logs reasoning summaries and assistant messages to the job log", () =
+   assert.match(log, /Handled the requested task/);
+ });
+ 
+-test("task logs subagent reasoning and messages with a subagent prefix", () => {
++for (const behavior of ["with-subagent", "with-batched-subagent"]) {
++test(`task logs subagent reasoning and messages with a subagent prefix (${behavior})`, () => {
+   const repo = makeTempDir();
+   const binDir = makeTempDir();
+-  installFakeCodex(binDir, "with-subagent");
++  installFakeCodex(binDir, behavior);
+   initGitRepo(repo);
+   fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+   run("git", ["add", "README.md"], { cwd: repo });
+@@ -835,6 +836,7 @@ test("task logs subagent reasoning and messages with a subagent prefix", () => {
+     /The design assumes retries are harmless, but they can duplicate side effects without stronger idempotency guarantees\./
+   );
+ });
++}
+ 
+ test("task waits for the main thread to complete before returning the final result", () => {
+   const repo = makeTempDir();

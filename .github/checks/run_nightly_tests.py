@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Ночной шардированный прогон полного набора тестов для .github/workflows/nightly.yml."""
+from __future__ import annotations
+
+import argparse
+import os
+import pathlib
+import re
+import signal
+import sys
+import time
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "orchestration"))
+import hw_permit  # noqa: E402
+
+PARIS_TZ = ZoneInfo("Europe/Paris")
+TEST_DIRS = (
+    "install/tests", "orchestration/tests", "tests",
+    "tools/tests", "tools/hw-run/tests", "tools/memory/tests", "tools/scanner", "tools/repo-split/tests",
+)
+
+
+def in_night_window(now: datetime | None = None) -> bool:
+    dt = now.astimezone(PARIS_TZ) if now is not None else datetime.now(PARIS_TZ)
+    return dt.hour >= 23 or dt.hour < 7
+
+
+# One shard may need to wait for its peer when other projects hold two
+# slots. Keep both budgets inside the job timeout and the Paris window.
+WAIT_SECONDS = 120 * 60
+RUN_SECONDS = 90 * 60
+
+
+def remaining_seconds() -> int:
+    now = datetime.now(PARIS_TZ)
+    end = now.replace(hour=7, minute=0, second=0, microsecond=0)
+    if now.hour >= 23:
+        end += timedelta(days=1)
+    return int(end.timestamp() - now.timestamp())
+
+
+def shard_files(shard_spec: str) -> list[str]:
+    all_tests = [p for d in TEST_DIRS for p in sorted((ROOT / d).glob("test_*.py"))]
+    if not shard_spec:
+        return [str(p.relative_to(ROOT)) for p in all_tests]
+    try:
+        idx_s, total_s = shard_spec.split("/", 1)
+        idx, total = int(idx_s), int(total_s)
+        assert 1 <= idx <= total
+    except Exception as exc:
+        raise ValueError(f"неверный формат --shard {shard_spec!r}, ожидается IDX/TOTAL (напр. 1/2)") from exc
+    return [str(p.relative_to(ROOT)) for i, p in enumerate(all_tests) if (i % total) == (idx - 1)]
+
+
+def checkpoint(path):
+    """Only transport complete opaque records. A failed test vetoes automatic recovery."""
+    if not path or path.is_symlink() or not path.is_file() or path.stat().st_size > 8 * 1024**2:
+        return None
+    lines = path.read_bytes().split(b"\n")[:-1]
+    if len(lines) < 2 or not re.fullmatch(rb"[0-9a-f]{64}", lines[0]):
+        return None
+    if not all(re.fullmatch(rb"[0-9a-f]{64} [0-9a-f]{64}", line) for line in lines[1:]):
+        return None
+    return b"\n".join(lines) + b"\n"
+
+
+def export_progress(progress, prior):
+    try:
+        if data := checkpoint(prior):
+            with (progress / "progress.txt").open("xb") as out:
+                out.write(data)
+            print(f"Saved {len(data.splitlines()) - 1} complete results for a rerun of this shard.")
+    except OSError as exc:
+        print(f"::warning::Could not export progress ({type(exc).__name__}).", file=sys.stderr)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Ночной полный прогон тестов с шардированием.")
+    ap.add_argument("--shard", default="", help="Шард вида IDX/TOTAL (напр. 1/2).")
+    ap.add_argument("--progress-dir", type=pathlib.Path)
+    args = ap.parse_args(argv)
+
+    try:
+        targets = shard_files(args.shard)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if not targets:
+        print(f"шард {args.shard}: тестовых файлов нет")
+        return 0
+
+    if not in_night_window() and os.environ.get("HW_NIGHTLY_FORCE_OWNER") != "1":
+        now_s = datetime.now(PARIS_TZ).strftime("%H:%M")
+        print(f"Остановлено перед стартом pytest: {now_s} Europe/Paris вне ночного окна [23:00, 07:00)", file=sys.stderr)
+        return 1
+
+    if os.environ.get("GITHUB_WORKFLOW_REF") == "Vostos007/hollywool-agents/.github/workflows/nightly.yml@refs/heads/main":
+        import public_memory
+        targets = public_memory.remaining(ROOT, targets)
+
+    os.environ["PYTHONPATH"] = "."
+    # Повторно проверяем ночное окно уже ПОСЛЕ получения слота hw_permit, прямо перед pytest.main.
+    guarded_runner = (
+        "import os, sys, pytest; "
+        "from datetime import datetime, timedelta; "
+        "from zoneinfo import ZoneInfo; "
+        "h = datetime.now(ZoneInfo('Europe/Paris')).hour; "
+        "ok = (h >= 23 or h < 7 or os.environ.get('HW_NIGHTLY_FORCE_OWNER') == '1'); "
+        "sys.stderr.write('Остановлено после ожидания слота: вне ночного окна Europe/Paris\\n') if not ok else None; "
+        "sys.exit(1) if not ok else None; "
+        "import runpy; "
+        "run = runpy.run_path(sys.argv[1])['run']; "
+        "sys.exit(run(sys.argv[5:], *sys.argv[2:5]))"
+    )
+    wait = WAIT_SECONDS
+    if os.environ.get("HW_NIGHTLY_FORCE_OWNER") != "1":
+        wait = min(wait, remaining_seconds() - RUN_SECONDS - 300)
+        if wait <= 0:
+            print("Insufficient night window for a full shard and cleanup", file=sys.stderr)
+            return 124
+    # Reserve cleanup time, never extend the original combined waiting + execution budget.
+    deadline = time.monotonic() + wait + RUN_SECONDS
+    progress = args.progress_dir
+    prior = progress / "previous" / "progress.txt" if progress else None
+    if progress:
+        progress.mkdir(mode=0o700, parents=True, exist_ok=True)
+    runtime = RUN_SECONDS
+    for attempt in (1, 2):
+        journal = progress / f"part-{attempt}" if progress else None
+        stats: dict = {"clean": None}
+        rc, not_run = hw_permit.run_result(
+            "tests",
+            [sys.executable, "-c", guarded_runner, str(ROOT / ".github/checks/nightly_progress.py"),
+             args.shard, str(prior or ""), str(journal or ""), *targets,
+             "-o", "faulthandler_timeout=900", "-q"],
+            timeout_s=wait, max_runtime_s=runtime, stats=stats,
+        )
+        print(f"Shard {args.shard}: admission_wait_s={stats.get('wait_s', 'unavailable')}, "
+              f"execution_s={stats.get('run_s', 'unavailable')}, exit={rc}, not_run={not_run}", flush=True)
+        if progress and not not_run and stats.get("clean") is not True:
+            print("::error::Child cleanup unconfirmed. Cannot reuse or publish a live journal.", flush=True)
+            return rc or 70
+        # Only export after cleanup. Keep the interruption visible and do not
+        # restart a cancelled process. The next attempt validates the full plan.
+        interrupted = {
+            -signal.SIGKILL, -signal.SIGTERM, -signal.SIGHUP, -signal.SIGINT,
+            128 + signal.SIGTERM, 128 + signal.SIGHUP, 128 + signal.SIGINT,
+        }
+        if progress and not not_run and rc in interrupted:
+            export_progress(progress, journal)
+        if rc != 124:
+            return rc
+        reason = "admission timeout" if not_run else "execution timeout"
+        print(f"Shard {args.shard}: {reason} (wait limit {wait}s, run limit {runtime}s)", file=sys.stderr)
+        if not progress:
+            return rc
+        # The child may itself return 124. Never retry a test failure or a short command.
+        if not_run:
+            break
+        if stats.get("run_s", 0) < runtime:
+            return rc
+        current = checkpoint(journal)
+        if not current:
+            return rc
+        older = checkpoint(prior)
+        prior = journal
+        if older and set(current.splitlines()[1:]) <= set(older.splitlines()[1:]):
+            print("No new passes since restore. Preserve progress without occupying another slot.")
+            break
+        if not 0 <= time.time() - journal.stat().st_mtime < 300:
+            print("::error::No recent progress. Keeping the timeout visible instead of retrying a possible hang.")
+            break
+        remaining = int(deadline - time.monotonic()) - 60
+        if os.environ.get("HW_NIGHTLY_FORCE_OWNER") != "1":
+            remaining = min(remaining, remaining_seconds() - 300)
+        if attempt == 2 or remaining < 600:
+            break
+        # Acquire a fresh permit, at normal priority. Keep time for both admission and cleanup.
+        runtime = min(RUN_SECONDS, remaining - 300)
+        wait = remaining - runtime
+        print("::warning::Execution limit interrupted a check. Resuming once within the original budget.", flush=True)
+        if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+            try:
+                with open(summary, "a", encoding="utf-8") as handle:
+                    handle.write("Execution timed out. A continuation was requested. Check the interrupted test even if it passed later.\n")
+            except OSError:
+                print("::warning::Could not append the timeout to the job summary.", flush=True)
+    export_progress(progress, prior)
+    return 124
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

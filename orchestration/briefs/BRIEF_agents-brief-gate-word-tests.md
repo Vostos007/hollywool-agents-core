@@ -2,7 +2,7 @@
 
 # BRIEF agents-brief-gate-word-tests
 
-Repo: `/var/lib/orca/Dev/hollywool-agents` · SMALL lane (≤ 30 min). Load `ponytail` (lite). Python. Tests only.
+Repo: `<repo-root>` · SMALL lane (≤ 30 min). Load `ponytail` (lite). Python. Tests only.
 
 
 См. `orchestration/docs/LANE_BRIEF_GUIDE.md` для пояснений, примеров и порядка приёмки.
@@ -12,7 +12,7 @@ Repo: `/var/lib/orca/Dev/hollywool-agents` · SMALL lane (≤ 30 min). Load `pon
 Do not delete, skip, weaken, or narrow tests to make the goal pass.
 
 ## Зачем
-Coordinator acceptance of #127 (2629271, 24.09): mutation M2 SURVIVED — in `hooks/worker_lane_contract.py` replacing the lookahead
+Coordinator acceptance of #127 (prev-rev, 24.09): mutation M2 SURVIVED — in `hooks/worker_lane_contract.py` replacing the lookahead
 that requires the word `предохранитель` in «## Простое решение» with an empty lookahead leaves `orchestration/tests/test_brief_lint.py`
 25/25 green. The owner's rule (fuse / input / self-heal) is only half-tested. The worker panel of #127 disconnected, so this is a follow-up.
 

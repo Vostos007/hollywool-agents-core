@@ -1,6 +1,6 @@
 # BRIEF agents-lane-startup-probe
 
-Repo: `/var/lib/orca/Dev/hollywool-agents` · Lane artifacts: `.agent/artifacts/<task-id>/` (task id — in your НАРЯД.md). · MEDIUM lane (≤ 3 h). Load `ponytail` (lite). Python, `orchestration/` only.
+Repo: `<repo-root>` · Lane artifacts: `.agent/artifacts/<task-id>/` (task id — in your НАРЯД.md). · MEDIUM lane (≤ 3 h). Load `ponytail` (lite). Python, `orchestration/` only.
 
 ## Why (owner 22.09 22:00: «find proven community solutions»; plan approved)
 On 22.09 three `lane up` attempts for one core lane failed in a row while the server (12 cores) had a load average of 10–18 from
@@ -62,7 +62,7 @@ _Commit after each._
 > Do not commit `.agent/` (it is gitignored); artifacts stay in the worktree.
 
 ## Blockers go to the reviewer, at once
-A decision you cannot make → write `.agent/artifacts/<task-id>/BLOCKED.md` AND run `python3 /var/lib/orca/Dev/hollywool-agents/orchestration/lane.py blocker --repo /var/lib/orca/Dev/hollywool-agents --lane agents-lane-startup-probe "<one line>"` from the lane worktree. Then continue with the next objective that does not depend on it. Never stop silently with a status note.
+A decision you cannot make → write `.agent/artifacts/<task-id>/BLOCKED.md` AND run `python3 <repo-root>/orchestration/lane.py blocker --repo <repo-root> --lane agents-lane-startup-probe "<one line>"` from the lane worktree. Then continue with the next objective that does not depend on it. Never stop silently with a status note.
 
 ## First action: ALIVE
 Write `.agent/artifacts/<task-id>/ALIVE` with the UTC time, then `GATES_agents-lane-startup-probe.md` (the table above with baseline numbers filled in), then start objective 1.

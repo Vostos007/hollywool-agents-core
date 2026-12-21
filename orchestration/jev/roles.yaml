@@ -1,0 +1,136 @@
+# Public demonstration JEV role registry.
+roles:
+  negative_keywords:
+    module: orchestration/jev/negative_keywords.py
+    question_type: noul
+    endpoint: typesafe
+    api_key_env: PI_TYPESAFE_API_KEY
+    on_unavailable: skip_row
+    owner: lane-jev-negative-keywords
+
+
+  guard:
+    module: orchestration/jev/guard.py
+    question_type: noul
+    endpoint: typesafe
+    api_key_env: PI_TYPESAFE_API_KEY
+    on_unavailable: fail_open_no_block
+    owner: pi-hooks
+
+  dispatch_worker:
+    module: orchestration/jev/dispatch.py
+    question_type: choice
+    endpoint: typesafe
+    api_key_env: PI_TYPESAFE_API_KEY
+    on_unavailable: first_cheap_worker
+    owner: orchestration
+  dispatch_reviewer:
+    module: orchestration/jev/dispatch.py
+    question_type: choice
+    endpoint: typesafe
+    api_key_env: PI_TYPESAFE_API_KEY
+    on_unavailable: first_priority_reviewer
+    owner: orchestration
+  diff_screen:
+    module: orchestration/jev/diff_screen.py
+    question_type: noul
+    endpoint: typesafe
+    api_key_env: PI_TYPESAFE_API_KEY
+    on_unavailable: fail_open_sieve
+    owner: lane-relay
+  verdict_screen:
+    module: orchestration/jev/verdict_screen.py
+    question_type: noul
+    endpoint: typesafe
+    api_key_env: PI_TYPESAFE_API_KEY
+    on_unavailable: fail_closed_full_review
+    owner: lane-relay
+  review_depth:
+    module: orchestration/jev/review_plan.py
+    question_type: noul
+    endpoint: typesafe
+    api_key_env: PI_TYPESAFE_API_KEY
+    on_unavailable: fail_closed_full_review
+    owner: lane-relay
+  skill_route:
+    module: orchestration/jev/skill_route.py
+    question_type: choice
+    endpoint: typesafe
+    api_key_env: PI_TYPESAFE_API_KEY
+    on_unavailable: keep_full_skill_list
+    owner: install/wire_jev_route
+  self_check:
+    module: orchestration/jev/self_check.py
+    question_type: score
+    endpoint: typesafe
+    api_key_env: PI_TYPESAFE_API_KEY
+    on_unavailable: fail_open_skip_check
+    owner: pi-hooks
+  night:
+    module: orchestration/jev/night.py
+    question_type: noul
+    endpoint: typesafe
+    api_key_env: PI_TYPESAFE_API_KEY
+    on_unavailable: fail_closed_unsafe
+    owner: orchestration
+  doc_stale:
+    module: orchestration/jev/doc_stale.py
+    question_type: noul
+    endpoint: typesafe
+    api_key_env: PI_TYPESAFE_API_KEY
+    on_unavailable: fail_closed_no_verdicts
+    owner: orchestration
+  catalog:
+    module: orchestration/jev/catalog.py
+    question_type: choice
+    endpoint: typesafe
+    api_key_env: PI_TYPESAFE_API_KEY
+    on_unavailable: hold_task
+    owner: catalog-api
+  catalog_judge:
+    module: orchestration/jev/catalog.py
+    runtime: pi
+    provider: zai-coding-cn
+    model: glm-5.3
+    question_type: choice
+    on_unavailable: hold_task
+    owner: catalog-api
+  text_standard_eval:
+    module: orchestration/jev/text_standard_eval.py
+    question_type: noul
+    endpoint: typesafe
+    api_key_env: PI_TYPESAFE_API_KEY
+    on_unavailable: skip_row
+    owner: catalog-text
+  relay_diff_cli:
+    module: orchestration/jev/cli.py
+    question_type: score
+    endpoint: typesafe
+    api_key_env: PI_TYPESAFE_API_KEY
+    on_unavailable: fail_open_sieve
+    owner: lane-relay
+    invokes: diff_screen
+  pi_guard:
+    module: orchestration/jev/pi_jev.ts
+    question_type: noul
+    endpoint: typesafe
+    api_key_env: PI_TYPESAFE_API_KEY
+    on_unavailable: fail_open_no_block
+    owner: pi-hooks
+    invokes: guard
+  pi_skill_route:
+    module: orchestration/jev/pi_jev.ts
+    question_type: choice
+    endpoint: typesafe
+    api_key_env: PI_TYPESAFE_API_KEY
+    on_unavailable: keep_full_skill_list
+    owner: pi-hooks
+    invokes: skill_route
+  session_triage:
+    module: orchestration/jev/session_triage.py
+    question_type: choice
+    endpoint: typesafe
+    api_key_env: PI_TYPESAFE_API_KEY
+    on_unavailable: deterministic_attention_only
+    owner: orchestration
+    hollywool_agents_code: true

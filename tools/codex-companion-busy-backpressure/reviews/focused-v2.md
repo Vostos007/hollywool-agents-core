@@ -34,7 +34,7 @@ Cases and actual backend identities:
 
 Every receipt has broker/worker/backend/witness PID-start ticks and backend monotonic timestamps. Each matching backend exited code0. Each witness remained alive across broker teardown, then was explicitly cleaned as its own fixture. All owned identities were independently rechecked absent after the suite; remaining[] for all seven cases. Tests use fresh allowlisted HOME/CODEX_HOME and a network-free fake executable: no model, MCP or credentials. Fixture cleanup may terminate its exact owned broker; these are not natural production lifecycle observations.
 
-node --check passed for broker,codex.mjs,test and fake; git diff --check passed. PR package repo remains clean at4472fb3c5a83025110dd5e25feec8b40b858a5ca; frozen Companion source remains clean ata9f46fcfbcb4e5a33a073a7f4ae9fa015ff274cb. No candidate source edits were made by reviewer.
+node --check passed for broker,codex.mjs,test and fake; git diff --check passed. PR package repo remains clean at0000000000000000000000000000000000000000; frozen Companion source remains clean ata9f46fcfbcb4e5a33a073a7f4ae9fa015ff274cb. No candidate source edits were made by reviewer.
 
 Evidence: test.log, receipts/*.json and verification.json under /workspace/companion-busy-independent-review-v2.
 

@@ -1,0 +1,19 @@
+[Unit]
+Description=hw-run night verdict: утренняя строка итога ночи (07:10 и 10:00 Paris)
+# Нарушение доходит до владельца только через контур оповещения хоста;
+# без этой строки юнит просто падает молча (как у hw-run-night).
+OnFailure=hollywool-hw-work-failure@%N.service
+
+[Service]
+Type=oneshot
+# PATH менеджера systemd --user не содержит ~/.local/bin: там hw-run и orca
+# (сток по умолчанию зовёт orca); gh и systemctl ищутся дальше по пути.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Код — из установленного релиза hw-run, как у hw-nightly-dispatch: каталог за
+# симлинком %h/.local/bin/hw-run. Не зелёная ночь — не ошибка юнита (тревога —
+# сама строка, код 0); коды 1 (сток отказал) и 2 (своя ошибка) будят OnFailure.
+# set -e: не разрешился симлинк или нет модуля — отказ, а не запуск относительно cwd (ревью #805).
+# %h — отдельным аргументом ($1), а не текстом команды: shell его не разбирает.
+ExecStart=/bin/sh -c 'set -e; bin="$$(readlink -e "$$1/.local/bin/hw-run")"; root="$$(dirname "$$(dirname "$$bin")")"; test -f "$$root/orchestration/night_verdict.py"; exec /usr/bin/python3 "$$root/orchestration/night_verdict.py"' hw-night-verdict %h
+TimeoutStartSec=5min
+Nice=10

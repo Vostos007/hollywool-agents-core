@@ -1,0 +1,18 @@
+[Unit]
+Description=hw-run nightly dispatch Vostos007/shopware: запуск nightly.yml Shopware в окне ночи (03:00 Paris)
+# Нарушение доходит до владельца только через контур оповещения хоста;
+# без этой строки юнит просто падает молча (как у hw-run-night).
+OnFailure=hollywool-hw-work-failure@%N.service
+
+[Service]
+Type=oneshot
+# PATH менеджера systemd --user не содержит ~/.local/bin (там hw-run): gh и git ищутся по нему.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Код — из установленного релиза hw-run, как у hw-run-night и hw-run-duties-check:
+# каталог за симлинком %h/.local/bin/hw-run (bin/hw-run из релиза). Сам модуль
+# проверяет окно [23:00, 07:00) Paris и не запускает прогон днём.
+# set -e: не разрешился симлинк или нет модуля — отказ, а не запуск относительно cwd (ревью #805).
+# %h — отдельным аргументом ($1), а не текстом команды: shell его не разбирает.
+ExecStart=/bin/sh -c 'set -e; bin="$$(readlink -e "$$1/.local/bin/hw-run")"; root="$$(dirname "$$(dirname "$$bin")")"; test -f "$$root/orchestration/nightly_dispatch.py"; exec /usr/bin/python3 "$$root/orchestration/nightly_dispatch.py" dispatch --repo Vostos007/shopware' hw-nightly-dispatch-shopware %h
+TimeoutStartSec=10min
+Nice=10

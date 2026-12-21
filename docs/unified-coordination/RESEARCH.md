@@ -1,0 +1,10 @@
+# Исследование, 09.11.2026
+
+1. Договор TruthSource `policies/common/docs/unified-work-queue.md` оставляет назначения в Orca Task/Dispatch/Run. Доска хранит проекцию активности, исходный ID и время наблюдения, а не вторую очередь.
+2. `orchestration/queue_facts.py` и `queue_rank.py` проверяют свежесть фактов Orca Task. Они не читают задания hw-run. `bin/hw-coordinator` задаёт бюджет роли, но не общую доску.
+3. hw-run уже хранит request/status/result, task_id и owner, блокирует повторный запуск задачи, использует scoring.ladder/fallback и датированные квоты. Переиспользуем эти механизмы без второго планировщика.
+4. `orchestration/jev/dispatch.py:mark/unmark` работает локально и не включает Jev. Отметки лежат в worker_limits.json; это не overrides.log. У mark нет межпроцессного замка, поэтому вызывающий код должен сериализовать автоотметки.
+5. Установленный sessions-board 1.7.0 уже читает квитанции hw-run через hooks/hwrun.ts и привязывает их к Claude-сессии. Он не является общей доской владения. Наличие файлов подтверждено, загрузка плагина в чужих сессиях не проверялась.
+6. Orca CLI объявляет task/dispatch/worker-list, terminal list и orchestration send/check. ListAgents/SendMessage в текущем Pi не доступны. Наличие команды не доказывает доставку сообщения или живость чужой работы.
+7. Проверен живой `orca account list --json`: result.rateLimits содержит Claude, Codex, Cursor, Antigravity и ZCode. CLI из сборки 0.1.0+17ab00fcbb7f вызывает accounts.list с refreshUsage:false; локальный протокол использует orca-runtime.json, Unix-сокет и authToken, который читает сам CLI. Демон возвращает getState(), без принудительного обновления квот.
+8. В снимке есть session/weekly/monthly, buckets, updatedAt и неактивные аккаунты. Риски: устаревший снимок, неизвестная привязка аккаунта CLI, неполная квота и смена формата. Неактивный аккаунт не даёт разрешения расходовать его лимит; ошибки и идентификаторы аккаунтов не выводим. Исторический тезис «CLI лимитов нет» больше не верен для этой сборки.

@@ -1,3 +1,69 @@
-# Public demonstration only. Require strict review on every path.
-paths: ["*", "**/*"]
-words: ["sample"]
+# Правила строгого пути (TruthSource #186): по ним hw-run review-brief ставит метку
+# «строгий» — полная проверка ревьюера (любой воспроизводимый дефект — возврат).
+# Координатор может только поднять уровень (ADR 0001 TruthSource), понижения нет.
+# Группы ниже — классы из ADR: деньги, прод, данные клиентов, секреты, доступы, необратимое.
+paths:
+  # Деньги и платежи: ошибка в списании, счёте или возврате теряет деньги клиентов.
+  - "**/payment*/**"
+  - "**/billing/**"
+  # Секреты и ключи: утечка не откатывается, закрывается только заменой.
+  - "**/secrets/**"
+  - "**/*secret*"
+  - "bin/hw-secrets"
+  - "tools/hw-run/hw_accept.py"
+  # Доступы и изоляция: обход разрешений или песочницы шире самой правки.
+  - "**/auth/**"
+  - "**/permissions*"
+  - "**/sandbox*"
+  # Прод и необратимое: схема данных, развёртывание, инфраструктура, CI; узкие команды
+  # к проду (hw-ops: read-only SQL и журналы прода — их сторожа).
+  - "orchestration/hw_ops.py"
+  - "bin/hw-ops"
+  - "**/migrations/**"
+  - "**/*.sql"
+  - ".github/workflows/**"
+  - "**/deploy/**"
+  - "**/infra/**"
+  # Механизм самого ревью и слияния: порог, метка пути, разбор ответа, шлюз слияния и
+  # запретные пути разбора долга. Ослабление здесь снимает проверку со всех остальных
+  # правок; разбор долга (notes_pass) строгие пути не трогает — так Haiku не правит их.
+  - "config/strict-paths.yaml"
+  - "config/review-threshold.md"
+  - "tools/hw-run/review_brief.py"
+  - "tools/hw-run/hw_verdict.py"
+  - "tools/hw-run/notes_pass.py"
+  - "tools/hw_review.py"
+  - "tools/hw_merge.py"
+words:
+  # Слово ПУТИ изменённого файла (без учёта регистра; слова пути — части между «/», «_»,
+  # «.», «-» и границы camelCase), НАЧИНАЮЩЕЕСЯ со слова правил: payments, authz,
+  # tokenCache. Ложные друзья (product, author) исключены в review_brief.FALSE_FRIENDS.
+  # Секреты, доступы, деньги и прод часто живут под другими именами.
+  - secret
+  - secrets
+  - token
+  - tokens
+  - password
+  - passwd
+  - passwords
+  - auth
+  - oauth
+  - payment
+  - payments
+  - billing
+  - invoice
+  - invoices
+  - money
+  - deploy
+  - deployment
+  - prod
+  - production
+  - migration
+  - migrations
+  - permission
+  - permissions
+  - sandbox
+  - bypass
+  - credential
+  - credentials
+  - infisical
