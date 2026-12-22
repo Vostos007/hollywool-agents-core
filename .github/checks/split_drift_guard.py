@@ -31,6 +31,7 @@ ROOT = Path(__file__).resolve().parents[2]
 ALLOWED_CONF_KEYS = frozenset({
     "PUBLIC_REPO", "SCHEME", "PREFIX", "INCLUDE", "EXCLUDE", "ADOPT", "BRANCH",
 })
+LOW_ROOM = 5  # предупреждать заранее, пока потолок ещё не остановил чужой PR
 _SAFE_PATH_RE = re.compile(r"^[A-Za-z0-9._/\-]+$")
 
 
@@ -251,6 +252,10 @@ def check_repo(
         "public": len(pub_src),
         "private": len(private_files),
         "private_pct": round(100.0 * len(private_files) / len(tracked), 2),
+        # Сколько ещё закрытых файлов можно добавить: (private + n) * 100 <= (total + n) * max.
+        # None — предела нет (потолок 100%).
+        "room": None if max_private_pct >= 100 else max(
+            0, (len(tracked) * max_private_pct - len(private_files) * 100) // (100 - max_private_pct)),
         "findings": findings,
     }
     return (1 if findings else 0), summary
@@ -280,8 +285,14 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"split-drift-guard: ок — {summary['public']} открытых, "
             f"{summary['private']}/{summary['total']} ({summary['private_pct']}%) приватных, "
-            "нарушений границы нет"
+            f"запас закрытых файлов: {'без предела' if summary['room'] is None else summary['room']}, нарушений границы нет"
         )
+        if summary["room"] is not None and summary["room"] <= LOW_ROOM:
+            print(
+                "::warning title=split-drift-guard::до потолка закрытой доли осталось файлов: "
+                f"{summary['room']}. Закрытый файл сверх этого запаса остановит PR: открой переносимое "
+                "или собери закрытые архивы и журналы вместе"
+            )
         return 0
 
     for item in summary["findings"]:

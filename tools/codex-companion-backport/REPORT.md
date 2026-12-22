@@ -54,6 +54,8 @@ scheduler, idle kill, signal logic в runtime или изменения security
 
 ## Фактически выполненные проверки
 
+Все журналы `*.log.gz` из таблицы лежат в одном архиве `evidence/logs.tar.gz`.
+
 | Проверка | Результат | Receipt |
 | --- | --- | --- |
 | Original completed/disconnected regression | red: отсутствует unsubscribe | `evidence/red.log.gz` |

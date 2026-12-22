@@ -22,8 +22,14 @@
 отчитывает и сигнала о них нет.
 
 Компоненты ночи:
-- GitHub `nightly.yml` на main: hollywool-agents (window-check, full-suite
-  (1/2), full-suite (2/2)), shopware (route / route, nightly-full),
+- hollywool-agents ночного прогона не имеет (разделённый репо, #923): вместо
+  окна ночи смотрятся текущие вершины main: выгрузка public-export.yml прошла,
+  файлы открытой копии (PUBLIC_COPIES) ровно те, что задаёт repo-split.conf, и
+  push-прогон preview.yml на её вершине зелёный. Нет прогона, он не success или
+  файлы расходятся — красное; не completed или вершина сдвинулась — «ещё идёт».
+  Итог относится к вершинам, прочитанным в начале; изменения после чтения увидит
+  следующее срабатывание.
+- GitHub `nightly.yml` на main: shopware (route / route, nightly-full),
   hollywool-ru (nightly-full) — обязательные задания по именам, а не «минимум
   N» (живые наборы сверены 11.12: gh run view 48751939604 -R Vostos007/shopware
   и 48751944554 -R Vostos007/hollywool-ru). Список запусков — все страницы
@@ -127,6 +133,8 @@ flock (~/.local/state/hw-run/duties/sink.lock) — сторож дел и эта
 from __future__ import annotations
 
 import argparse
+import base64
+import importlib.util
 import json
 import os
 import pwd
@@ -163,11 +171,14 @@ COMPONENT_PART_MAX = 200      # detail и ссылка одного компон
 # Обязательные задания последней попытки по именам, а не «минимум N»:
 # нет обязательного задания — не зелёное, «нет задания <имя>».
 REQUIRED_JOBS = {
-    "Vostos007/hollywool-agents": ("window-check", "full-suite (1/2)",
-                                    "full-suite (2/2)"),
     "Vostos007/shopware": ("route / route", "nightly-full"),
     "Vostos007/hollywool-ru": ("nightly-full",),
 }
+
+# Разделённые репо: ночного прогона нет, полный открытый набор идёт в облаке
+# открытой копии на каждое слияние. Сторож смотрит на неё.
+PUBLIC_COPIES = {"Vostos007/hollywool-agents": "Vostos007/hollywool-agents-core"}
+SPLIT_CONF = ".github/repo-split.conf"
 
 # его nightly никто не запускает по расписанию: без запуска в окне —
 # «не подключён ночной запуск» — НЕ зелёное (решение 11.12)
@@ -418,6 +429,104 @@ def _github_component(repo: str, required_jobs: tuple[str, ...],
     return _component(name, STATUS_RED, "; ".join(reasons), url)
 
 
+def _gh_object(url: str, runner: BudgetRunner):
+    """Один JSON-ответ gh api: (данные, None) либо (None, причина)."""
+    rc, out, err = runner.run(["gh", "api", url])
+    return (json.loads(out), None) if rc == 0 else (None, err or f"gh rc={rc}")
+
+
+def _tree(repo: str, sha: str, runner: BudgetRunner):
+    """Файлы коммита: ({путь: (режим, blob)}, None) либо (None, причина)."""
+    data, error = _gh_object(f"repos/{repo}/git/trees/{sha}?recursive=1", runner)
+    if error:
+        return None, error
+    if data["truncated"]:
+        return None, "GitHub отдал неполный список файлов"
+    return {e["path"]: (e["mode"], e["sha"]) for e in data["tree"] if e["type"] != "tree"}, None
+
+
+def _split_guard():
+    """Разбор списка открытых файлов — тот же, что в ежедневной проверке разделения."""
+    path = REPO_ROOT / ".github" / "checks" / "split_drift_guard.py"
+    spec = importlib.util.spec_from_file_location("split_drift_guard", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _expected_copy(repo: str, sha: str, runner: BudgetRunner):
+    """Что должно лежать в открытой копии для закрытого коммита sha."""
+    files, error = _tree(repo, sha, runner)
+    if error:
+        return None, error
+    conf, error = _gh_object(f"repos/{repo}/git/blobs/{files[SPLIT_CONF][1]}", runner)
+    if error:
+        return None, error
+    public_map, _prefix = _split_guard().parse_snapshot_conf(
+        base64.b64decode(conf["content"]), {path: mode for path, (mode, _blob) in files.items()})
+    return {public: files[source] for public, source in public_map.items()}, None
+
+
+def _run_on_head(repo: str, workflow: str, sha: str, events, word: str, name: str,
+                 runner: BudgetRunner) -> dict:
+    """Последний прогон workflow ровно на вершине main."""
+    runs = []
+    for event in events:  # в запросе, а не после: иначе прогоны schedule вытеснят push со страницы
+        data, error = _gh_object(
+            f"repos/{repo}/actions/workflows/{workflow}/runs"
+            f"?branch=main&head_sha={sha}&event={event}&per_page={GH_PER_PAGE}", runner)
+        if error:
+            return _component(name, STATUS_UNKNOWN, error)
+        runs += [r for r in data["workflow_runs"] if r["head_sha"] == sha and r["event"] == event]
+    if not runs:
+        return _component(name, STATUS_RED, f"{word}: нет прогона на последней версии")
+    last = max(runs, key=lambda r: r["id"])
+    if last["status"] != "completed":
+        return _component(name, STATUS_RUNNING, url=last["html_url"])
+    if last["conclusion"] != "success":
+        return _component(name, STATUS_RED, f"{word}: {last['conclusion']}", last["html_url"])
+    return _component(name, STATUS_OK, url=last["html_url"])
+
+
+def _public_copy_component(repo: str, copy: str, runner: BudgetRunner) -> dict:
+    """Итог для вершин main, прочитанных в начале: выгрузка прошла, файлы копии ровно
+    те, что задаёт список закрытой main, и тесты копии зелёные.
+
+    Это снимок, а не обещание о «сейчас»: слияние или перезапуск прогона после чтения
+    увидит следующее срабатывание. Повторное чтение вершин нужно для другого: слияние
+    посреди проверки не должно выглядеть расхождением, это «ещё идёт»."""
+    name = repo.split("/")[-1]
+    heads = []
+    for where in (repo, copy):
+        head, error = _gh_object(f"repos/{where}/commits/main", runner)
+        if error:
+            return _component(name, STATUS_UNKNOWN, error)
+        heads.append(head["sha"])
+    result = _run_on_head(repo, "public-export.yml", heads[0], ("push", "workflow_dispatch"),
+                          "выгрузка", name, runner)
+    if result["status"] != STATUS_OK:
+        return result
+    expected, error = _expected_copy(repo, heads[0], runner)
+    if error:
+        return _component(name, STATUS_UNKNOWN, error)
+    actual, error = _tree(copy, heads[1], runner)
+    if error:
+        return _component(name, STATUS_UNKNOWN, error)
+    differ = {p for p in expected.keys() | actual.keys() if expected.get(p) != actual.get(p)}
+    # Прогоны pull_request и schedule не проверяют дерево вершины полным набором.
+    result = _run_on_head(copy, "preview.yml", heads[1], ("push",),
+                          "тесты открытой копии", name, runner)
+    for where, seen in zip((repo, copy), heads):
+        head, error = _gh_object(f"repos/{where}/commits/main", runner)
+        if error:
+            return _component(name, STATUS_UNKNOWN, error)
+        if head["sha"] != seen:
+            return _component(name, STATUS_RUNNING)
+    if differ:
+        return _component(name, STATUS_RED, f"открытая копия расходится с main: файлов {len(differ)}")
+    return result
+
+
 # --- ci-night-shift: night.json ---------------------------------------------------------------------
 
 
@@ -643,6 +752,10 @@ def verdict(now: datetime, runner: BudgetRunner | None = None) -> dict:
             return _component(name, STATUS_UNKNOWN, type(exc).__name__)
 
     components = []
+    for repo, copy in PUBLIC_COPIES.items():
+        components.append(collect(
+            repo.split("/")[-1],
+            lambda repo=repo, copy=copy: _public_copy_component(repo, copy, runner)))
     for repo, required in REQUIRED_JOBS.items():
         components.append(collect(
             repo.split("/")[-1],

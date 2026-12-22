@@ -121,6 +121,28 @@ def test_strict_integer_10_percent_ceiling_rejects_10_point_05(tmp_path):
     assert any(f["check"] == "oversized" for f in summary["findings"])
 
 
+@pytest.mark.parametrize("open_files,room,warned", [(18, 0, True), (99, 9, False)])
+def test_room_counts_private_files_that_still_fit_and_warns_early(tmp_path, capsys, open_files, room, warned):
+    repo = _make_repo(tmp_path, _base_open_files(open_files), conf=_base_conf(count=open_files),
+                      decisions=_base_decisions())
+    guard = _load_guard()
+    _, summary = guard.check_repo(repo)
+    total, private = summary["total"], summary["private"]
+    fits = 0
+    while (private + fits + 1) * 100 <= (total + fits + 1) * 10:
+        fits += 1
+    assert summary["room"] == fits == room
+    assert guard.main(["--repo", str(repo)]) == 0
+    assert ("::warning" in capsys.readouterr().out) is warned
+
+
+def test_ceiling_of_100_percent_has_no_limit(tmp_path, capsys):
+    repo = _make_repo(tmp_path, _base_open_files(), conf=_base_conf(), decisions=_base_decisions())
+    assert _load_guard().main(["--repo", str(repo), "--max-private-pct", "100"]) == 0
+    out = capsys.readouterr().out
+    assert "без предела" in out and "::warning" not in out
+
+
 def test_open_file_importing_private_module_fails_unless_accepted_depends(tmp_path):
     files = _base_open_files(27)
     files["priv/internal.py"] = "X = 1\n"
