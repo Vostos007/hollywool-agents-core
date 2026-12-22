@@ -27,7 +27,7 @@ ROUTES = {  # agent -> (program, role set, cost, family, model of the recipe)
     "astra-codex": ("codex", ["reviewer", "orchestrator"], "expensive", "astra", "gpt-6.2-astra"),
     "terra-codex": ("codex", ["worker", "reviewer"], "mid", "terra", "gpt-6.1-terra"),
     "luna-codex": ("codex", ["worker"], "cheap", "luna", "gpt-6-luna"),
-    "opus-claude": ("claude", ["reviewer", "orchestrator"], "expensive", "opus", "claude-opus-5-5"),
+    "opus-claude": ("claude", ["reviewer", "orchestrator"], "expensive", "opus", "claude-opus-5-6"),
     "sonnet-claude": ("claude", ["worker", "reviewer"], "mid", "sonnet", "claude-sonnet-5-5"),
     "haiku-claude": ("claude", ["worker", "reviewer"], "cheap", "haiku", "claude-haiku-5-5"),
 }
@@ -39,6 +39,18 @@ def canon(monkeypatch):
     monkeypatch.setenv("HW_RUN_ROSTER", str(ROOT / "roster.yaml"))
     monkeypatch.setenv("HW_MODEL_REGISTRY", str(ROOT / "models.yaml"))
     monkeypatch.delenv("HW_RUN_MODELS_DISCOVERED", raising=False)
+
+
+@pytest.mark.parametrize("agent,effort,runtime", [
+    ("opus-claude", None, "claude-opus-5-5"),
+    ("opus-cursor", "high", "claude-opus-5-5-high"),
+    ("cursor-opus", "high", "claude-opus-5-5-high"),
+])
+def test_previous_opus_stays_selectable_by_name(canon, agent, effort, runtime):
+    plan = hw_run.resolve_plan(agent, "claude-opus-5-5", effort, task_mode="review")
+    assert plan["resolved_model_id"] == runtime
+    assert not [w for w in plan.get("warnings") or [] if "effort" in w]
+    assert hw_run.resolve_plan(agent, task_mode="review")["resolved_model_id"].startswith("claude-opus-5-6")
 
 
 # --- slice 1: registry data -------------------------------------------------------------------------

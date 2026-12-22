@@ -1596,7 +1596,7 @@ def test_gpt_high_risk_routes_to_opus_then_neon_and_blocks_gpt(source, quiet_lim
     path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
     monkeypatch.setenv("HW_MODEL_REGISTRY", str(path))
     monkeypatch.setattr(live_limits, "assess", lambda provider, data=None: {"limited": False})
-    for mid in ("claude-opus-5-5", "claude-opus-5-5-high", "claude-opus-5-5-medium"):
+    for mid in ("claude-opus-5-6", "claude-opus-5-5", "claude-opus-5-5-high", "claude-opus-5-5-medium"):
         hw_run.model_registry().set_enabled(mid, False, "opus quota off")
     (r3, a3), reason3, _ = hw_scores.pick_reviewer("terra-pi", risks=["security"])
     assert (r3, a3) == ("gemini-4-neon", "gemini-4-neon")

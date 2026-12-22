@@ -84,7 +84,7 @@ def test_agy_and_codex_shells_route_cross_family_with_quota_fallbacks(advise_env
     reg_path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
     monkeypatch.setenv("HW_MODEL_REGISTRY", str(reg_path))
     monkeypatch.setattr(live_limits, "assess", lambda provider, data=None: {"limited": False})
-    for mid in ("claude-opus-5-5", "claude-opus-5-5-medium", "claude-opus-5-5-high"):
+    for mid in ("claude-opus-5-6", "claude-opus-5-5", "claude-opus-5-5-medium", "claude-opus-5-5-high"):
         hw_run.model_registry().set_enabled(mid, False, "off")
     assert hw_run.main(["advise", "--shell", "codex", "--plan-only", "--workdir", str(work), "question"]) == 0
     assert json.loads(capsys.readouterr().out)["advisor"] == "gemini-4-neon"
@@ -132,7 +132,7 @@ def test_explicit_advisor_refuses_quota_block_without_trying_a_substitute(advise
     assert "route unavailable" in json.loads(capsys.readouterr().out)["reason"]
 
 
-@pytest.mark.parametrize("observed", ["claude-opus-5-5", "gpt-6.2-sol"])
+@pytest.mark.parametrize("observed", ["claude-opus-5-6", "gpt-6.2-sol"])
 def test_codex_advise_checks_actual_model_without_inflating_claude_worker_share(
     advise_env, monkeypatch, capsys, tmp_path, observed,
 ):

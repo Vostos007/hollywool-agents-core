@@ -15,10 +15,11 @@ import hw_run
 # +7 строк 02.12.2026 — маршруты Wave C agy (gemini-4-neon, gemini-4-carbon, orch-neon-agy,
 # orch-carbon-agy, opus-agy, sonnet-agy и совместимый id orch-argon-agy);
 # +2 строки 16.12.2026 — Gemini через pi (hydrogen-pi, neon-pi), временно до 09.01.2027.
-# JSON считает только строки моделей (68). Текст — на одну больше: в конце блока идёт строка
+# +2 строки 22.12.2026 — opus 5.5 рядом с 5.6 у opus-claude и opus-cursor.
+# JSON считает только строки моделей (70). Текст — на одну больше: в конце блока идёт строка
 # состояния обзора моделей («обзор моделей: …»), это не модель.
-MAX_SHORT_JSON_ROWS = 68
-MAX_SHORT_TEXT_ROWS = 69
+MAX_SHORT_JSON_ROWS = 70
+MAX_SHORT_TEXT_ROWS = 71
 
 
 @pytest.mark.parametrize("all_models", [False, True])

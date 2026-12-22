@@ -31,7 +31,7 @@
 | terra-pi | pi | openai-codex | terra | gpt-6.1-terra | mid | worker, reviewer |
 | ds-flash-free-oc | opencode2 | opencode | ds-flash-free | opencode/deepseek-v4.1-flash-free | free | worker |
 | ds-flash-pi | pi | deepseek | ds-flash | deepseek-flash | paid | worker, reviewer |
-| opus-cursor | cursor-agent | cursor | opus | claude-opus-5-5-medium | expensive | reviewer |
+| opus-cursor | cursor-agent | cursor | opus | claude-opus-5-6-medium | expensive | reviewer |
 | sonnet-cursor | cursor-agent | cursor | sonnet | claude-sonnet-5-5-medium | mid | reviewer |
 | haiku-cursor | cursor-agent | cursor | haiku | claude-haiku-5-5-thinking-medium | cheap | reviewer |
 | grok-cursor | cursor-agent | cursor | grok | grok-4.7-high | mid | reviewer |
@@ -53,7 +53,7 @@
 | astra-codex | codex | openai | astra | gpt-6.2-astra | expensive | reviewer, orchestrator |
 | terra-codex | codex | openai | terra | gpt-6.1-terra | mid | worker, reviewer |
 | luna-codex | codex | openai | luna | gpt-6-luna | cheap | worker |
-| opus-claude | claude | anthropic | opus | claude-opus-5-5 | expensive | reviewer, orchestrator |
+| opus-claude | claude | anthropic | opus | claude-opus-5-6 | expensive | reviewer, orchestrator |
 | sonnet-claude | claude | anthropic | sonnet | claude-sonnet-5-5 | mid | worker, reviewer |
 | haiku-claude | claude | anthropic | haiku | claude-haiku-5-5 | cheap | worker, reviewer |
 
@@ -432,6 +432,13 @@ max и ultra — только с явным `--effort`.
 Старые альтернативы, например gpt-5.6-terra, хранятся в рецепте как совместимые явные ключи.
 Быстрые ключи прежней версии (`-fast`, `-ultrafast`) после смены `latest` больше
 не строятся. Явный запуск со старым быстрым ключом будет отклонён.
+
+### Opus 5.6 (22.12.2026)
+
+`latest` семейства opus — `claude-opus-5-6` для программ claude и cursor-agent. В каталоге agy пока
+только 5.5, поэтому в рецепте agy версия записана явно; когда 5.6 там появится, вернуть `{latest}`.
+Обзор моделей сам эту версию не нашёл: он понимает версию через точку (`6.3`), а у Claude она через
+дефис (`5-6`). Новые версии claude поэтому вводятся вручную.
 
 ## Быстрые режимы
 

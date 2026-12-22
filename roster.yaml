@@ -225,7 +225,7 @@ models:
   - id: cursor-opus
     can: [reviewer]
     cost: expensive
-    note: "малая квота cursor — не для повседневной работы, только на всякий случай; Claude Opus 5.5 через cursor-agent, только hw-run review"
+    note: "малая квота cursor — не для повседневной работы, только на всякий случай; Claude Opus 5.6 через cursor-agent, только hw-run review"
   - id: cursor-sonnet
     can: [reviewer]
     cost: mid
