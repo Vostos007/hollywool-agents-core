@@ -146,8 +146,8 @@ hooks:
     path: hooks/no_hidden_agents.py
     kind: own
     source: hollywool-agents
-    version: "7"
-    sha256: "a4801d2bbe088f62e9db70c85b57022009827a9d4c431fcb275bf6e6719012bb"
+    version: "8"
+    sha256: "b798a2132e63754c3b4598c44cade9f4e195939966ff22c697804c26dcf05cf1"
     output: json
 
   - name: subagent-code-cap

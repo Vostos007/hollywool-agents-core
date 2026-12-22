@@ -12,6 +12,8 @@
 инспекции (`orca orchestration reply|ask|worker-done|worker-list`, `orca chat rename`,
 `orca agent list|send`, `hw-peers send`, `horcachat`, `hw-run`, неагентные панели,
 упоминания в кавычках/heredoc/комментариях) проходят без отказа.
+Программа для Python в heredoc — не команды оболочки: отказ, только если она сама
+запускает агента (#1117). Это не замок: имя, собранное из частей, проходит.
 
 Политика GUARD_POLICY.* в `.agent/artifacts` защищена двумя слоями, отказывает любой:
   А. rewrites_policy — разбор оболочки, cd, realpath, cp/rsync/install/ln, sed -i,
@@ -1306,6 +1308,23 @@ _INERT_HEREDOC_CONSUMERS = frozenset({
 })
 
 
+# Python читает программу из stdin: тело `<<'EOF'` для него — код, а не команды
+# оболочки (#1117). Для остальных языков действует обычная проверка.
+_PYTHON_CONSUMER_RE = re.compile(r"(?:python|pypy)(?:\d+(?:\.\d+)*)?")
+_PYTHON_SAFE_FLAG_RE = re.compile(r"-[uIBSsEqbO]+")
+_PYTHON_LAUNCH_RE = re.compile(
+    r"run|call|check_call|check_output|getoutput|getstatusoutput|system|[pP]open|"
+    r"spawn\w*|exec[lv]p?e?|posix_spawnp?|create_subprocess_(?:exec|shell)"
+)
+# Команда, которую разбор не осилил: отказ, только если в ней есть имя агента, `eval`
+# или символы, записанные кодами (`$'\x63'`), — за ними имя не видно.
+_UNPARSED_RISK_RE = re.compile(
+    r"(?<![\w.])(?<!\w-)(?:claude|codex|agy|antigravity|opencode|pi|gemini|kimi|grok|cursor-agent|"
+    r"orca|orca-ide|orca-dev|eval)(?![\w/.-])"
+)
+_ANSI_C_CODE_RE = re.compile(r"\$'(?:[^'\\]|\\.)*?\\[xuU0-7c]", re.DOTALL)
+
+
 _POSIX_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 _RAW_REDIR_PREFIX_RE = re.compile(r"(?:\d+)?(?:<>|>>|>&|<&|>\||[<>])|&>>?")
 
@@ -1720,9 +1739,102 @@ def _is_safe_awk_tail(rest: str) -> bool:
     return _AWK_EXEC_OR_IO_RE.search(prog_no_str) is None
 
 
-def _is_inert_simple_command(s: str) -> bool:
+def _reads_program_from_stdin(rest: str) -> bool:
+    """True, если у интерпретатора нет своего кода (`-c`, `-e`, `-m`) и файла скрипта:
+    только тогда тело heredoc — программа, а не данные для другой программы."""
+    try:
+        words = shlex.split(rest)
+    except ValueError:
+        return False
+    i = 0
+    while i < len(words):
+        if _REDIR_ONLY_RE.fullmatch(words[i]):
+            i += 2
+        elif _REDIR_WITH_TARGET_RE.fullmatch(words[i]) or _PYTHON_SAFE_FLAG_RE.fullmatch(words[i]):
+            i += 1
+        else:
+            return words[i] == "-"
+    return True
+
+
+def _python_launches_agent(body: str, depth: int) -> bool | None:
+    """True, если вызов запуска в программе получает команду, запрещённую и в оболочке;
+    None, если тело не разбирается как Python.
+
+    Видны строки в самом вызове и в переменной, которой они присвоены. Команда, собранная
+    из частей или переданная через свою функцию, не отслеживается.
+    """
+    import ast
+    import warnings
+
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse(body)
+        nodes = list(ast.walk(tree))
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    assigned: dict[str, list[ast.AST]] = {}
+    for node in nodes:
+        targets = node.targets if isinstance(node, ast.Assign) else [getattr(node, "target", None)]
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    assigned.setdefault(target.id, []).append(node.value)
+
+    known: dict[str, list[str]] = {}
+
+    def words(node: ast.AST) -> list[str]:
+        if isinstance(node, ast.Name):
+            if node.id not in known:
+                known[node.id] = []  # переменная через саму себя; один расчёт на имя, с пределом
+                known[node.id] = [w for value in assigned.get(node.id, ()) for w in words(value)][:200]
+            return known[node.id]
+        if isinstance(node, ast.Constant):
+            value = node.value
+            return [value.decode("utf-8", "replace") if isinstance(value, bytes) else value] \
+                if isinstance(value, (str, bytes)) else []
+        if isinstance(node, ast.JoinedStr):
+            return ["".join(str(v.value) if isinstance(v, ast.Constant) else
+                            next(iter(words(v)), "_") for v in node.values)]
+        return [w for child in ast.iter_child_nodes(node) for w in words(child)]
+
+    commands: list[str] = []
+    separate = dict(assigned)
+    for node in nodes:
+        if not isinstance(node, ast.Call):
+            continue
+        name = getattr(node.func, "attr", None) or getattr(node.func, "id", "")
+        if not _PYTHON_LAUNCH_RE.fullmatch(name):
+            continue
+        if name == "run" and getattr(getattr(node.func, "value", None), "id", "") == "asyncio":
+            continue  # запускает корутину, а не программу; процесс внутри неё — отдельный вызов
+        args = [*node.args[:1], *(k.value for k in node.keywords
+                              if k.arg not in ("cwd", "env", "input", "stdin", "stdout", "stderr", "encoding", "errors"))]
+        variants = [[v] for v in args] + [node.args]
+        # exec*(путь, argv…), spawn*(режим, путь, argv…): сама команда — argv
+        if name.startswith(("exec", "posix_spawn")):
+            variants.append(node.args[1:])
+        elif name.startswith("spawn"):
+            variants.append(node.args[2:])
+        for arg in args:  # переменной присваивали несколько раз: каждое значение отдельно
+            if isinstance(arg, ast.Name):
+                variants += [[v] for v in separate.pop(arg.id, ())]
+        for variant in variants:
+            found = [w for part in variant for w in words(part)]
+            if found:
+                commands += [found[0], shlex.join(found)]
+    # Без имени агента строка не опасна, даже если это не команда (SQL, шаблон).
+    return any(
+        _UNPARSED_RISK_RE.search(re.sub(r"['\"\\]", "", c)) and spawns_external_agent(c, depth=depth + 1)
+        for c in commands
+    )
+
+
+def _is_inert_simple_command(s: str, *, python: bool = False) -> bool:
     """True, если простая команда `s` после пропуска реальных POSIX-присваиваний и редиректов
-    начинается с заведомо инертного потребителя данных из `_INERT_HEREDOC_CONSUMERS`."""
+    начинается с заведомо инертного потребителя данных из `_INERT_HEREDOC_CONSUMERS`
+    (при `python=True` — с интерпретатора из `_PYTHON_CONSUMER_RE`)."""
     n = len(s)
     i = 0
 
@@ -1781,6 +1893,8 @@ def _is_inert_simple_command(s: str) -> bool:
         if not cmd:
             return False
         base = os.path.basename(cmd)
+        if python:
+            return bool(_PYTHON_CONSUMER_RE.fullmatch(base)) and _reads_program_from_stdin(s[end:])
         if base in _INERT_HEREDOC_CONSUMERS:
             return not _tail_closes_group_into_pipe(f") {s[end:]}")
         if base == "sed":
@@ -1858,7 +1972,7 @@ def _unquote_literal_word(raw: str) -> str | None:
     return "".join(out)
 
 
-def _opener_is_known_inert_consumer(before: str, after: str) -> bool:
+def _opener_is_known_inert_consumer(before: str, after: str, *, python: bool = False) -> bool:
     """True только если простая команда, к которой относится `<<`, и все последующие стадии
     конвейера `|` в `after` вызывают заведомо инертные потребители данных (например `cat`, `'cat'`,
     `true; cat`, `<<'EOF' cat`, `cat <<'EOF' | wc -l`, `LABEL="two words" cat`), без подстановок
@@ -1871,12 +1985,12 @@ def _opener_is_known_inert_consumer(before: str, after: str) -> bool:
     cmd_before = _last_command_slice(before)
     if cmd_before is None:
         return False
-    if not _is_inert_simple_command(f"{cmd_before} {stages[0]}"):
+    if not _is_inert_simple_command(f"{cmd_before} {stages[0]}", python=python):
         return False
     return all(_is_inert_simple_command(stage) for stage in stages[1:])
 
 
-def _strip_inert_unquoted_heredocs(cmd: str) -> str | None:
+def _strip_inert_unquoted_heredocs(cmd: str, *, depth: int = 0) -> str | None:
     """Снять тела необолочечных unquoted heredoc-ов (`cat <<EOF\\nit's\\nEOF`),
     если в теле нет подстановок `$()` / `` ` `` и строка открытия не кормит оболочку.
     Иначе одиночный апостроф в теле (`it's`) ложно трактовался бы как незакрытая кавычка.
@@ -1992,6 +2106,18 @@ def _strip_inert_unquoted_heredocs(cmd: str) -> str | None:
             )
             if is_quoted:
                 inert = base_inert
+                if (
+                    not inert
+                    and candidate
+                    and len(openers) == 1
+                    and _opener_is_known_inert_consumer(head, eff_tail, python=True)
+                ):
+                    launches = depth >= 3 or _python_launches_agent(
+                        re.sub(r"(?m)^\t+", "", body_text) if dash else body_text, depth
+                    )
+                    if launches:
+                        return None  # программа сама запускает агента
+                    inert = launches is False
             else:
                 dequoted_body = re.sub(r"['\"\\]", "", body_text)
                 body_benign = (
@@ -2012,22 +2138,41 @@ def _strip_inert_unquoted_heredocs(cmd: str) -> str | None:
     return "\n".join(out)
 
 
+def _unparsed_is_risky(command: str) -> bool:
+    """Решение для команды, которую не удалось разобрать: опасна, если может назвать агента
+    или если её не принимает и сам bash (`bash -n` проверяет синтаксис, ничего не выполняя)."""
+    import subprocess
+
+    if _ANSI_C_CODE_RE.search(command):
+        return True
+    joined = command.replace("\\\n", "")
+    if _UNPARSED_RISK_RE.search(joined) or _UNPARSED_RISK_RE.search(re.sub(r"['\"\\]", "", joined)):
+        return True
+    try:
+        check = subprocess.run(["/bin/bash", "--norc", "--noprofile", "-n"], input=command.encode("utf-8", "replace"),
+                               env={}, capture_output=True, timeout=2, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return check.returncode != 0 or b"here-document" in check.stderr
+
+
 def spawns_external_agent(command: str, *, depth: int = 0) -> bool:
     """True, если в ЛЮБОМ сегменте команды есть прямой запуск агента или Orca-воркера.
 
-    Fail-closed: ошибка разбора (незакрытая кавычка/подстановка) или исчерпание
-    лимита вложенности трактуются как отказ (True).
+    Ошибка разбора (незакрытая кавычка/подстановка) или исчерпание лимита вложенности —
+    отказ (True), если в тексте есть имя агента, `eval`, символы кодами или текст не
+    принимает сам bash (#1117).
     """
-    cleaned = _strip_inert_unquoted_heredocs(command)
+    cleaned = _strip_inert_unquoted_heredocs(command, depth=depth)
     if cleaned is None:
         return True
     parsed = _tokenize_shell(cleaned)
     if parsed is None:
-        return True
+        return _unparsed_is_risky(cleaned)
     segments, substitutions = parsed
     if substitutions:
         if depth >= 3:
-            return True
+            return _unparsed_is_risky(cleaned)
         for inner in substitutions:
             if spawns_external_agent(inner, depth=depth + 1):
                 return True
@@ -2073,7 +2218,11 @@ def main() -> None:
             not is_pure_read_only(normalized.command) and policy_write(text)):
         deny(POLICY_FIX, payload)
 
-    if spawns_external_agent(normalized.command):
+    try:
+        forbidden = spawns_external_agent(normalized.command)
+    except (RecursionError, MemoryError):
+        forbidden = True  # падение сторожа пропустило бы команду
+    if forbidden:
         deny(STRAY_AGENT_FIX, payload)
 
     allow(payload)

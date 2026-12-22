@@ -41,7 +41,7 @@ stdin и печатают ответ (синтетический JSON на stdin
 | PreToolUse | Bash | `~/.agents/hooks/deny-dangerous.sh` | 5 | блокирует катастрофичные команды по `dangerous-patterns.txt` (rm /, dd, mkfs, force-push, sudo rm, секьюр-боксы, infisical secrets read) | защита общая |
 | PreToolUse | Bash | `~/.codex/code-index/guard.py` (симлинк → code-navigation-canon) | 5 | no-op (запрет grep снят 26.10.2026, файл оставлен для регистраций) | нет |
 | PreToolUse | Bash | guarded `hooks/noise_rewrite.py` | 5 | переписывает шумные bash-команды, идемпотентно, отчёт в additionalContext | канон репо |
-| PreToolUse | Bash | guarded `hooks/no_hidden_agents.py` | 5 | защита `GUARD_POLICY.*`; запрет запуска LLM-агентов снят 26.10.2026, файл остаётся | ECC (lane guard) |
+| PreToolUse | Bash | guarded `hooks/no_hidden_agents.py` | 5 | защита `GUARD_POLICY.*`; запрет прямого запуска агентов (21.12.2026); программа на Python в heredoc разбирается как Python, отказ — если она сама запускает агента (#1117) | ECC (lane guard) |
 | PreToolUse | Bash | guarded `hooks/gh_watch_hint.py` | 5 | подсказка «бери hw-ci wait» на циклы sleep+gh | hw-run смежный |
 | PreToolUse | Write\|Edit\|MultiEdit\|NotebookEdit\|serena-replace* | `~/.claude/hooks/minimal_edit_reminder.py` | default | напоминание Minimal-Edit | нет |
 | PreToolUse | Write\|Edit\|NotebookEdit | `~/.claude/hooks/orchestrator_role_guard.py` | default | сторож роли координатора («работы руками исполнителей») | ECC |
@@ -318,8 +318,8 @@ sessions-board, superpowers, theme-examples, warp.
   ожидание CI), security_hook.py (security-routing; маршрутизация с аудитом,
   не блокирует — §5.12).
 - Lane-защита ECC: no_hidden_agents.py у Claude/Codex (guarded) и в pi
-  (расширение, fail-closed); запрет агентных команд снят 26.10.2026, файл
-  остаётся ради `GUARD_POLICY.*`.
+  (расширение, fail-closed); запрет прямого запуска агентов возвращён
+  21.12.2026, плюс защита `GUARD_POLICY.*`.
 - hw-run: gh_watch_hint уводит от rate-limit GitHub к `hw-ci wait`; хуки не
   мешают ни `hw-run task`, ни шагам git/gh/codex (см. §5.6); у правщиков
   hw-run блокирующих хуков не найдено ни в одной программе (§5.7) — это учтено в
