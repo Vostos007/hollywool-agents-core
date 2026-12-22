@@ -44,6 +44,7 @@ jobs:
           sparse-checkout: |
             /tools/repo-split/
             /.github/repo-split.conf
+            /.github/checks/split_drift_guard.py
           sparse-checkout-cone-mode: false
       - id: scope
         working-directory: src
@@ -51,6 +52,35 @@ jobs:
           REPO_SPLIT_CONF: ${{ github.workspace }}/trusted/.github/repo-split.conf
         # HEAD is the PR merge commit: HEAD^1 is the base, HEAD^2 the PR head.
         run: ../trusted/tools/repo-split/guard-pr.sh HEAD^1 HEAD^2 >> "$GITHUB_OUTPUT"
+      # Snapshot scheme only: every file of the merged tree is either public or private with a reason.
+      # The guard takes audit.py from the tree it checks; here it gets the one from main, so no PR
+      # code runs on the runner that holds the key and the PR's tree is read exactly as it is.
+      - name: every file has a side
+        working-directory: src
+        run: |
+          # The scheme of main, read by the very command of export.sh; empty means subtree there.
+          [ -f ../trusted/.github/repo-split.conf ] || { echo "no repo-split.conf on main" >&2; exit 1; }
+          scheme=$(sed -n 's/^SCHEME=//p' ../trusted/.github/repo-split.conf | tail -n 1)
+          case $scheme in ''|subtree) exit 0 ;; esac
+          python3 -I - <<'PY'
+          import importlib.util
+          import sys
+          from pathlib import Path
+          trusted = Path("../trusted").resolve()
+          for name in (".github/checks/split_drift_guard.py", "tools/repo-split/audit.py"):
+              if not (trusted / name).is_file():
+                  sys.exit(f"no {name} on main")
+          # The PR supplies these two lists: a link would make the guard read a file of the runner.
+          for name in (".github", ".github/repo-split.conf", ".github/repo-split.decisions"):
+              if Path(name).is_symlink():
+                  sys.exit(f"{name} is a symbolic link")
+          spec = importlib.util.spec_from_file_location("guard", trusted / ".github/checks/split_drift_guard.py")
+          guard = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(guard)
+          load = guard._load_audit
+          guard._load_audit = lambda root: load(trusted)
+          sys.exit(guard.main(["--repo", ".", "--max-private-pct", "__MAX_CLOSED_PCT__"]))
+          PY
 
   push-preview:
     needs: export-guard

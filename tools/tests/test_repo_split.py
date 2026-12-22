@@ -366,13 +366,13 @@ def test_install_renders_and_is_idempotent(tmp_path):
     repo = tmp_path / "r"
     repo.mkdir()
     git(repo, "init", "-q")
-    args = ("install", str(repo), "--public", "o/pub", "--prefix", "app", "--key-label", "demo-key")
+    args = ("install", str(repo), "--public", "o/pub", "--scheme", "subtree", "--prefix", "app", "--key-label", "demo-key")
     r = rs(*args)
     assert r.returncode == 0, r.stderr
     for wf in ("public-preview.yml", "public-export.yml"):
         text = (repo / ".github" / "workflows" / wf).read_text()
         assert "__" not in text and "[self-hosted, demo-key]" in text
-    assert (repo / ".github" / "repo-split.conf").read_text() == "PUBLIC_REPO=o/pub\nPREFIX=app\n"
+    assert (repo / ".github" / "repo-split.conf").read_text() == "PUBLIC_REPO=o/pub\nSCHEME=subtree\nPREFIX=app\n"
     assert "export-guard" in (repo / ".github" / "merge-gate.toml").read_text()
     assert rs(*args).returncode == 0
     assert rs("status", str(repo)).returncode == 0
@@ -405,7 +405,7 @@ def test_install_puts_the_wait_on_its_own_runner(tmp_path):
         repo = tmp_path / str(i)
         repo.mkdir()
         git(repo, "init", "-q")
-        r = rs("install", str(repo), "--public", "o/pub", "--prefix", "app", "--key-label", "demo-key", *extra)
+        r = rs("install", str(repo), "--public", "o/pub", "--scheme", "subtree", "--prefix", "app", "--key-label", "demo-key", *extra)
         assert r.returncode == 0, r.stderr
         _check_split_wait(_preview_jobs((repo / ".github/workflows/public-preview.yml").read_text()), "demo-key", wait)
 
@@ -440,7 +440,7 @@ def test_install_refuses_conflict_without_writing(tmp_path):
     (repo / ".github" / "workflows").mkdir(parents=True)
     git(repo, "init", "-q")
     (repo / ".github" / "workflows" / "public-export.yml").write_text("mine\n")
-    r = rs("install", str(repo), "--public", "o/pub", "--prefix", "app", "--key-label", "k")
+    r = rs("install", str(repo), "--public", "o/pub", "--scheme", "subtree", "--prefix", "app", "--key-label", "k")
     assert r.returncode != 0
     assert not (repo / "tools").exists() and not (repo / ".github" / "repo-split.conf").exists()
 
@@ -449,8 +449,8 @@ def test_install_rejects_bad_label(tmp_path):
     repo = tmp_path / "r"
     repo.mkdir()
     git(repo, "init", "-q")
-    assert rs("install", str(repo), "--public", "o/pub", "--prefix", "app", "--key-label", "a b").returncode != 0
-    assert rs("install", str(repo), "--public", "o/pub", "--prefix", "app", "--key-label", "k",
+    assert rs("install", str(repo), "--public", "o/pub", "--scheme", "subtree", "--prefix", "app", "--key-label", "a b").returncode != 0
+    assert rs("install", str(repo), "--public", "o/pub", "--scheme", "subtree", "--prefix", "app", "--key-label", "k",
               "--wait-label", "a b").returncode != 0
 
 
@@ -458,7 +458,7 @@ def test_status_reports_drift(tmp_path):
     repo = tmp_path / "r"
     repo.mkdir()
     git(repo, "init", "-q")
-    rs("install", str(repo), "--public", "o/pub", "--prefix", "app", "--key-label", "k")
+    rs("install", str(repo), "--public", "o/pub", "--scheme", "subtree", "--prefix", "app", "--key-label", "k")
     p = repo / "tools" / "repo-split" / "export.sh"
     p.write_text(p.read_text() + "\n# local edit\n")
     r = rs("status", str(repo))
@@ -500,13 +500,13 @@ def test_install_refuses_symlinks_out_of_repo(tmp_path, where):
     else:
         (repo / ".github").mkdir()
         (repo / ".github" / "repo-split.conf").symlink_to(outside / "conf")
-    r = rs("install", str(repo), "--public", "o/pub", "--prefix", "app", "--key-label", "k")
+    r = rs("install", str(repo), "--public", "o/pub", "--scheme", "subtree", "--prefix", "app", "--key-label", "k")
     assert r.returncode != 0 and "symbolic link" in r.stderr, r.stderr
     assert list(outside.iterdir()) == []
     assert not (repo / ".github" / "workflows").exists()
 
 
-def fake_gh(tmp_path: Path, allowed: str, sticks_after: int = 1) -> tuple[Path, Path]:
+def fake_gh(tmp_path: Path, allowed: str, sticks_after: int = 1, readonly: str = "false") -> tuple[Path, Path]:
     """A gh stand-in that logs every call, keeps the allow list it was given, and shows
     pull_request_creation_policy=collaborators_only only from the PATCH number sticks_after on."""
     bin_dir, log = tmp_path / "bin", tmp_path / "gh.log"
@@ -516,6 +516,11 @@ def fake_gh(tmp_path: Path, allowed: str, sticks_after: int = 1) -> tuple[Path, 
     script.write_text(f"""#!/usr/bin/env bash
 echo "$*" >> {log}
 case "$*" in
+  *-X*rulesets*) cat > {tmp_path}/rule.json; echo '{{"id": 7}}' ;;
+  *rulesets/7*) if [ -f {tmp_path}/rule.json ]; then cat {tmp_path}/rule.json; else cat {tmp_path}/old.json; fi ;;
+  *rulesets/8*) echo '{{"id": 8, "name": "someone else"}}' ;;
+  *rulesets*) if [ -f {tmp_path}/old.json ]; then echo '[{{"id": 7}}, {{"id": 8}}]'; else echo '[]'; fi ;;
+  *keys*) echo '[{{"read_only": {readonly}}}]' ;;
   *-X\\ PATCH*) cat >/dev/null; echo x >> {patches}; echo '{{}}' ;;
   *-X\\ PUT*selected-actions*) cat > {state}; echo '{{}}' ;;
   *-X*) cat >/dev/null; echo '{{}}' ;;
@@ -574,6 +579,304 @@ def test_public_settings_number_is_not_a_flag(tmp_path):
     script.write_text(script.read_text().replace('\\"has_issues\\": false', '\\"has_issues\\": 0'))
     r = rs_env(f"{bin_dir}:{os.environ['PATH']}", "public-settings", "o/pub", "--apply", "--preimage", str(tmp_path / "pre.json"))
     assert r.returncode != 0 and "repo.has_issues" in r.stderr, r.stderr
+
+
+def new_repo(path: Path) -> Path:
+    path.mkdir()
+    git(path, "init", "-q", "-b", "main")
+    return path
+
+
+def install(repo: Path, scheme: str, prefix: str, *extra: str):
+    return rs("install", str(repo), "--public", "o/pub", "--scheme", scheme, "--prefix", prefix,
+              "--key-label", "k", *extra)
+
+
+@pytest.mark.parametrize("args,text", [
+    (("--prefix", "app"), "--scheme"),
+    (("--scheme", "snapshot", "--prefix", "app"), "at least one --include"),
+    (("--scheme", "snapshot", "--prefix", ".", "--include", "../x"), "bad --include"),
+    (("--scheme", "snapshot", "--prefix", ".", "--include", "a:./b"), "bad --include"),
+    (("--scheme", "snapshot", "--prefix", ".", "--include", "a:b:c"), "bad --include"),
+    (("--scheme", "snapshot", "--prefix", ".", "--include", "a\nPREFIX=b"), "bad --include"),
+    (("--scheme", "snapshot", "--prefix", "..", "--include", "a"), "bad --prefix"),
+    (("--scheme", "subtree", "--prefix", "."), "bad --prefix"),
+    (("--scheme", "subtree", "--prefix", "app\n"), "bad --prefix"),
+    (("--scheme", "subtree", "--prefix", "app", "--include", "a"), "--include belongs"),
+])
+def test_install_refuses_bad_scheme_arguments(tmp_path, args, text):
+    repo = new_repo(tmp_path / "r")
+    r = rs("install", str(repo), "--public", "o/pub", "--key-label", "k", *args)
+    assert r.returncode != 0 and text in r.stderr, r.stderr
+    assert [p.name for p in repo.iterdir()] == [".git"]
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_install_refuses_subtree_over_old_history(tmp_path, deleted):
+    """Deleted files count too: subtree would publish them with the history."""
+    repo = new_repo(tmp_path / "r")
+    (repo / "app").mkdir()
+    (repo / "app" / "old.txt").write_text("secret\n")
+    commit(repo, "old")
+    if deleted:
+        git(repo, "rm", "-q", "-r", "app")
+        commit(repo, "gone")
+    r = install(repo, "subtree", "app")
+    assert r.returncode != 0 and "already has history" in r.stderr, r.stderr
+    assert not (repo / "tools").exists() and not (repo / ".github").exists()
+
+
+def test_install_subtree_again_after_the_split_started(tmp_path):
+    repo = new_repo(tmp_path / "r")
+    assert install(repo, "subtree", "app").returncode == 0
+    (repo / "app").mkdir()
+    (repo / "app" / "a.txt").write_text("a\n")
+    commit(repo, "work")
+    r = install(repo, "subtree", "app")
+    assert r.returncode == 0, r.stderr
+
+
+def old_repo_with_snapshot(path: Path) -> Path:
+    repo = new_repo(path)
+    (repo / "lib").mkdir()
+    (repo / "lib" / "gone.py").write_text("OLD_MARK = 1\n")
+    (repo / "lib" / "a.py").write_text("A = 1\n")
+    (repo / "prices.txt").write_text("PRIVATE_MARK\n")
+    commit(repo, "old")
+    (repo / "lib" / "gone.py").unlink()
+    commit(repo, "gone")
+    r = install(repo, "snapshot", ".", "--include", "lib", "--max-closed-pct", "100")
+    assert r.returncode == 0, r.stderr
+    (repo / ".github" / "repo-split.deny").write_text("internal-db-name\n")
+    commit(repo, "install")
+    return repo
+
+
+def test_snapshot_of_an_old_repo_lists_only_included_files(tmp_path):
+    repo = old_repo_with_snapshot(tmp_path / "r")
+    assert "SCHEME=snapshot\nPREFIX=.\nINCLUDE=lib\n" in (repo / ".github" / "repo-split.conf").read_text()
+    out = tmp_path / "list"
+    out.mkdir()
+    r = subprocess.run([str(repo / "tools/repo-split/export.sh"), "list", "HEAD", str(out)], cwd=repo,
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    everything = r.stdout + "".join(p.read_text(errors="replace") for p in out.rglob("*") if p.is_file())
+    assert "lib/a.py" in everything
+    for hidden in ("gone.py", "OLD_MARK", "prices.txt", "PRIVATE_MARK"):
+        assert hidden not in everything
+
+
+def test_installed_guard_needs_a_side_for_every_file(tmp_path):
+    repo = old_repo_with_snapshot(tmp_path / "r")
+    run = [sys.executable, str(repo / ".github/checks/split_drift_guard.py"), "--max-private-pct", "100"]
+    r = subprocess.run(run, capture_output=True, text=True)
+    assert r.returncode == 1 and "prices.txt" in r.stderr and "repo-split.conf" not in r.stderr.split("prices.txt")[0]
+    assert r.stderr.count("[unclassified]") == 1, r.stderr
+    with (repo / ".github" / "repo-split.decisions").open("a") as f:
+        f.write("private\tprices.txt\tprices\n")
+    r = subprocess.run(run, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+
+
+def test_install_keeps_existing_decisions(tmp_path):
+    repo = new_repo(tmp_path / "r")
+    (repo / ".github").mkdir()
+    (repo / ".github" / "repo-split.decisions").write_text("private\tx\tmine\n")
+    assert install(repo, "snapshot", ".", "--include", "lib").returncode == 0
+    assert (repo / ".github" / "repo-split.decisions").read_text() == "private\tx\tmine\n"
+
+
+def _guard_step(tmp_path):
+    """The step as CI runs it: src is the PR's tree, trusted is main."""
+    steps = _preview_jobs((TOOL / "templates/private/public-preview.yml").read_text())["export-guard"]["steps"]
+    step = next(s for s in steps if s.get("name") == "every file has a side")
+    src = old_repo_with_snapshot(tmp_path / "src")
+    shutil.copytree(src / "tools", tmp_path / "trusted/tools")
+    shutil.copytree(src / ".github/checks", tmp_path / "trusted/.github/checks")
+    shutil.copy(src / ".github/repo-split.conf", tmp_path / "trusted/.github/repo-split.conf")
+    with (src / ".github/repo-split.decisions").open("a") as f:
+        f.write("private\tprices.txt\tprices\n")
+
+    def run():
+        commit(src, "pr")
+        return subprocess.run(["bash", "-e", "-c", step["run"].replace("__MAX_CLOSED_PCT__", "100")], cwd=src,
+                              capture_output=True, text=True, check=False)
+    return src, run
+
+
+def test_preview_guard_never_runs_code_of_the_pr(tmp_path):
+    src, run = _guard_step(tmp_path)
+    ran = tmp_path / "ran"
+    for f in ("tools/repo-split/audit.py", ".github/checks/split_drift_guard.py"):
+        (src / f).write_text(f"open({str(ran)!r}, 'w')\n")
+    r = run()
+    assert r.returncode == 0 and not ran.exists(), r.stderr
+    (src / "new.txt").write_text("x\n")
+    r = run()
+    assert r.returncode == 1 and "new.txt" in r.stderr and not ran.exists(), r.stderr
+    assert git(src, "status", "--porcelain").stdout == ""
+
+
+@pytest.mark.parametrize("name", ["repo-split.conf", "repo-split.decisions", ""])
+def test_preview_guard_does_not_follow_links_out_of_the_pr(tmp_path, name):
+    src, run = _guard_step(tmp_path)
+    target, outside = src / ".github" / name, tmp_path / "outside"
+    target.rename(outside)
+    target.symlink_to(outside)
+    r = run()
+    assert r.returncode == 1 and "is a symbolic link" in r.stderr, r.stderr
+
+
+def test_preview_guard_sees_a_new_private_import_in_the_mechanics(tmp_path):
+    src, run = _guard_step(tmp_path)
+    conf, dec = src / ".github/repo-split.conf", src / ".github/repo-split.decisions"
+    conf.write_text(conf.read_text() + "INCLUDE=tools/repo-split/audit.py\n")
+    dec.write_text("".join(x for x in dec.read_text().splitlines(True) if "audit.py" not in x)
+                   + "private\thidden.py\tx\n")
+    (src / "hidden.py").write_text("X = 1\n")
+    r = run()
+    assert r.returncode == 0, r.stderr
+    audit = src / "tools/repo-split/audit.py"
+    audit.write_text(audit.read_text() + "\nimport hidden\n")
+    r = run()
+    assert r.returncode == 1 and "[private_import]" in r.stderr, r.stderr
+
+
+@pytest.mark.parametrize("where", [".github/checks", "tools", ".github/repo-split.conf/", ".github/repo-split.decisions/"])
+def test_install_refuses_a_file_in_place_of_a_directory_and_back(tmp_path, where):
+    repo = new_repo(tmp_path / "r")
+    (repo / where).parent.mkdir(parents=True, exist_ok=True)
+    (repo / where).mkdir() if where.endswith("/") else (repo / where).write_text("x\n")
+    before = sorted(repo.rglob("*"))
+    r = install(repo, "snapshot", ".", "--include", "lib")
+    assert r.returncode == 2 and "nothing was changed" in r.stderr, r.stderr
+    assert sorted(repo.rglob("*")) == before
+
+
+def test_install_sees_history_hidden_by_a_merge(tmp_path):
+    repo = new_repo(tmp_path / "r")
+    (repo / "x").write_text("x\n")
+    commit(repo, "start")
+    git(repo, "checkout", "-q", "-b", "side")
+    (repo / "app").mkdir()
+    (repo / "app/old.txt").write_text("old\n")
+    commit(repo, "side")
+    git(repo, "checkout", "-q", "main")
+    git(repo, "merge", "-q", "-s", "ours", "--no-edit", "side")
+    git(repo, "branch", "-q", "-D", "side")
+    r = install(repo, "subtree", "app")
+    assert r.returncode != 0 and "already has history" in r.stderr, r.stderr
+
+
+@pytest.mark.parametrize("how", ["replace", "graft"])
+def test_install_sees_history_hidden_by_a_replacement(tmp_path, how):
+    repo = new_repo(tmp_path / "r")
+    (repo / "app").mkdir()
+    (repo / "app/old.txt").write_text("old\n")
+    (repo / "x").write_text("x\n")
+    commit(repo, "old")
+    git(repo, "rm", "-q", "-r", "app")
+    commit(repo, "gone")
+    tip = git(repo, "rev-parse", "HEAD").stdout.strip()
+    if how == "replace":
+        root = git(repo, "commit-tree", "-m", "root", "HEAD^{tree}").stdout.strip()
+        git(repo, "replace", tip, root)
+    else:
+        (repo / ".git/info").mkdir(exist_ok=True)
+        (repo / ".git/info/grafts").write_text(tip + "\n")
+    assert git(repo, "log", "--all", "--format=%H", "--", "app").stdout == "" or how == "replace"
+    r = install(repo, "subtree", "app")
+    assert r.returncode != 0 and "already has history" in r.stderr, r.stderr
+
+
+def test_install_refuses_subtree_in_a_shallow_clone(tmp_path):
+    repo = new_repo(tmp_path / "r")
+    for i in range(2):
+        commit(repo, str(i))
+    git(tmp_path, "clone", "-q", "--depth", "1", repo.as_uri(), "s")
+    r = install(tmp_path / "s", "subtree", "app")
+    assert r.returncode != 0 and "shallow" in r.stderr, r.stderr
+
+
+@pytest.mark.parametrize("scheme,prefix,include", [
+    ("snapshot", ".", ".github"), ("snapshot", ".", ".github/repo-split.deny:notes.txt"),
+    ("snapshot", ".github", "repo-split.decisions"), ("subtree", ".github", None)])
+def test_install_never_opens_the_private_markers(tmp_path, scheme, prefix, include):
+    repo = new_repo(tmp_path / "r")
+    r = install(repo, scheme, prefix, *(("--include", include) if include else ()))
+    assert r.returncode != 0 and "would become public" in r.stderr, r.stderr
+    assert [p.name for p in repo.iterdir()] == [".git"]
+
+
+def test_decisions_skeleton_reads_includes_under_the_prefix(tmp_path):
+    repo = new_repo(tmp_path / "r")
+    assert install(repo, "snapshot", "app", "--include", "tools").returncode == 0
+    assert "private\ttools/repo-split/export.sh\t" in (repo / ".github/repo-split.decisions").read_text()
+
+
+@pytest.mark.parametrize("scheme,rc", [("SCHEME=snapshot\n", 0), ("", 1), ("SCHEME=other\n", 1)])
+def test_status_checks_the_scheme(tmp_path, scheme, rc):
+    repo = old_repo_with_snapshot(tmp_path / "r")
+    conf = repo / ".github" / "repo-split.conf"
+    conf.write_text(conf.read_text().replace("SCHEME=snapshot\n", scheme))
+    r = rs("status", str(repo))
+    assert r.returncode == rc and ("no valid SCHEME" in r.stdout) == bool(rc), r.stdout
+
+
+def test_status_reports_a_drifted_guard(tmp_path):
+    repo = old_repo_with_snapshot(tmp_path / "r")
+    (repo / ".github/checks/split_drift_guard.py").unlink()
+    r = rs("status", str(repo))
+    assert r.returncode == 1 and "split_drift_guard.py" in r.stdout
+
+
+def apply_settings(tmp_path, bin_dir, *extra):
+    return rs_env(f"{bin_dir}:{os.environ['PATH']}", "public-settings", "o/pub", "--apply",
+                  "--preimage", str(tmp_path / "pre.json"), *extra)
+
+
+def test_public_settings_creates_the_main_rule(tmp_path):
+    bin_dir, log = fake_gh(tmp_path, "all")
+    r = apply_settings(tmp_path, bin_dir)
+    assert r.returncode == 0, r.stderr
+    assert "-X POST repos/o/pub/rulesets" in log.read_text()
+    rule = json.loads((tmp_path / "rule.json").read_text())
+    assert {x["type"] for x in rule["rules"]} == {"deletion", "non_fast_forward", "update"}
+    assert [x["actor_type"] for x in rule["bypass_actors"]] == ["DeployKey"]
+
+
+def test_public_settings_updates_only_its_own_rule(tmp_path):
+    bin_dir, log = fake_gh(tmp_path, "all")
+    (tmp_path / "old.json").write_text('{"id": 7, "name": "main: export only", "enforcement": "disabled"}')
+    r = apply_settings(tmp_path, bin_dir)
+    assert r.returncode == 0, r.stderr
+    assert "-X PUT repos/o/pub/rulesets/7" in log.read_text() and "-X POST" not in log.read_text()
+    assert "-X PUT repos/o/pub/rulesets/8" not in log.read_text()
+    pre = json.loads((tmp_path / "pre.json").read_text())["rulesets"]
+    assert [x["id"] for x in pre] == [7, 8] and pre[0]["enforcement"] == "disabled"
+
+
+def test_public_settings_needs_a_writing_key_before_the_rule(tmp_path):
+    bin_dir, log = fake_gh(tmp_path, "all", readonly="true")
+    r = apply_settings(tmp_path, bin_dir)
+    assert r.returncode != 0 and "no deploy key with write access" in r.stderr
+    assert "-X" not in log.read_text() and not (tmp_path / "pre.json").exists()
+
+
+def test_public_settings_reads_the_rule_back(tmp_path):
+    bin_dir, _ = fake_gh(tmp_path, "all")
+    script = bin_dir / "gh"
+    script.write_text(script.read_text().replace(f"cat > {tmp_path}/rule.json;",
+                                                 f"sed s/active/disabled/ > {tmp_path}/rule.json;"))
+    r = apply_settings(tmp_path, bin_dir)
+    assert r.returncode != 0 and "reads back differently" in r.stderr, r.stderr
+
+
+def test_public_settings_without_the_main_rule(tmp_path):
+    bin_dir, log = fake_gh(tmp_path, "all", readonly="true")
+    r = apply_settings(tmp_path, bin_dir, "--no-main-rule")
+    assert r.returncode == 0, r.stderr
+    assert "rulesets" not in log.read_text() and '"ruleset"' not in r.stdout
 
 
 # ---------- runner/provision.sh (dry run) ----------
@@ -853,3 +1156,66 @@ def test_gitleaks_ignores_a_broken_config_in_a_clean_commit(pair):
     commit(priv, "broken gitleaks config")
     r = run_export(priv, pub, "check", "HEAD")
     assert r.returncode == 0 and "guards passed" in r.stderr, r.stderr
+
+
+@pytest.mark.parametrize("name", [".github/checks/split_drift_guard.py", "tools/repo-split/audit.py"])
+def test_preview_guard_missing_on_main_stops_a_snapshot_only(tmp_path, name):
+    _src, run = _guard_step(tmp_path)
+    trusted = tmp_path / "trusted"
+    (trusted / name).unlink()
+    r = run()
+    assert r.returncode == 1 and f"no {name} on main" in r.stderr, r.stderr
+    conf = trusted / ".github/repo-split.conf"
+    conf.write_bytes(b"SCHEME=snapshot\n#note\rSCHEME=subtree\n")  # a lone CR is no line end for export.sh
+    assert run().returncode == 1
+    for subtree in ("PUBLIC_REPO=o/pub\nPREFIX=app\n", "SCHEME=snapshot\nSCHEME=subtree\n"):
+        conf.write_text(subtree)
+        assert run().returncode == 0
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory rights")
+def test_install_undoes_everything_when_a_write_fails(tmp_path):
+    repo = new_repo(tmp_path / "r")
+    (repo / ".github").mkdir()
+    before = sorted(repo.rglob("*"))
+    (repo / ".github").chmod(0o555)
+    try:
+        r = install(repo, "snapshot", ".", "--include", "lib")
+    finally:
+        (repo / ".github").chmod(0o755)
+    assert r.returncode == 2 and "nothing was changed" in r.stderr, r.stderr
+    assert sorted(repo.rglob("*")) == before
+    assert install(repo, "snapshot", ".", "--include", "lib").returncode == 0
+
+
+def test_install_reads_the_repository_it_writes_to(tmp_path):
+    """GIT_DIR of another repository must not hide the history of the target."""
+    repo, other = new_repo(tmp_path / "a"), new_repo(tmp_path / "b")
+    for r in (repo, other):
+        (r / "x").write_text("x\n")
+    (repo / "app").mkdir()
+    (repo / "app/secret.txt").write_text("old\n")
+    commit(repo, "old")
+    commit(other, "start")
+    git(repo, "rm", "-q", "-r", "app")
+    commit(repo, "gone")
+    r = subprocess.run([sys.executable, str(TOOL / "repo_split.py"), "install", str(repo), "--public", "o/pub",
+                        "--scheme", "subtree", "--prefix", "app", "--key-label", "k"],
+                       env={**os.environ, "GIT_DIR": str(other / ".git")}, capture_output=True, text=True)
+    assert r.returncode != 0 and "already has history" in r.stderr, r.stderr
+    assert not (repo / ".github").exists()
+
+
+def test_install_compares_the_conf_byte_by_byte(tmp_path):
+    """A lone CR is part of the line for export.sh: such a conf is not the one of a running split."""
+    repo = new_repo(tmp_path / "r")
+    (repo / "app").mkdir()
+    (repo / "app/old.txt").write_text("old\n")
+    (repo / ".github").mkdir()
+    conf = repo / ".github/repo-split.conf"
+    conf.write_bytes(b"PUBLIC_REPO=o/pub\nSCHEME=subtree\rPREFIX=app\n")
+    commit(repo, "old")
+    before = sorted(repo.rglob("*"))
+    r = install(repo, "subtree", "app")
+    assert r.returncode == 2 and "exists with other content" in r.stderr, r.stderr
+    assert [p for p in sorted(repo.rglob("*")) if ".git/" not in str(p)] == [p for p in before if ".git/" not in str(p)]
