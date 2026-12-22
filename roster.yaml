@@ -541,7 +541,11 @@ models:
       family: sol
 
   - id: astra-codex
-    can: [reviewer, orchestrator]   # НИКОГДА не рабочая лошадь
+    can: [reviewer, orchestrator]   # НИКОГДА не рабочая лошадь, кроме worker_kinds
+    # Владелец 22.12.2026 (дословно): «для отрисовки в блендере astra можетработать».
+    # и «astra так же может рисовать в figma и canva если потребуется».
+    # Только явно: --agent astra-codex --kind render; auto и suggest её не выбирают.
+    worker_kinds: [render]
     cost: expensive
     note: "GPT через codex exec"
     hw_run:
@@ -571,7 +575,10 @@ models:
       family: luna
 
   - id: opus-claude
-    can: [reviewer, orchestrator]   # НИКОГДА не рабочая лошадка
+    can: [reviewer, orchestrator]   # НИКОГДА не рабочая лошадка, кроме worker_kinds
+    # Владелец 22.12.2026: рисовать в Figma, Blender и Canva поручать astra 6.3 «так же как и opus
+    # latest», особенно сложное. Причина и потолок доли claude (ADR 0004) действуют и здесь.
+    worker_kinds: [render]
     cost: expensive
     priority: {reviewer: 1}
     note: "Claude Opus через claude -p: ревью и совет, не правки"

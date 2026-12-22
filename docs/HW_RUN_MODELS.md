@@ -50,7 +50,7 @@
 | astra-oc-ufst | opencode2 | openai | astra | openai/gpt-6.2-astra-ultrafast | expensive | reviewer, orchestrator |
 | auto-cursor | cursor-agent | cursor | auto | auto | cheap | worker, reviewer |
 | sol-codex | codex | openai | sol | gpt-6.2-sol | expensive | reviewer, orchestrator, worker |
-| astra-codex | codex | openai | astra | gpt-6.2-astra | expensive | reviewer, orchestrator |
+| astra-codex | codex | openai | astra | gpt-6.3-astra | expensive | reviewer, orchestrator |
 | terra-codex | codex | openai | terra | gpt-6.1-terra | mid | worker, reviewer |
 | luna-codex | codex | openai | luna | gpt-6-luna | cheap | worker |
 | opus-claude | claude | anthropic | opus | claude-opus-5-6 | expensive | reviewer, orchestrator |

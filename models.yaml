@@ -818,8 +818,16 @@ families:
             default_effort: low
       # 30.11.2026 (ADR 0004): программа codex; уровень — значение -c model_reasoning_effort
       codex:
-        default_model: '{latest}'
+        # 6.3 есть только в программе codex, поэтому записана здесь, а не в latest (22.12.2026).
+        default_model: gpt-6.3-astra
         models:
+          gpt-6.3-astra:
+            efforts:
+              low: low
+              medium: medium
+              high: high
+              xhigh: xhigh
+            default_effort: medium
           '{latest}':
             efforts:
               low: low

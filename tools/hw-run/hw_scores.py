@@ -42,7 +42,8 @@ TASK_TYPES = ("code", "large", "check", "review")
 # типе задачи: review/check — свои, остальные виды — worker `code`; `large` из вида не
 # выводится, старый --task-type продолжает работать. Чужой вид читатель пропускает.
 WORK_KINDS = ("bugfix", "feature", "refactor", "review", "check", "docs", "infra", "data", "chore", "research",
-              "council")  # council — ответ участника совета (#672), метрики связок не искажает
+              "council",  # council — ответ участника совета (#672), метрики связок не искажает
+              "render")  # отрисовка (Blender, Figma, Canva): единственный вид, где воркеры — astra-codex и opus-claude (владелец 22.12.2026)
 TYPE_WORK_KIND = {"code": "feature", "large": "feature", "check": "check", "review": "review"}
 KIND_TASK_TYPE = {kind: ("review" if kind == "review" else "check" if kind == "check" else "code")
                   for kind in WORK_KINDS}

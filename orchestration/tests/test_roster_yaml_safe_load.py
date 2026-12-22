@@ -11,11 +11,12 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "install"))
-from roster import parse_roster  # noqa: E402
+from roster import RosterError, parse_roster  # noqa: E402
 
 
 def _roster_text() -> str:
@@ -93,3 +94,12 @@ def test_hw_run_must_be_a_block():
 
     with pytest.raises(RosterError, match="hw_run должен быть блоком"):
         parse_roster("models:\n  - id: x\n    can: [worker]\n    cost: cheap\n    hw_run: pi\n")
+
+
+def test_worker_kinds_is_a_list_of_work_kinds():
+    """(+)/(-): узкий допуск воркером читается списком; строка и пустой список — ошибка."""
+    record = "models:\n  - id: demo\n    can: [reviewer]\n    worker_kinds: {}\n    cost: expensive\n"
+    assert parse_roster(record.format("[render]"))["models"][0]["worker_kinds"] == ["render"]
+    for wrong in ("render", "[]"):
+        with pytest.raises(RosterError, match="worker_kinds"):
+            parse_roster(record.format(wrong))

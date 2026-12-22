@@ -165,6 +165,7 @@ def parse_roster(text: str) -> dict:
         # Запуск через hw-run (tools/hw-run): отдельно от панелей, вложенный блок; форма блока
         # проверяется самим hw-run до запуска (cli, models, efforts, default_*).
         "hw_run",
+        "worker_kinds",  # виды работы hw-run, где модель без роли worker всё же воркер (22.12.2026)
     }  # P2 круга 4: allowlist
     seen = set()
     for m in models:
@@ -184,6 +185,9 @@ def parse_roster(text: str) -> dict:
         seen.add(m["id"])
         if not isinstance(m["can"], list) or not m["can"] or any(r not in ROLES for r in m["can"]):
             raise RosterError(f"can должен быть непустым списком из {ROLES}: {m}")
+        if "worker_kinds" in m and (not isinstance(m["worker_kinds"], list) or not m["worker_kinds"]
+                                    or any(not isinstance(k, str) or not k for k in m["worker_kinds"])):
+            raise RosterError(f"worker_kinds должен быть непустым списком видов работы: {m['id']}")
         if m["cost"] not in COSTS:
             raise RosterError(f"cost вне {COSTS}: {m}")
         if "note" in m and not isinstance(m["note"], str):

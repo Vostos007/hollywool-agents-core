@@ -380,6 +380,7 @@ models:
       family: sol
   - id: astra-codex
     can: [reviewer, orchestrator]
+    worker_kinds: [render]
     cost: expensive
     hw_run:
       cli: codex
@@ -404,6 +405,7 @@ models:
       family: luna
   - id: opus-claude
     can: [reviewer, orchestrator]
+    worker_kinds: [render]
     cost: expensive
     priority: {reviewer: 1}
     hw_run:

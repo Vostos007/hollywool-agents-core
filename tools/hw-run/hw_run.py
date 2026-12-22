@@ -1059,7 +1059,8 @@ def _resolve_plan(agent_id: str, model: str | None = None, effort: str | None = 
                   fast_ok: bool = False, task_mode: str | None = None, recipe: dict | None = None,
                   registry_check=None, effort_reason: str | None = None,
                   proposed: str | None = None, adopt: bool = False,
-                  confirmed_only: bool = False) -> dict:
+                  confirmed_only: bool = False,
+                  work_kind: str | None = None) -> dict:
     """What would run: program, model id and effort token, all from the roster `hw_run:` block.
 
     An effort the roster model does not list is a refusal, never a substitution. A model must be in
@@ -1141,10 +1142,13 @@ def _resolve_plan(agent_id: str, model: str | None = None, effort: str | None = 
         owners = [item for item in entries if isinstance(item, dict)
                   and isinstance(route := item.get("hw_run"), dict)
                   and route.get("cli") == cli and route.get("family") in families]
-        if ((cli == "claude" and "opus" in families)
+        # узкий допуск (astra и opus на render) — только умолчанию маршрута, новейшей подключённой
+        # модели: владелец назвал «astra 6.3» и «opus latest», прежние версии рисовать не идут
+        drawing = _kind_worker(entry, work_kind) and key == block.get("default_model")
+        if ((cli == "claude" and "opus" in families and not drawing)
                 or (families and "family" in block and block["family"] not in families)
-                or (owners and not any("worker" in item["can"] for item in owners
-                                       if isinstance(item.get("can"), list)))):
+                or (owners and not drawing and not any("worker" in item["can"] for item in owners
+                                                       if isinstance(item.get("can"), list)))):
             raise HwRunError(f"{agent_id}: model family does not allow this worker route (ADR 0004)")
     efforts = spec.get("efforts") or {}
     if not isinstance(efforts, dict):
@@ -1250,11 +1254,12 @@ def _resolve_plan(agent_id: str, model: str | None = None, effort: str | None = 
 def resolve_plan(agent_id: str, model: str | None = None, effort: str | None = None, *,
                  fast_ok: bool = False, task_mode: str | None = None,
                  effort_reason: str | None = None, proposed: str | None = None,
-                 adopt: bool = False, confirmed_only: bool = False) -> dict:
+                 adopt: bool = False, confirmed_only: bool = False,
+                 work_kind: str | None = None) -> dict:
     try:
         return _resolve_plan(agent_id, model, effort, fast_ok=fast_ok, task_mode=task_mode,
                              effort_reason=effort_reason, proposed=proposed, adopt=adopt,
-                             confirmed_only=confirmed_only)
+                             confirmed_only=confirmed_only, work_kind=work_kind)
     except HwRunError as exc:
         try:
             entry = roster_entry(agent_id)
@@ -1301,17 +1306,26 @@ def _risk_review(review: tuple | None) -> bool:
     return review is not None and bool(review[1])
 
 
-def check_route_role(agent_id: str, task_mode: str) -> None:
+def _kind_worker(entry: dict, work_kind: str | None) -> bool:
+    """worker_kinds записи roster: воркер только на явно названный вид работы."""
+    return work_kind is not None and work_kind in (entry.get("worker_kinds") or ())
+
+
+def check_route_role(agent_id: str, task_mode: str, work_kind: str | None = None) -> None:
     """ADR 0004: маршрут программы codex или claude идёт только с ролью записи roster:
     implementation требует worker, review — reviewer (opus — никогда воркер, astra — никогда
     воркер, luna — никогда проверяющий). Отказ до плана, папки задания и запуска; программы,
-    снятые с запрета в этом билете, — только эти две, у остальных поведение не меняется."""
+    снятые с запрета в этом билете, — только эти две, у остальных поведение не меняется.
+    worker_kinds записи — узкий допуск воркером только на названные виды работы (astra-codex и
+    opus-claude на render). Подбор auto и suggest его не читает: такой маршрут берут только по имени."""
     entry = roster_entry(agent_id)  # роль всегда у канонической записи, не у имени запроса
     cli = (entry.get("hw_run") or {}).get("cli")
     if cli not in ROLE_CHECKED_CLIS:
         return
     role = "worker" if task_mode == "implementation" else "reviewer"
     can = entry.get("can") if isinstance(entry.get("can"), list) else []
+    if role == "worker" and _kind_worker(entry, work_kind):
+        return
     if role not in can:
         raise HwRunError(f"{entry['id']}: {cli} в режиме {task_mode} требует роль {role} в roster "
                          f"(can: {', '.join(map(str, can)) or 'не задана'}); ADR 0004")
@@ -1406,7 +1420,7 @@ def _launched_model_cost(agent: str, model: str) -> str | None:
     return "expensive" if "expensive" in costs else next(iter(sorted(c for c in costs if c) or [None]))
 
 
-def _check_route(plan: dict, task_type: str, task_mode: str) -> None:
+def _check_route(plan: dict, task_type: str, task_mode: str, work_kind: str | None = None) -> None:
     """Роль маршрута прямого запуска (решение владельца 30.11: «ограничения есть на модели — luna
     не может быть проверяющим, astra не рабочей лошадкой»): review — у запускаемой модели роль reviewer,
     implementation — worker (hw_scores.route_role_gap; роль модели — объединение can записей roster,
@@ -1415,6 +1429,8 @@ def _check_route(plan: dict, task_type: str, task_mode: str) -> None:
     На остальных маршрутах правка без worker идёт с предупреждением; подсказка и подмена
     (route_allowed) её не предлагают."""
     agent, model = plan["agent"], plan["resolved_model_id"]
+    if task_mode == "implementation" and _kind_worker(roster_entry(agent), work_kind):
+        return
     # только роль: платное и быстрое прямому запуску уже разрешил реестр (--fast-ok, платно разрешено)
     gap = hw_scores.route_role_gap({"id": agent, **roster_entry(agent)}, task_type, task_mode, model=model)
     if gap is None:
@@ -1713,7 +1729,8 @@ def _monthly_quota_block_reason(plan: dict, blocks: dict | None = None) -> str |
 def _task_plan(agent: str, model, effort, task_type: str, task_mode: str, fast_ok: bool,
                effort_reason: str | None = None, *, proposed: str | None = None,
                adopt: bool = False, review: tuple | None = None,
-               auth_records: list[dict] | None = None, auth_now: float | None = None) -> dict:
+               auth_records: list[dict] | None = None, auth_now: float | None = None,
+               work_kind: str | None = None) -> dict:
     """План запуска с месячной заменой при блоке квоты; review — объявление ревью задания
     (автор, риски, модель автора), если о ревью заявлено: замена обязана пройти проверку ревьюера (ADR 0002).
     Ревю с признаками риска не запускает поднятую обзором версию до её проверки откатом (PR-4)."""
@@ -1722,14 +1739,15 @@ def _task_plan(agent: str, model, effort, task_type: str, task_mode: str, fast_o
     try:
         original = resolve_plan(agent, model, effort, fast_ok=fast_ok, task_mode=task_mode,
                                 effort_reason=effort_reason, proposed=proposed, adopt=adopt,
-                                confirmed_only=confirmed_only)
+                                confirmed_only=confirmed_only, work_kind=work_kind)
     except HwRunError as requested_error:
         # Запрошенный уровень эта модель не держит. Если она ещё и в лимите, нужен
         # хоть какой-то план, чтобы узнать ведро; уровень замены посчитает fallback
         # из исходного запроса, а не из потолка «ultra».
         try:
             original = resolve_plan(agent, model, None, fast_ok=fast_ok, task_mode=task_mode,
-                                    effort_reason=effort_reason, confirmed_only=confirmed_only)
+                                    effort_reason=effort_reason, confirmed_only=confirmed_only,
+                                    work_kind=work_kind)
         except HwRunError:
             raise requested_error
         original["human_effort"] = effort
@@ -4831,7 +4849,7 @@ def _run_task(agent_id: str, prompt: str, **kwargs) -> dict:
                                     fast_ok=kwargs.get("fast_ok", False), task_mode=result.get("mode"),
                                     effort_reason=kwargs.get("effort_reason"),
                                     proposed=kwargs.get("effort_proposed"),
-                                    confirmed_only=_risk_review(review))
+                                    confirmed_only=_risk_review(review), work_kind=result.get("work_kind"))
             reason = hw_limits.reason(original["quota_key"], hw_limits.active())
             if reason is None:
                 return _finish_first_attempt(job, result, [], cancelled=False)
@@ -5648,7 +5666,7 @@ def _run_task_once(
         raise HwRunError("write mode needs an explicit --workdir (never the caller's cwd)")
     # ADR 0004: роль маршрута codex/claude — запрошенного агента до плана и реестра (luna-codex
     # в review отказывает ролью, а не платной моделью), до папки задания, песочницы и запуска.
-    check_route_role(agent_id, task_mode)
+    check_route_role(agent_id, task_mode, work_kind)
     requested_agent = roster_entry(agent_id)["id"]
     # Roster and prompt size refuse before any folder is created or process started,
     # so the launch-error path below only ever carries a roster-validated id and level.
@@ -5719,7 +5737,7 @@ def _run_task_once(
         # ревью признак: поднятая версия не запускается вовсе — умолчание models.yaml (PR-4a)
         plan = resolve_plan(agent_id, model, effort, fast_ok=fast_ok, task_mode=task_mode,
                             effort_reason=effort_reason, proposed=effort_proposed, adopt=adopt,
-                            confirmed_only=_risk_review(review_check) or bool(risks))
+                            confirmed_only=_risk_review(review_check) or bool(risks), work_kind=work_kind)
         if admission is not None:
             hw_scores.check_exact_reviewer(plan, admission["author_families"], admission["risks"], opus_unavailable)
             if not plan_only and hw_scores._reviewer_quota_refusal(plan):
@@ -5733,10 +5751,10 @@ def _run_task_once(
                            auth_records=auth_records, auth_now=auth_now) if replacement_plan is not None
                 else _task_plan(agent_id, model, effort, task_type, task_mode, fast_ok, effort_reason,
                                 proposed=effort_proposed, adopt=adopt, review=review_check,
-                                auth_records=auth_records, auth_now=auth_now))
+                                auth_records=auth_records, auth_now=auth_now, work_kind=work_kind))
     agent_id = plan["agent"]
     if agent_id != requested_agent:
-        check_route_role(agent_id, task_mode)  # замена (месяц, лестница, повтор): та же роль
+        check_route_role(agent_id, task_mode, work_kind)  # замена (месяц, лестница, повтор): та же роль
     substitution = _substitution_fields(plan)
     effort = plan["requested_effort"]  # the roster default counts as a request and is verified
     effort_source = plan.get("effort_source")
@@ -5760,7 +5778,7 @@ def _run_task_once(
     # Роль запускаемой модели (владелец 30.11) — до песочницы, папки задания и процесса, в плане
     # (--plan-only) и в запуске: итоговый план (после --model, подмены и смены), тот же предикат,
     # что у подсказки и подмены.
-    _check_route(plan, task_type, task_mode)
+    _check_route(plan, task_type, task_mode, work_kind)
     prepare_s: dict[str, float] | None = None
     if write or plan_only:
         tools = ()
@@ -6291,7 +6309,7 @@ def _run_task_once(
                     final_plan = resolve_plan(
                         agent_id, final_key, plan.get("human_effort"),
                         effort_reason=plan.get("effort_reason_in"), task_mode=task_mode,
-                        fast_ok=fast_ok, adopt=True)
+                        fast_ok=fast_ok, adopt=True, work_kind=work_kind)
                 except HwRunError:
                     final_plan = {**plan, **{k: stored[k] for k in ("provider", "quota", "quota_key", "resolved_model_id") if k in stored},
                                   "model_key": final_key}
@@ -8325,7 +8343,8 @@ def build_parser() -> argparse.ArgumentParser:
                       help="task intent under native permissions; not a sandbox guarantee")
     task.add_argument("--kind",
                       help="вид работы: bugfix, feature, refactor, review, check, docs, infra, data, "
-                           "chore, research, council; тип задачи для лестницы выводится из него, если --task-type не задан "
+                           "chore, research, council, render (отрисовка: Blender, Figma, Canva); "
+                           "тип задачи для лестницы выводится из него, если --task-type не задан "
                            "(чужое значение — отказ без повтора: значение может быть секретом)")
     task.add_argument("--task-type", choices=hw_scores.TASK_TYPES,
                       help="тип задачи для оценки связки; выводится из вида работы, если тип не задан "

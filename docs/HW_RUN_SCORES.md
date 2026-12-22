@@ -15,6 +15,10 @@
 
 ## Вид работы (#662)
 
+`render` — отрисовка (Blender, Figma, Canva). Только на ней воркерами могут быть `astra-codex` и
+`opus-claude`, только по имени и только на модели по умолчанию (новейшей): `--agent astra-codex --kind render`, для opus ещё `--claude-worker-reason` (`worker_kinds` в `roster.yaml`, владелец 22.12.2026).
+Подбор `auto` и `suggest` их не берёт.
+
 Вид работы — что делало задание: `bugfix, feature, refactor, review, check, docs, infra,
 data, chore, research` и с #672 — `council` (ответ участника совета: в квитанции он есть,
 а в метриках связок, кругах отчёта и свёртке его вынимает один предикат `work_kind !=

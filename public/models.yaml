@@ -731,8 +731,15 @@ families:
               max: max
             default_effort: low
       codex:
-        default_model: '{latest}'
+        default_model: gpt-6.3-astra
         models:
+          gpt-6.3-astra:
+            efforts:
+              low: low
+              medium: medium
+              high: high
+              xhigh: xhigh
+            default_effort: medium
           '{latest}':
             efforts:
               low: low

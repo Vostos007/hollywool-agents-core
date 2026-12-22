@@ -24,7 +24,7 @@ NOW = 1_800_000_000.0
 
 ROUTES = {  # agent -> (program, role set, cost, family, model of the recipe)
     "sol-codex": ("codex", ["reviewer", "orchestrator", "worker"], "expensive", "sol", "gpt-6.2-sol"),
-    "astra-codex": ("codex", ["reviewer", "orchestrator"], "expensive", "astra", "gpt-6.2-astra"),
+    "astra-codex": ("codex", ["reviewer", "orchestrator"], "expensive", "astra", "gpt-6.3-astra"),
     "terra-codex": ("codex", ["worker", "reviewer"], "mid", "terra", "gpt-6.1-terra"),
     "luna-codex": ("codex", ["worker"], "cheap", "luna", "gpt-6-luna"),
     "opus-claude": ("claude", ["reviewer", "orchestrator"], "expensive", "opus", "claude-opus-5-6"),
@@ -185,6 +185,36 @@ def test_role_rule_is_for_the_two_lifted_programs_only(canon):
     hw_run.check_route_role("opus-claude", "review")
     with pytest.raises(hw_run.HwRunError, match="роль reviewer"):
         hw_run.check_route_role("luna-codex", "review")
+
+
+@pytest.mark.parametrize("agent", ["astra-codex", "opus-claude"])
+def test_strong_models_work_only_on_render_and_only_by_name(canon, agent):
+    """Владелец 22.12.2026: astra и opus — воркеры только для отрисовки (Blender, Figma, Canva)."""
+    hw_run.check_route_role(agent, "implementation", "render")
+    assert hw_run.resolve_plan(agent, task_mode="implementation", work_kind="render")["agent"] == agent
+    for kind in (None, *(k for k in hw_run.hw_scores.WORK_KINDS if k != "render")):
+        with pytest.raises(hw_run.HwRunError, match="роль worker"):
+            hw_run.check_route_role(agent, "implementation", kind)
+        with pytest.raises(hw_run.HwRunError, match="does not allow this worker route"):
+            hw_run.resolve_plan(agent, task_mode="implementation", work_kind=kind)
+    gap = hw_run.hw_scores.route_role_gap(hw_run.roster_entry(agent), "code", "implementation")
+    assert gap is not None and gap[0] == "worker"  # подбор auto и suggest
+
+
+@pytest.mark.parametrize("model", ["gpt-6.2-astra", "gpt-6-astra"])
+def test_render_is_for_the_newest_model_only(canon, model):
+    assert hw_run.resolve_plan("astra-codex", task_mode="implementation",
+                               work_kind="render")["resolved_model_id"] == "gpt-6.3-astra"
+    with pytest.raises(hw_run.HwRunError, match="does not allow this worker route"):
+        hw_run.resolve_plan("astra-codex", model, task_mode="implementation", work_kind="render")
+
+
+def test_render_goes_through_the_command(canon, tmp_path, capsys):
+    run = ["task", "--task-mode", "implementation", "--workdir", str(tmp_path), "--plan-only", "--kind", "render"]
+    assert hw_run.main([*run, "--agent", "astra-codex", "hi"]) == 0
+    capsys.readouterr()
+    assert hw_run.main([*run, "--agent", "opus-claude", "hi"]) == 2
+    assert "claude_worker_reason_required" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("agent,mode,kind,role", [
@@ -740,7 +770,9 @@ def test_codex_rollout_proves_runtime(tmp_path, model, effort, reason):
         assert proof["model_match"] is True and proof["observed_effort"] == "high"
 
 
-def test_codex_fake_exec_uses_rollout_and_final_file(canon, monkeypatch, tmp_path):
+@pytest.mark.parametrize("agent,model,kind", [("sol-codex", "gpt-6.2-sol", None),
+                                              ("astra-codex", "gpt-6.3-astra", "render")])
+def test_codex_fake_exec_uses_rollout_and_final_file(canon, monkeypatch, tmp_path, agent, model, kind):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     home = tmp_path / "codex-home"
@@ -755,11 +787,12 @@ def test_codex_fake_exec_uses_rollout_and_final_file(canon, monkeypatch, tmp_pat
           shift
         done
         mkdir -p "$CODEX_HOME/sessions/2026/11/30"
-        printf '%s\n' '{"type":"session_meta","payload":{"id":"abc-123"}}' '{"type":"turn_context","payload":{"model":"gpt-6.2-sol","effort":"high"}}' > "$CODEX_HOME/sessions/2026/11/30/rollout-2026-abc-123.jsonl"
+        printf '%s\n' '{"type":"session_meta","payload":{"id":"abc-123"}}' '{"type":"turn_context","payload":{"model":"MODEL","effort":"high"}}' > "$CODEX_HOME/sessions/2026/11/30/rollout-2026-abc-123.jsonl"
         printf 'done' > "$output"
         printf '%s\n' '{"type":"thread.started","thread_id":"abc-123"}' '{"type":"item.completed","item":{"type":"agent_message","text":""}}' '{"type":"turn.completed"}'
-    ''')
-    result = hw_run.run_task("sol-codex", "hello", workdir=work, task_mode="implementation")
+    '''.replace("MODEL", model))
+    result = hw_run.run_task(agent, "hello", model=model, effort="high", workdir=work,
+                             task_mode="implementation", kind=kind)
     assert result["status"] == "ok" and result["answer"] == "done"
     assert result["runtime_proof"]["model_match"] is True
     assert result["runtime_proof"]["effort_match"] is True
