@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import hw_run
 import hw_scores
 from test_hw_run import OC_TEXT, _pi_says, export_json, fake, fake_opencode2, plain_env, read  # noqa: F401
+from test_hw_run import no_prior_art_gate  # noqa: E402, F401  (autouse fixture)
 
 ROOT = Path(__file__).resolve().parents[3]
 

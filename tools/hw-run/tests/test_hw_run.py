@@ -187,6 +187,13 @@ def env(plain_env, monkeypatch):
     return plain_env
 
 
+@pytest.fixture(autouse=True)
+def no_prior_art_gate(monkeypatch):
+    """Раздел «Готовые решения» проверяет test_hw_run_prior_art.py. Прочие тесты запускают задания с короткими
+    синтетическими промптами: проверка раздела там не предмет теста. Соседние файлы импортируют эту фикстуру."""
+    monkeypatch.setattr(hw_run, "prior_art_problem", lambda prompt: None)
+
+
 def fake(bin_dir: Path, name: str, body: str) -> None:
     path = bin_dir / name
     path.write_text("#!/usr/bin/env bash\n" + textwrap.dedent(body), encoding="utf-8")
@@ -1886,10 +1893,11 @@ def test_new_job_storage_is_private_under_permissive_umask(env):
 def test_sigterm_cli_stops_detached_provider_and_publishes_receipt(env, tmp_path):
     import signal
     fake(env, "pi", "echo '{\"type\":\"session\",\"id\":\"synthetic\"}'\nsleep 60\n")
-    proc = subprocess.Popen([sys.executable, str(Path(hw_run.__file__)), "task", "--agent", "glm-pi", "--timeout", "2", "--task-mode", "implementation", "--workdir", str(tmp_path), "synthetic"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = subprocess.Popen([sys.executable, str(Path(hw_run.__file__)), "task", "--agent", "glm-pi", "--timeout", "2", "--task-mode", "implementation", "--workdir", str(tmp_path),
+                             "synthetic\n\n## Готовые решения\nне применимо: синтетический тест"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     child = None
     try:
-        deadline = time.monotonic() + 4
+        deadline = time.monotonic() + 30  # загруженная машина стартует дольше 4 с
         status = None
         while time.monotonic() < deadline:
             paths = list((tmp_path / "jobs").glob("job-*/status.json"))

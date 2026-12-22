@@ -15,6 +15,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import hw_run  # noqa: E402
 from test_hw_run import _pi_says, fake, plain_env, read  # noqa: E402, F401  (plain_env — fixture)
+from test_hw_run import no_prior_art_gate  # noqa: E402, F401  (autouse fixture)
 
 
 def _git(path: Path, *args: str) -> str:

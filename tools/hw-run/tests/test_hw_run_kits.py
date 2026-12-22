@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hw_run  # noqa: E402
 import hw_scores  # noqa: E402
 from test_hw_run import ROSTER, _pi_says, agent_with, fake, plain_env, read  # noqa: E402, F401
+from test_hw_run import no_prior_art_gate  # noqa: E402, F401  (autouse fixture)
 from test_hw_scores import read_records, scores_file  # noqa: E402, F401
 
 REPO = Path(hw_run.__file__).resolve().parents[2]

@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hw_run  # noqa: E402
 from test_hw_run import _pi_says, agent_with, fake, plain_env, read  # noqa: E402, F401
+from test_hw_run import no_prior_art_gate  # noqa: E402, F401  (autouse fixture)
 
 PROGRAMS = ("pi", "opencode2", "agy", "cursor-agent")
 BYPASS = {

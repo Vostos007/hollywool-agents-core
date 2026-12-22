@@ -727,6 +727,40 @@ def read_prompt_file(path: Path | str, limit: int = MAX_PROMPT_BYTES) -> str:
         raise HwRunError("prompt file is not UTF-8 text") from exc
 
 
+# Готовое прежде своего (владелец 24.09 и 15.12: «искать решения вместо того чтобы самим делать»).
+# Ищет координатор до задания: у исполнителей нет Tavily. Это напоминание честному координатору, а не
+# защита от обхода: Markdown не разбирается, блоки кода не отличаются от текста. Раздел — от строки
+# заголовка до следующей строки, начинающейся с «## ».
+PRIOR_ART_HEAD = re.compile(r"^ {0,3}#{2,6}[ \t]*(?:готовые решения|prior art)\b.*$", re.IGNORECASE | re.MULTILINE)
+PRIOR_ART_END = re.compile(r"^ {0,3}##[ \t]", re.MULTILINE)
+PRIOR_ART_LINK = re.compile(r"https?://[^\s/()<>]", re.IGNORECASE)
+# Ниже — по разделу, сведённому в одну строку: переносы и абзацы внутри него не важны.
+PRIOR_ART_NONE = re.compile(r"не найдено|none found", re.IGNORECASE)
+PRIOR_ART_QUERY = re.compile(r"""["'`«“”„‘’‹:](.*)""")  # всё после первой кавычки или двоеточия
+PRIOR_ART_NA = re.compile(r"(?:не применимо|n/a)[*_ ]*:(.*)", re.IGNORECASE)
+PRIOR_ART_HELP = ("в задании на правку нет раздела «## Готовые решения» с результатом поиска: дай ссылку "
+                  "на найденное решение, или «не найдено» и запросы в кавычках, или «не применимо: причина». "
+                  "Искать: свой код и gbrain, Context7, WebSearch, Tavily basic (бюджет — docs/tavily.md в каноне)")
+
+
+def prior_art_problem(prompt: str) -> str | None:
+    """None, когда в задании есть раздел «Готовые решения» со ссылкой, с запросами или с причиной."""
+    def word(text):
+        return re.search(r"[^\W_]", text) is not None
+    prompt = prompt.replace("\r\n", "\n")
+    pos = 0
+    while head := PRIOR_ART_HEAD.search(prompt, pos):  # один проход: разделы не перекрываются
+        end = PRIOR_ART_END.search(prompt, head.end())
+        pos = end.start() if end else len(prompt)
+        body = " ".join(prompt[head.end():pos].split())
+        if (PRIOR_ART_LINK.search(body)
+                or any(word(m.group(1)) for m in PRIOR_ART_NA.finditer(body))
+                or (PRIOR_ART_NONE.search(body) and (query := PRIOR_ART_QUERY.search(body))
+                    and word(query.group(1)))):
+            return None
+    return PRIOR_ART_HELP
+
+
 def read_council_input(path: str) -> bytes:
     """Байты входа `council record` (#672): '-' — stdin с тем же лимитом, иначе обычный файл
     (read_regular_bytes: без FIFO и симлинков)."""
@@ -8841,6 +8875,10 @@ def _run_command(args: argparse.Namespace, *, check_interrupt=None) -> int:
             if "\0" in prompt:
                 raise HwRunError("prompt contains NUL (\\0); CLI argv cannot include it")
             _refuse_foreign_board_claim(args.task_id, args.owner, prompt)
+            if args.write or args.task_mode == "implementation":
+                problem = prior_art_problem(prompt)
+                if problem is not None:
+                    raise HwRunError(problem)
             task_options = dict(
                 effort=args.effort, effort_reason=args.effort_reason, model=args.model, timeout_s=args.timeout,
                 stall_timeout_s=args.stall_timeout, start_timeout_s=args.start_timeout,

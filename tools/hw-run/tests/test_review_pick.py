@@ -24,6 +24,7 @@ import hw_scores  # noqa: E402
 import hw_switch  # noqa: E402
 from test_family_names import ROOT, source  # noqa: E402, F401
 from test_hw_run import OC_TEXT, export_json, fake_cursor, fake_opencode2  # noqa: E402, F401
+from test_hw_run import no_prior_art_gate  # noqa: E402, F401  (autouse fixture)
 from test_hw_scores import env, seed  # noqa: E402, F401
 
 # Вымышленный roster: семейства как в настоящем (sol-pi/sol, agy, glm, terra, grok).

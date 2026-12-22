@@ -16,6 +16,7 @@ import hw_run  # noqa: E402
 import hw_scores  # noqa: E402
 import pytest  # noqa: E402
 from test_hw_run import fake, read  # noqa: E402
+from test_hw_run import no_prior_art_gate  # noqa: E402, F401  (autouse fixture)
 from test_hw_run_premature import git_repo  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[3]

@@ -44,6 +44,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hw_run  # noqa: E402
 import hw_scores  # noqa: E402
 from test_hw_run import _pi_answer, fake, read  # noqa: E402, F401
+from test_hw_run import no_prior_art_gate  # noqa: E402, F401  (autouse fixture)
 from test_hw_scores import env  # noqa: E402, F401  (env — фикстура мира review_env)
 from test_review_pick import fake_sol_pi, review_env  # noqa: E402, F401  (review_env — фикстура)
 

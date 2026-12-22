@@ -46,6 +46,12 @@ hw-run task --agent A ... --plan-only [--json]     # план запуска, н
 - `M` must belong to the expanded family recipe. Legacy names keep runtime-wide overrides.
 - Paths in `--workdir` and `--prompt-file` may contain spaces, parentheses and Cyrillic:
   each reaches the executor as one argv element (regression: `tests/test_hw_run_paths.py`).
+- Задание на правку (`--task-mode implementation` или `--write`) несёт раздел
+  `## Готовые решения` (или `## Prior art`): ссылку на найденное готовое решение, либо
+  «не найдено» и запросы в кавычках, либо «не применимо: причина». Без него — отказ до
+  запуска. Ищет координатор до задания (свой код и gbrain → Context7 → WebSearch → Tavily
+  basic по бюджету канона): у исполнителей нет Tavily. Проверка — `prior_art_problem`,
+  тесты — `tools/hw-run/tests/test_hw_run_prior_art.py`.
 - `E` must be a key of that model's `efforts` (the known level names are
   `off none minimal low medium high xhigh max ultra`), otherwise a refusal that lists the
   keys or says the model takes no levels. Automatic replacements, and only these, change the
