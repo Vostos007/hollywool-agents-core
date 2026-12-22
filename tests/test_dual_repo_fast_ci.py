@@ -110,6 +110,52 @@ def test_private_only_reads_base_conf_so_new_pr_test_is_never_skipped(tmp_path, 
     assert "tests/test_open_exported.py" not in targets
 
 
+@pytest.mark.parametrize("line_dropped", [True, False])
+def test_private_only_accepts_an_open_file_removed_together_with_its_line(tmp_path, monkeypatch, line_dropped):
+    base = _make_git_tree(tmp_path, conf_text=DEFAULT_CONF)
+    (tmp_path / "tools/mod.py").unlink()
+    if line_dropped:
+        (tmp_path / ".github/repo-split.conf").write_text(
+            DEFAULT_CONF.replace("INCLUDE=tools/mod.py\n", ""), encoding="utf-8"
+        )
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "pr"], cwd=tmp_path, check=True)
+    rft = _load_rft()
+    monkeypatch.setattr(rft, "ROOT", tmp_path)
+    monkeypatch.setattr(rft, "PRIVATE_SMOKE", ("tests/test_priv_smoke.py",))
+    monkeypatch.setattr(rft, "_changed_files", lambda b: ["tools/mod.py"])
+    monkeypatch.setattr(
+        rft, "_run_selector", lambda files: SimpleNamespace(full=True, why_full=["x"], selected=[])
+    )
+    if not line_dropped:
+        with pytest.raises(RuntimeError, match="tools/mod.py"):
+            rft.select_fast_targets(base, private_only=True)
+        return
+    targets, _ = rft.select_fast_targets(base, private_only=True)
+    assert "tests/test_priv_affected.py" in targets and "tests/test_open_exported.py" not in targets
+
+
+def test_private_only_runs_a_closed_test_in_a_directory_that_replaced_an_open_file(tmp_path, monkeypatch):
+    base = _make_git_tree(tmp_path, conf_text=DEFAULT_CONF)
+    (tmp_path / "tools/mod.py").unlink()
+    (tmp_path / "tools/mod.py").mkdir()
+    (tmp_path / "tools/mod.py/test_internal.py").write_text("def test_ok(): pass\n")
+    (tmp_path / ".github/repo-split.conf").write_text(
+        DEFAULT_CONF.replace("INCLUDE=tools/mod.py\n", ""), encoding="utf-8"
+    )
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "pr"], cwd=tmp_path, check=True)
+    rft = _load_rft()
+    monkeypatch.setattr(rft, "ROOT", tmp_path)
+    monkeypatch.setattr(rft, "PRIVATE_SMOKE", ("tests/test_priv_smoke.py",))
+    monkeypatch.setattr(rft, "_changed_files", lambda b: ["tools/mod.py/test_internal.py"])
+    monkeypatch.setattr(
+        rft, "_run_selector", lambda files: SimpleNamespace(full=True, why_full=["x"], selected=[])
+    )
+    targets, _ = rft.select_fast_targets(base, private_only=True)
+    assert "tools/mod.py/test_internal.py" in targets
+
+
 @pytest.mark.parametrize("bad_conf", [
     None,
     "PUBLIC_REPO=example/core\nSCHEME=subtree\nPREFIX=app\n",
@@ -255,3 +301,29 @@ def test_private_only_companion_change_pulls_wrapper_suites(tmp_path, monkeypatc
     assert "tests/test_companion_builds.py" in targets
     assert "tests/test_companion_busy_package.py" in targets
     assert "tools/codex-companion-backport/test_build.py" in targets
+
+
+@pytest.mark.parametrize("new_line,private", [("INCLUDE=tests/o:tests/o\n", False), ("INCLUDE=tools/mod.py\n", True)])
+def test_private_only_runs_every_test_of_a_dropped_line(tmp_path, monkeypatch, new_line, private):
+    """Тот же путь в виде x:x — та же строка; настоящая замена строки возвращает её тесты в закрытый прогон."""
+    (tmp_path / "tests/o").mkdir(parents=True)
+    for name in ("test_a.py", "with space/test_b.py"):
+        (tmp_path / "tests/o" / name).parent.mkdir(exist_ok=True)
+        (tmp_path / "tests/o" / name).write_text("def test_ok(): pass\n")
+    conf = "SCHEME=snapshot\nPREFIX=.\nINCLUDE=tests/o\n"
+    base = _make_git_tree(tmp_path, conf_text=conf)
+    (tmp_path / ".github/repo-split.conf").write_text(conf.replace("INCLUDE=tests/o\n", new_line), encoding="utf-8")
+    (tmp_path / "tests/o/test_new.py").write_text("def test_ok(): pass\n")
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "pr"], cwd=tmp_path, check=True)
+    rft = _load_rft()
+    monkeypatch.setattr(rft, "ROOT", tmp_path)
+    monkeypatch.setattr(rft, "PRIVATE_SMOKE", ("tests/test_priv_smoke.py",))
+    monkeypatch.setattr(rft, "_changed_files", lambda b: ["tests/o/test_new.py"])
+    monkeypatch.setattr(
+        rft, "_run_selector", lambda files: SimpleNamespace(full=True, why_full=["x"], selected=[])
+    )
+    targets, _ = rft.select_fast_targets(base, private_only=True)
+    for name in ("test_a.py", "with space/test_b.py"):
+        assert (f"tests/o/{name}" in targets) is private, name
+    assert "tests/o/test_new.py" in targets  # изменённый тест всегда идёт и в закрытом прогоне

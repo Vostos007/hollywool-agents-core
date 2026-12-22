@@ -192,6 +192,11 @@ snapshot_tree() {
   # Whole names, NUL-separated: a tab or newline inside a name cannot fake or hide a duplicate.
   cut -z -f2- < "$tmp/all" | sort -z | uniq -z -d > "$tmp/dups"
   [ ! -s "$tmp/dups" ] || die "two INCLUDEs give the same public path: $(head -z -n 1 "$tmp/dups" | tr '\000' ' ')"
+  # A public name inside another one (a file out/doc and out/doc/x): git keeps only the later one.
+  GIT_INDEX_FILE=$tmp/index git ls-files -z > "$tmp/indexed"
+  n=$(tr -cd '\000' < "$tmp/indexed" | wc -c); rel=$(tr -cd '\000' < "$tmp/all" | wc -c)
+  [ "$n" = "$rel" ] \
+    || die "one INCLUDE gives a file where another gives a directory"
   for exc in "${EXCLUDES[@]}"; do
     # :(top): from the repository root, whatever directory the script runs in
     GIT_INDEX_FILE=$tmp/index git rm -r -q -f --cached --ignore-unmatch -- ":(top)$exc" > /dev/null
@@ -455,11 +460,113 @@ public_is_empty() {
 # the base of the PR merge commit. A workflow re-run after main changed its lists would apply
 # the new allow list to an old tree; refuse it: push to the PR or update it from main.
 same_lists_as_base() {
-  local f=.github/repo-split.conf d=.github/repo-split.deny
-  [ "$(git rev-parse "HEAD^1:$f")" = "$(git hash-object "$CONF")" ] \
+  local f=.github/repo-split.conf d=.github/repo-split.deny base used
+  base=$(git rev-parse "HEAD^1:$f"); used=$(git hash-object "$CONF") # own statements: an error stops
+  [ "$base" = "$used" ] \
     || die "$CONF is not the one of this PR's base (main changed it): update the PR from main"
-  [ "$(git rev-parse "HEAD^1:$d")" = "$(git hash-object "$DENY_FILE")" ] \
+  base=$(git rev-parse "HEAD^1:$d"); used=$(git hash-object "$DENY_FILE")
+  [ "$base" = "$used" ] \
     || die "$DENY_FILE is not the one of this PR's base (main changed it): update the PR from main"
+}
+
+# pr_lists: the INCLUDE list for the preview of a PR (HEAD is its merge commit, HEAD^1 the
+# base whose conf is in use). The trusted list stays, with the two changes every ordinary PR needs:
+#   - an INCLUDE the PR drops shrinks to the files it opened in the base that still exist, so a
+#     new file beside them stays closed. A line left behind for a deleted path still stops here:
+#     after the merge it would stop the export of main;
+#   - an INCLUDE the PR adds counts only for a file the PR creates. It is exposed like any edit
+#     of an open file: before review, after the same guards. Anything the base already holds stays
+#     closed until the merge: a path that exists there, a path under a private rule of the base,
+#     a mapping or a directory.
+# Whatever the line, a file whose exact content the base holds only in private files is left out: a
+# private file moved or copied under an open name opens with the merge, after the review.
+# Lines that do not count are named in the log and left out, as before.
+pr_lists() {
+  local conf=.github/repo-split.conf dec=.github/repo-split.decisions pfx= tmp inc src n why rule sha tree
+  local -A listed=() trusted=() closed=() older=()
+  local kept=() rules=() lines=()
+  [ "$PREFIX" = . ] || pfx=$PREFIX/
+  tmp=$(mktemp -d); trap 'rm -rf "$tmp"' RETURN
+  git ls-tree HEAD -- "$conf" > "$tmp/entry"
+  [[ $(<"$tmp/entry") == "100644 blob "* ]] || die "the PR must keep $conf a regular file"
+  git cat-file blob "HEAD:$conf" > "$tmp/conf"
+  sed -n 's/^INCLUDE=//p' "$tmp/conf" > "$tmp/lines"
+  mapfile -t lines < "$tmp/lines" # keeps a last line without a newline, as the main export does
+  # "x" and "x:x" are one line: both sides are compared as source:public, as run_fast_tests.py does.
+  for inc in "${lines[@]}"; do [ -z "$inc" ] || listed[${inc%%:*}:${inc#*:}]=1; done
+
+  for inc in "${INCLUDES[@]}"; do
+    trusted[${inc%%:*}:${inc#*:}]=1
+    if [ -z "${listed[${inc%%:*}:${inc#*:}]:-}" ]; then
+      git ls-tree -r -z --name-only HEAD -- "$pfx${inc%%:*}" > "$tmp/entry"
+      git ls-tree -r -z --name-only HEAD^1 -- "$pfx${inc%%:*}" > "$tmp/before"
+      sort -z "$tmp/entry" "$tmp/before" | uniq -z -d > "$tmp/both"
+      log "dropped by the PR, only its older files stay in this preview: $inc"
+      while IFS= read -r -d '' n; do
+        # An unusual name could act as a pattern or a mapping in the list: leave the file out.
+        [[ $n =~ $REL_RE ]] || { log "not in this preview (unusual name)"; continue; }
+        rule=${n#"$pfx${inc%%:*}"}
+        kept+=("${inc%%:*}$rule:${inc#*:}$rule")
+        older[${inc#*:}$rule]=1
+      done < "$tmp/both"
+      continue
+    fi
+    kept+=("$inc")
+  done
+
+  # Blobs of the base outside its own public tree. Public main may lag behind the base.
+  git ls-tree -r HEAD^1 > "$tmp/base"
+  tree=$(snapshot_tree HEAD^1)
+  git ls-tree -r "$tree" > "$tmp/pub"
+  awk '{print $3}' "$tmp/base" > "$tmp/base.ids"
+  awk '{print $3}' "$tmp/pub" > "$tmp/pub.ids"
+  while IFS= read -r sha; do closed[$sha]=1; done < "$tmp/base.ids"
+  while IFS= read -r sha; do unset "closed[$sha]"; done < "$tmp/pub.ids"
+  sha=$(git hash-object -t blob /dev/null) # own statement: an error stops
+  unset "closed[$sha]" # an empty file tells nothing
+  git ls-tree HEAD^1 -- "$dec" > "$tmp/entry"
+  if [ -s "$tmp/entry" ]; then
+    git cat-file blob "HEAD^1:$dec" > "$tmp/dec"
+    awk -F'\t' '$1 == "private" {print $2}' "$tmp/dec" > "$tmp/rules"
+    mapfile -t rules < "$tmp/rules"
+  fi
+
+  for inc in "${lines[@]}"; do
+    if [ "${inc%%:*}" = "${inc#*:}" ]; then inc=${inc%%:*}; fi # x:x is x
+    [ -n "$inc" ] && [ -z "${trusted[${inc%%:*}:${inc#*:}]:-}" ] || continue
+    trusted[${inc%%:*}:${inc#*:}]=1 why=
+    src=$pfx$inc
+    if ! [[ $inc =~ $REL_RE && ! /$inc/ =~ /\.\.?/ ]]; then why="not a plain path"
+    else
+      git ls-tree HEAD -- "$src" > "$tmp/entry"
+      git ls-tree HEAD^1 -- "$src" > "$tmp/before"
+      n=$(<"$tmp/entry")
+      if ! [[ $n =~ ^100(644|755)\ blob\ ([0-9a-f]{40})$'\t' ]]; then why="not a regular file"
+      elif [ -s "$tmp/before" ]; then why="the base already has it"
+      else
+        for rule in "${rules[@]}"; do
+          for n in "$src" "$inc"; do # the private and the public name, as audit.py reads a rule
+            if [ "$n" = "$rule" ] || [[ $rule == */ && $n == "$rule"* ]]; then why="private rule $rule"; fi
+          done
+        done
+      fi
+    fi
+    # A file of a dropped line may still hold this public name. A clash with a line the PR keeps
+    # is not hidden here: it would stop the export of main too, so snapshot_tree refuses it.
+    if [ -n "$inc" ] && [ -n "${older[$inc]:-}" ]; then why="a file of a dropped line has this public name"; fi
+    if [ -n "$why" ]; then log "not in this preview ($why): $inc"
+    else log "new in the PR: $inc"; kept+=("$inc"); fi
+  done
+  INCLUDES=("${kept[@]}")
+  tree=$(snapshot_tree HEAD)
+  git ls-tree -r -z "$tree" > "$tmp/entry"
+  while IFS= read -r -d '' n; do
+    sha=${n%%$'\t'*}; sha=${sha##* } n=${n#*$'\t'}
+    [ -n "${closed[$sha]:-}" ] || continue
+    [[ $n =~ $REL_RE ]] || die "a copy of a private file under an unusual name"
+    log "not in this preview (a copy of a private file): $n"
+    EXCLUDES+=("$n")
+  done < "$tmp/entry"
 }
 
 if [ "$SCHEME" = snapshot ]; then
@@ -486,6 +593,7 @@ if [ "$SCHEME" = snapshot ]; then
       if [ "$cmd" = preview ]; then same_lists_as_base; fi
       fetch_public_main
       pub=$(git rev-parse refs/public/main)
+      if [ "$cmd" = preview ]; then pr_lists; fi
       tip=$(snapshot_of "$src" "$pub")
       if [ "$tip" != "$pub" ]; then snapshot_shape "$pub" "$tip"; fi
       guards "$pub" "$tip"

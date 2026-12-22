@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -182,6 +183,165 @@ def test_preview_uses_the_trusted_conf_not_the_pr_one(snap, tmp_path):
     files = pub_files(pub, "preview/pr-7")
     assert "tools/open/c.py" in files and not any(f.startswith("deploy/") for f in files)
     assert git(pub, "rev-parse", "preview/pr-7^").stdout.strip() == git(pub, "rev-parse", "main").stdout.strip()
+
+
+def preview_pr(snap, tmp_path, change) -> tuple[subprocess.CompletedProcess, list[str]]:
+    """Publish, apply `change(priv)` as a PR and preview it with the conf of its base."""
+    priv, pub = snap
+    (priv / ".github" / "repo-split.decisions").write_text(
+        "private\tdeploy/\thosts\nprivate\tdocs/private.md\tdoc\nprivate\tnotes/\tnotes\n")
+    commit(priv, "decisions")
+    assert export(priv, pub, "init", "--push").returncode == 0
+    trusted = tmp_path / "trusted.conf"
+    trusted.write_text(CONF)
+    change(priv)
+    commit(priv, "pr")
+    r = export(priv, pub, "preview", "7", extra_env={"REPO_SPLIT_CONF": str(trusted)})
+    return r, pub_files(pub, "preview/pr-7") if r.returncode == 0 else []
+
+
+def add_line(priv: Path, *lines: str) -> None:
+    with open(priv / ".github" / "repo-split.conf", "a") as f:
+        f.writelines(f"INCLUDE={line}\n" for line in lines)
+
+
+@needs_gitleaks
+@pytest.mark.parametrize("line", ["lib/new.py", "lib/new.py:lib/new.py"])
+@pytest.mark.parametrize("last_newline", [True, False])
+def test_preview_holds_a_new_file_the_pr_marks_open(snap, tmp_path, last_newline, line):
+    def change(priv):
+        (priv / "lib").mkdir()
+        (priv / "lib" / "new.py").write_text("X = 1\n")
+        (priv / "tools" / "open" / "a.py").write_text("from lib.new import X\n")
+        add_line(priv, line)
+        if not last_newline:
+            conf = priv / ".github" / "repo-split.conf"
+            conf.write_text(conf.read_text().rstrip("\n"))
+
+    r, files = preview_pr(snap, tmp_path, change)
+    assert r.returncode == 0, r.stderr
+    assert "lib/new.py" in files and "docs/open.md" in files
+
+
+@needs_gitleaks
+def test_preview_reads_a_private_rule_by_the_public_name_too(snap, tmp_path):
+    """With a PREFIX the rule notes/ also closes app/notes/, whose public name is notes/."""
+    priv, pub = snap
+    conf = "PUBLIC_REPO=example/public\nSCHEME=snapshot\nPREFIX=app\nINCLUDE=open.md\n"
+    (priv / "app" / "notes").mkdir(parents=True)
+    (priv / "app" / "open.md").write_text("open app\n")
+    (priv / ".github" / "repo-split.conf").write_text(conf)
+    (priv / ".github" / "repo-split.decisions").write_text("private\tnotes/\tnotes\n")
+    commit(priv, "app")
+    assert export(priv, pub, "init", "--push").returncode == 0
+    trusted = tmp_path / "trusted.conf"
+    trusted.write_text(conf)
+    (priv / "app" / "notes" / "new.md").write_text("new note\n")
+    (priv / "app" / "lib.md").write_text("new open\n")
+    add_line(priv, "notes/new.md", "lib.md")
+    commit(priv, "pr")
+    r = export(priv, pub, "preview", "7", extra_env={"REPO_SPLIT_CONF": str(trusted)})
+    assert r.returncode == 0, r.stderr
+    assert "not in this preview (private rule notes/): notes/new.md" in r.stderr
+    assert pub_files(pub, "preview/pr-7") == ["lib.md", "open.md"]
+
+
+@needs_gitleaks
+@pytest.mark.parametrize("line,why", [
+    ("docs/private.md", "the base already has it"),
+    ("docs/copy.md", "a copy of a private file"),
+    ("notes/new.md", "private rule notes/"),
+    ("lib", "not a regular file"),
+    ("lib/new.py:docs/other.md", "not a plain path"),
+    ("../x", "not a plain path"),
+])
+def test_preview_leaves_out_what_the_base_kept_private(snap, tmp_path, line, why):
+    def change(priv):
+        for d in ("lib", "notes"):
+            (priv / d).mkdir()
+        (priv / "lib" / "new.py").write_text("X = 1\n")
+        (priv / "notes" / "new.md").write_text("new note\n")
+        (priv / "docs" / "copy.md").write_text((priv / "docs" / "private.md").read_text())
+        (priv / ".github" / "repo-split.decisions").write_text("")
+        add_line(priv, line)
+
+    r, files = preview_pr(snap, tmp_path, change)
+    assert r.returncode == 0, r.stderr
+    assert f"not in this preview ({why})" in r.stderr
+    assert files == ["docs/open.md", "tools/open/a.py"]
+
+
+@needs_gitleaks
+def test_preview_checks_a_new_open_file_like_any_other(snap, tmp_path):
+    def change(priv):
+        (priv / "lib").mkdir()
+        (priv / "lib" / "new.py").write_text(f"HOST = '{MARKER_IP}'\n")
+        add_line(priv, "lib/new.py")
+
+    r, _ = preview_pr(snap, tmp_path, change)
+    refused(r, "private addresses or keys")
+
+
+@needs_gitleaks
+@pytest.mark.parametrize("line_dropped", [True, False])
+def test_preview_of_a_pr_that_moves_an_open_file(snap, tmp_path, line_dropped):
+    def change(priv):
+        (priv / "docs" / "open.md").rename(priv / "docs" / "moved.md")
+        if line_dropped:
+            conf = priv / ".github" / "repo-split.conf"
+            conf.write_text(conf.read_text().replace("INCLUDE=docs/open.md\n", ""))
+        add_line(priv, "docs/moved.md")
+
+    r, files = preview_pr(snap, tmp_path, change)
+    if line_dropped:
+        assert r.returncode == 0, r.stderr
+        assert files == ["docs/moved.md", "tools/open/a.py"]
+    else:
+        refused(r, "INCLUDE=docs/open.md matches nothing")
+
+
+@needs_gitleaks
+def test_preview_when_an_open_file_becomes_a_directory(snap, tmp_path):
+    """The old line must not open the whole new directory."""
+    def change(priv):
+        doc = priv / "docs" / "open.md"
+        text = doc.read_text()
+        doc.unlink()
+        doc.mkdir()
+        (doc / "main.md").write_text(text)
+        (doc / "inner.md").write_text("not listed\n")
+        conf = priv / ".github" / "repo-split.conf"
+        conf.write_text(conf.read_text().replace("INCLUDE=docs/open.md\n", "INCLUDE=docs/open.md/main.md\n"))
+
+    r, files = preview_pr(snap, tmp_path, change)
+    assert r.returncode == 0, r.stderr
+    assert files == ["docs/open.md/main.md", "tools/open/a.py"]
+
+
+@needs_gitleaks
+def test_preview_when_a_directory_line_is_split_into_files(snap, tmp_path):
+    def change(priv):
+        (priv / "tools" / "open" / "b.py").write_text("B = 1\n")
+        (priv / "tools" / "open" / "closed.py").write_text("new and not listed\n")
+        conf = priv / ".github" / "repo-split.conf"
+        conf.write_text(conf.read_text().replace(
+            "INCLUDE=tools\n", "INCLUDE=tools/open/a.py\nINCLUDE=tools/open/b.py\n"))
+
+    r, files = preview_pr(snap, tmp_path, change)
+    assert r.returncode == 0, r.stderr
+    assert files == ["docs/open.md", "tools/open/a.py", "tools/open/b.py"]
+
+
+@needs_gitleaks
+def test_preview_keeps_an_open_file_whose_line_alone_was_dropped(snap, tmp_path):
+    """Closing a file takes effect with the merge; the preview still shows the base list."""
+    def change(priv):
+        conf = priv / ".github" / "repo-split.conf"
+        conf.write_text(conf.read_text().replace("INCLUDE=docs/open.md\n", ""))
+
+    r, files = preview_pr(snap, tmp_path, change)
+    assert r.returncode == 0, r.stderr
+    assert "docs/open.md" in files
 
 
 @needs_gitleaks
@@ -597,3 +757,116 @@ def test_previous_export_rejects_repository_switch(snap):
     commit(priv, "different destination")
     refused(export(priv, pub, "main"), "previous snapshot repository or prefix mismatch")
     assert git(pub, "rev-parse", "main").stdout == before
+
+
+def _mapped_pr(snap, tmp_path, base_line, change):
+    priv, pub = snap
+    conf = CONF + f"INCLUDE={base_line}\n"
+    (priv / "src").mkdir()
+    (priv / "src" / "a.py").write_text("A = 1\n")
+    (priv / ".github" / "repo-split.conf").write_text(conf)
+    commit(priv, "mapped")
+    assert export(priv, pub, "init", "--push").returncode == 0
+    trusted = tmp_path / "trusted.conf"
+    trusted.write_text(conf)
+    change(priv)
+    commit(priv, "pr")
+    r = export(priv, pub, "preview", "7", extra_env={"REPO_SPLIT_CONF": str(trusted)})
+    return r, pub_files(pub, "preview/pr-7") if r.returncode == 0 else []
+
+
+@needs_gitleaks
+@pytest.mark.parametrize("clash", [False, True])
+def test_preview_new_file_beside_a_mapped_directory(snap, tmp_path, clash):
+    """src:lib is open; lib/new.py is another file, a clash only when src/new.py exists too."""
+    def change(priv):
+        (priv / "lib").mkdir()
+        (priv / "lib" / "new.py").write_text("X = 1\n")
+        if clash:
+            (priv / "src" / "new.py").write_text("X = 2\n")
+        add_line(priv, "lib/new.py")
+
+    r, files = _mapped_pr(snap, tmp_path, "src:lib", change)
+    if clash:
+        refused(r, "two INCLUDEs give the same public path")
+    else:
+        assert r.returncode == 0, r.stderr
+        assert {"lib/a.py", "lib/new.py"} <= set(files)
+
+
+@needs_gitleaks
+def test_preview_line_rewritten_as_a_mapping_to_itself_is_the_same_line(snap, tmp_path):
+    def change(priv):
+        conf = priv / ".github" / "repo-split.conf"
+        conf.write_text(conf.read_text().replace("INCLUDE=src\n", "INCLUDE=src:src\n"))
+        (priv / "src" / "new.py").write_text("X = 1\n")
+
+    r, files = _mapped_pr(snap, tmp_path, "src", change)
+    assert r.returncode == 0, r.stderr
+    assert {"src/a.py", "src/new.py"} <= set(files)
+
+
+@needs_gitleaks
+@pytest.mark.parametrize("how", ["move", "copy", "paste"])
+def test_preview_leaves_out_private_content_under_an_open_name(snap, tmp_path, how):
+    """A kept line covers the name, but the content was private in the base."""
+    def change(priv):
+        doc, a = priv / "docs" / "private.md", priv / "tools" / "open" / "a.py"
+        (a if how == "paste" else a.with_name("moved.md")).write_text(doc.read_text())
+        a.with_name("empty.py").write_text("")
+        if how == "move":
+            doc.unlink()
+
+    r, files = preview_pr(snap, tmp_path, change)
+    assert r.returncode == 0, r.stderr
+    name = "tools/open/a.py" if how == "paste" else "tools/open/moved.md"
+    assert f"a copy of a private file): {name}" in r.stderr and name not in files
+    assert "tools/open/empty.py" in files
+
+
+@needs_gitleaks
+def test_preview_trusts_the_base_not_a_lagging_public_main(snap, tmp_path):
+    """Public main still shows the text; the base has already closed it."""
+    priv, pub = snap
+    (priv / "old.md").write_text((priv / "docs" / "private.md").read_text())
+    (priv / ".github" / "repo-split.conf").write_text(CONF + "INCLUDE=old.md\n")
+    commit(priv, "open")
+    assert export(priv, pub, "init", "--push").returncode == 0
+    (priv / "old.md").unlink()
+    (priv / ".github" / "repo-split.conf").write_text(CONF)
+    commit(priv, "closed")
+    trusted = tmp_path / "trusted.conf"
+    trusted.write_text(CONF)
+    (priv / "docs" / "private.md").rename(priv / "new.md")
+    add_line(priv, "new.md")
+    commit(priv, "pr")
+    r = export(priv, pub, "preview", "7", extra_env={"REPO_SPLIT_CONF": str(trusted)})
+    assert r.returncode == 0, r.stderr
+    assert "a copy of a private file): new.md" in r.stderr
+    assert "new.md" not in pub_files(pub, "preview/pr-7")
+
+
+@needs_gitleaks
+@pytest.mark.parametrize("order", [1, -1])
+def test_a_public_file_inside_another_public_file_is_refused(snap, order):
+    priv, pub = snap
+    lines = ["INCLUDE=docs/open.md:out/doc/child.md\n", "INCLUDE=tools/open/a.py:out/doc\n"][::order]
+    (priv / ".github" / "repo-split.conf").write_text(CONF.split("INCLUDE=")[0] + "".join(lines))
+    commit(priv, "clash")
+    refused(export(priv, pub, "init"), "one INCLUDE gives a file where another gives a directory")
+
+
+@needs_gitleaks
+def test_preview_stops_when_git_cannot_hash(snap, tmp_path):
+    priv, pub = snap
+    assert export(priv, pub, "init", "--push").returncode == 0
+    commit(priv, "pr")
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "git").write_text(f'#!/bin/sh\n[ "$1" != hash-object ] || exit 128\nexec {shutil.which("git")} "$@"\n')
+    (fake / "git").chmod(0o755)
+    trusted = tmp_path / "trusted.conf"
+    trusted.write_text(CONF)
+    r = export(priv, pub, "preview", "7", extra_env={"REPO_SPLIT_CONF": str(trusted),
+                                                    "PATH": f"{fake}:{os.environ['PATH']}"})
+    assert r.returncode == 128, r.stderr

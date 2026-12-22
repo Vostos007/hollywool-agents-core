@@ -195,12 +195,19 @@ def _exported_public_tests(root: pathlib.Path, known_files: list[str], conf_ref:
     prefix, includes, excludes = _parse_split_conf(_read_split_conf_text(root, conf_ref))
     base = "" if prefix == "." else f"{prefix}/"
     pub_to_src: dict[str, str] = {}
+    head_includes = set(includes)
+    if conf_ref and set(conf_ref) != {"0"}:
+        head_includes = set(_parse_split_conf(_read_split_conf_text(root, ""))[1])
     for src, dst in includes:
         from_path = f"{base}{src}"
         matched = [
             f for f in known_files
             if f == from_path or f.startswith(from_path + "/")
         ]
+        # Строку убрал сам PR: какие её файлы попадут в preview, решает pr_lists в export.sh.
+        # Здесь это не угадываем: её тесты идут в закрытом прогоне, лишний запуск безвреден.
+        if (src, dst) not in head_includes:
+            continue
         if not matched:
             raise RuntimeError(f"{SPLIT_CONF}: INCLUDE={src} не совпал ни с одним файлом")
         for f in matched:
@@ -252,7 +259,9 @@ def select_fast_targets(
     if private_only:
         conf_ref = base_ref if split_conf_ref is None else split_conf_ref
         known_files = list(dict.fromkeys([*test_select.tracked(ROOT), *[p for p in changed if (ROOT / p).is_file()]]))
-        public_tests = _exported_public_tests(ROOT, known_files, conf_ref)
+        # Изменённый тест идёт и здесь: preview не берёт точную копию закрытого файла, и тест,
+        # перенесённый в открытую папку, иначе не запустился бы нигде.
+        public_tests = _exported_public_tests(ROOT, known_files, conf_ref) - set(changed)
 
     if not filtered:
         chosen = sorted(smoke_set)
