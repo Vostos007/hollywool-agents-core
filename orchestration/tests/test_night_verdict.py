@@ -134,6 +134,15 @@ def green_jobs():
     }
 
 
+def split_page(confs, after=None):
+    """Ответ GitHub на поиск разделённых репо: {репо: текст repo-split.conf или None}."""
+    return json.dumps({"data": {"viewer": {"login": nv.SPLIT_OWNER, "repositories": {
+        "pageInfo": {"hasNextPage": after is not None, "endCursor": after},
+        "nodes": [{"nameWithOwner": repo,
+                   "object": None if text is None else {"text": text, "isTruncated": False}}
+                  for repo, text in confs.items()]}}}})
+
+
 def make_runner(monkeypatch, *, runs=None, jobs=None, systemctl=SYSTEMCTL_GREEN,
                 runs_body=None, jobs_body=None, gh_rc=0, systemctl_rc=0):
     """Подменная _run: маршрутизатор по команде + журнал вызовов; списки
@@ -156,6 +165,8 @@ def make_runner(monkeypatch, *, runs=None, jobs=None, systemctl=SYSTEMCTL_GREEN,
             if gh_rc != 0:
                 return gh_rc, "", "gh: отказ"
             url = argv[2]
+            if url == "graphql":
+                return 0, split_page({}), ""
             page = int(url.split("&page=")[1]) if "&page=" in url else 1
             if "workflows/nightly.yml/runs?" in url:
                 if runs_body is not None:
@@ -1456,20 +1467,22 @@ def test_clean_line_clip_is_always_marked(extra):
 
 CORE = "Vostos007/hollywool-agents-core"
 EXPORT_RUN = f"{AGENTS}/actions/workflows/public-export.yml"
-PREVIEW_RUN = f"{CORE}/actions/workflows/preview.yml"
+PREVIEW_RUN = f"{CORE}/actions"  # любые прогоны вершины копии
 
 
-def copy_run(run_id, sha, status="completed", conclusion="success", event="push"):
-    return {"id": run_id, "head_sha": sha, "status": status, "conclusion": conclusion,
+def copy_run(run_id, sha, status="completed", conclusion="success", event="push", workflow=1):
+    return {"id": run_id, "workflow_id": workflow, "name": f"wf{workflow}",
+            "path": f".github/workflows/{'preview' if workflow == 1 else f'wf{workflow}'}.yml", "head_sha": sha, "status": status, "conclusion": conclusion,
             "event": event, "html_url": f"https://github.com/x/actions/runs/{run_id}"}
 
 
 OPEN = {"tools/a.py": "1" * 40, "docs/open.md": "2" * 40}
-COPY_CONF = ("PUBLIC_REPO=example/core\nSCHEME=snapshot\nPREFIX=.\n"
+COPY_CONF = (f"PUBLIC_REPO={CORE}\nSCHEME=snapshot\nPREFIX=.\n"
              "INCLUDE=tools/a.py\nINCLUDE=public/open.md:docs/open.md\n")
 
 
-def install_copy(monkeypatch, *, export=None, preview=None, rc=0, copy_files=None, moved=None, mode="100644"):
+def install_copy(monkeypatch, *, export=None, preview=None, rc=0, copy_files=None, moved=None, mode="100644",
+                 conf=COPY_CONF, merged="2026-01-01T00:00:00Z"):
     """Подменный gh для пары репо. moved — вершина закрытой main при повторном чтении."""
     heads = {AGENTS: ["a" * 40, moved or "a" * 40], CORE: ["b" * 40] * 2}
     runs = {EXPORT_RUN: [copy_run(1, "a" * 40)] if export is None else export,
@@ -1484,7 +1497,7 @@ def install_copy(monkeypatch, *, export=None, preview=None, rc=0, copy_files=Non
         if rc:
             return rc, "", "gh: отказ"
         if url.endswith("/commits/main"):
-            data = {"sha": heads[repo].pop(0)}
+            data = {"sha": heads[repo].pop(0), "commit": {"committer": {"date": merged}}}
         elif "/git/trees/" in url:
             # дерево отдаётся только для вершины своего репо; mode — режим файлов открытой копии
             assert url.split("/git/trees/")[1] == {AGENTS: "a", CORE: "b"}[repo] * 40 + "?recursive=1"
@@ -1492,12 +1505,13 @@ def install_copy(monkeypatch, *, export=None, preview=None, rc=0, copy_files=Non
                 {"path": p, "mode": mode if repo == CORE else "100644", "type": "blob", "sha": b}
                 for p, b in trees[repo].items()]}
         elif "/git/blobs/" in url:
-            data = {"content": base64.b64encode(COPY_CONF.encode()).decode()}
+            data = {"content": base64.b64encode(conf.encode()).decode()}
         else:
             path, _, query = url.partition("/runs?")
             asked = dict(part.split("=") for part in query.split("&"))
             found = [r for r in runs[path] if asked.get("event") in (None, r["event"])]
-            data = {"workflow_runs": found[:int(asked["per_page"])]}
+            size, page = int(asked["per_page"]), int(asked.get("page", 1))
+            data = {"workflow_runs": found[(page - 1) * size:page * size]}
         return 0, json.dumps(data), ""
 
     monkeypatch.setattr(nv, "_run", fake_run)
@@ -1519,15 +1533,15 @@ def test_public_copy_green(monkeypatch):
 
 
 @pytest.mark.parametrize("kw,status,text", [
-    ({"export": [copy_run(1, "a" * 40, conclusion="failure")]}, "red", "выгрузка: failure"),
-    ({"export": []}, "red", "выгрузка: нет прогона"),
-    ({"export": [copy_run(1, "c" * 40)]}, "red", "выгрузка: нет прогона"),
-    ({"export": [copy_run(1, "a" * 40, "in_progress", None)]}, "running", None),
-    ({"preview": [copy_run(2, "b" * 40, conclusion="failure")]}, "red", "тесты открытой копии: failure"),
+    ({"export": [copy_run(1, "a" * 40, conclusion="failure")], "copy_files": {}}, "red", "выгрузка: failure"),
+    ({"export": [], "copy_files": {}}, "red", "выгрузка: нет прогона"),
+    ({"export": [copy_run(1, "c" * 40)], "copy_files": {}}, "red", "выгрузка: нет прогона"),
+    ({"export": [copy_run(1, "a" * 40, "in_progress", None)], "copy_files": {}}, "running", None),
+    ({"preview": [copy_run(2, "b" * 40, conclusion="failure")]}, "red", "тесты открытой копии (wf1): failure"),
     ({"preview": [copy_run(2, "b" * 40, event="schedule")]}, "red", "тесты открытой копии: нет прогона"),
     # зелёный PR с большим id не закрывает красный push на той же вершине
     ({"preview": [copy_run(2, "b" * 40, conclusion="failure"),
-                  copy_run(9, "b" * 40, event="pull_request")]}, "red", "тесты открытой копии: failure"),
+                  copy_run(9, "b" * 40, event="pull_request")]}, "red", "тесты открытой копии (wf1): failure"),
     ({"preview": [copy_run(2, "b" * 40, "queued", None)]}, "running", None),
     # копию откатили после успешной выгрузки: прогоны зелёные, файлы старые
     ({"copy_files": {**OPEN, "tools/a.py": "9" * 40}}, "red", "расходится с main: файлов 1"),
@@ -1544,10 +1558,33 @@ def test_public_copy_not_green(monkeypatch, kw, status, text):
     assert text is None or text in comp["detail"]
 
 
+@pytest.mark.parametrize("export", [[], [copy_run(1, "a" * 40, conclusion="failure")]])
+def test_public_copy_is_judged_by_files_not_by_the_export_path(monkeypatch, export):
+    """Shopware выгружает таймер сервера: прогон workflow красный, а копия верная."""
+    comp = copy_verdict(monkeypatch, export=export)
+    assert comp["status"] == nv.STATUS_OK, comp
+
+
+@pytest.mark.parametrize("second,status", [
+    (copy_run(1, "b" * 40, conclusion="failure", workflow=2), nv.STATUS_RED),
+    (copy_run(1, "b" * 40, "queued", None, workflow=2), nv.STATUS_RUNNING),
+    (copy_run(1, "b" * 40, workflow=2), nv.STATUS_OK),
+])
+def test_every_workflow_of_the_copy_counts(monkeypatch, second, status):
+    comp = copy_verdict(monkeypatch, preview=[copy_run(2, "b" * 40), second])
+    assert comp["status"] == status, comp
+
+
+def test_copy_without_its_test_run_is_red(monkeypatch):
+    """Зелёный lint не заменяет тесты, которые перестали запускаться."""
+    comp = copy_verdict(monkeypatch, preview=[copy_run(2, "b" * 40, workflow=2)])
+    assert comp["status"] == nv.STATUS_RED and "нет прогона" in comp["detail"], comp
+
+
 def test_public_copy_takes_the_latest_run_of_the_head(monkeypatch):
-    comp = copy_verdict(monkeypatch, export=[copy_run(5, "a" * 40),
+    comp = copy_verdict(monkeypatch, copy_files={}, export=[copy_run(5, "a" * 40),
                                              copy_run(1, "a" * 40, conclusion="failure")])
-    assert comp["status"] == nv.STATUS_OK
+    assert "расходится" in comp["detail"] and "выгрузка" not in comp["detail"]
 
 
 def test_public_copy_push_run_is_not_pushed_off_the_page_by_schedule(monkeypatch):
@@ -1556,10 +1593,23 @@ def test_public_copy_push_run_is_not_pushed_off_the_page_by_schedule(monkeypatch
     assert comp["status"] == nv.STATUS_OK, comp
 
 
+def test_failure_on_the_second_page_of_runs_is_red(monkeypatch):
+    green = [copy_run(n, "b" * 40, workflow=n - 200) for n in range(300, 200, -1)]
+    comp = copy_verdict(monkeypatch, preview=[*green, copy_run(2, "b" * 40, conclusion="failure", workflow=999)])
+    assert "wf999" in comp["detail"], comp
+
+
+@pytest.mark.parametrize("minutes,status", [(5, "running"), (29, "running"), (31, "red"), (-5, "red")])
+def test_fresh_merge_waits_for_the_export_timer(monkeypatch, minutes, status):
+    merged = (nv._now() - nv.timedelta(minutes=minutes)).isoformat()
+    failed = [copy_run(1, "a" * 40, conclusion="failure")]
+    assert copy_verdict(monkeypatch, copy_files={}, export=failed, merged=merged)["status"] == status
+
+
 def test_public_copy_takes_a_manual_export(monkeypatch):
-    comp = copy_verdict(monkeypatch, export=[copy_run(3, "a" * 40, event="workflow_dispatch"),
+    comp = copy_verdict(monkeypatch, copy_files={}, export=[copy_run(3, "a" * 40, event="workflow_dispatch"),
                                              copy_run(1, "a" * 40, conclusion="failure")])
-    assert comp["status"] == nv.STATUS_OK, comp
+    assert "расходится" in comp["detail"] and "выгрузка" not in comp["detail"], comp
 
 
 @pytest.mark.parametrize("green", [True, False])
@@ -1578,4 +1628,127 @@ def test_whole_line_with_the_live_settings(monkeypatch, _tmp_home, green):
     if green:
         assert line == f"Ночь {KEY}: всё зелёное"
     else:
-        assert "hollywool-agents: провален: открытая копия расходится с main: файлов 2" in line
+        assert "hollywool-agents: провален: открытая копия hollywool-agents-core расходится с main: файлов 2" in line
+
+
+def search(monkeypatch, *pages):
+    """Поиск по подменным страницам; возвращает итог и команды."""
+    left, calls = list(pages), []
+
+    def fake_run(argv, timeout=None):
+        calls.append(argv)
+        page = left.pop(0)
+        return page if isinstance(page, tuple) else (0, page, "")
+
+    monkeypatch.setattr(nv, "_run", fake_run)
+    return nv._split_pairs(nv.BudgetRunner()), calls
+
+
+def test_split_pairs_are_found_on_every_page(monkeypatch):
+    (pairs, error), calls = search(
+        monkeypatch, split_page({"o/a": "PUBLIC_REPO=o/a-core\nSCHEME=snapshot\n", "o/none": None}, after="X"),
+        split_page({"o/b": "SCHEME=snapshot\nPUBLIC_REPO=o/b-core"}))
+    assert (pairs, error) == ({"o/a": "o/a-core", "o/b": "o/b-core"}, None)
+    assert "after=X" in calls[1] and not any("after=" in str(a) for a in calls[0])
+
+
+@pytest.mark.parametrize("page,text", [
+    ((1, "", "gh: отказ"), "gh: отказ"),
+    (split_page({"o/a": "SCHEME=snapshot\n"}), "o/a: "),
+    (split_page({"o/a": "PUBLIC_REPO=o/x\nPUBLIC_REPO=o/y\n"}), "o/a: "),
+])
+def test_split_search_failure_is_said(monkeypatch, page, text):
+    (_pairs, error), _calls = search(monkeypatch, page)
+    assert text in error
+
+
+def test_found_pair_is_checked_and_named_apart_from_nightly(monkeypatch, _tmp_home):
+    """Разделённый репо проверяется без записи в коде; строка ночного прогона остаётся."""
+    write_night(_tmp_home)
+    make_runner(monkeypatch)
+    monkeypatch.setattr(nv, "_split_pairs", lambda runner: ({SHOPWARE: "o/shop-core"}, None))
+    seen = []
+    monkeypatch.setattr(nv, "_public_copy_component", lambda repo, copy, runner: (
+        seen.append((repo, copy)) or nv._component(nv._copy_name(repo), nv.STATUS_RED, "выгрузка: failure")))
+    data = nv.verdict(NOW)
+    assert seen == [(SHOPWARE, "o/shop-core")]
+    assert component(data, "shopware")["status"] == nv.STATUS_OK
+    assert "shopware (открытая копия): провален: выгрузка: failure" in data["line"]
+
+
+def test_failed_search_is_not_green_and_known_pair_is_still_checked(monkeypatch, _tmp_home):
+    write_night(_tmp_home)
+    make_runner(monkeypatch)
+    monkeypatch.setattr(nv, "PUBLIC_COPIES", LIVE_COPIES)
+    monkeypatch.setattr(nv, "_split_pairs", lambda runner: ({}, "gh: отказ"))
+    seen = []
+    monkeypatch.setattr(nv, "_public_copy_component", lambda repo, copy, runner: (
+        seen.append(repo) or nv._component(nv._copy_name(repo), nv.STATUS_OK)))
+    line = nv.verdict(NOW)["line"]
+    assert seen == [AGENTS]
+    assert f"{nv.SPLIT_SEARCH_NAME}: неизвестно: gh: отказ" in line
+
+
+@pytest.mark.parametrize("scheme", ["SCHEME=subtree\n", ""])  # без SCHEME export.sh берёт subtree
+@pytest.mark.parametrize("copy_files,status", [
+    ({"a.py": "1" * 40}, nv.STATUS_OK),
+    ({"a.py": "9" * 40}, nv.STATUS_RED),
+    ({"a.py": "1" * 40, "secret.md": "3" * 40}, nv.STATUS_RED),
+])
+def test_subtree_copy_is_the_whole_prefix(monkeypatch, copy_files, status, scheme):
+    """Новый репо выгружает папку целиком (SCHEME=subtree), списка INCLUDE у него нет."""
+    comp = copy_verdict(monkeypatch, copy_files=copy_files,
+                        conf=f"# x=y\nPUBLIC_REPO={CORE}\n{scheme}PREFIX=tools\n")
+    assert comp["status"] == status, comp
+
+
+def test_truncated_conf_is_said(monkeypatch):
+    page = json.loads(split_page({"o/a": "PUBLIC_REPO=o/a-core\n"}))
+    page["data"]["viewer"]["repositories"]["nodes"][0]["object"]["isTruncated"] = True
+    (_pairs, error), _calls = search(monkeypatch, json.dumps(page))
+    assert "o/a: " in error
+
+
+def test_search_goes_last_and_known_pair_is_checked_once(monkeypatch, _tmp_home):
+    write_night(_tmp_home)
+    make_runner(monkeypatch)
+    monkeypatch.setattr(nv, "PUBLIC_COPIES", LIVE_COPIES)
+    monkeypatch.setattr(nv, "REQUIRED_JOBS", LIVE_JOBS)
+    monkeypatch.setattr(nv, "_split_pairs", lambda runner: ({**LIVE_COPIES, "o/new": "o/new-core"}, None))
+    monkeypatch.setattr(nv, "_public_copy_component", lambda repo, copy, runner: (
+        nv._component(nv._copy_name(repo), nv.STATUS_OK)))
+    names = [c["name"] for c in nv.verdict(NOW)["components"]]
+    assert names[-2:] == [nv.SPLIT_SEARCH_NAME, "new"]
+    assert names[0] == "hollywool-agents"
+    assert "hollywool-agents" not in names[names.index(nv.SPLIT_SEARCH_NAME):]
+
+
+def test_changed_copy_of_a_known_repo_is_checked_too(monkeypatch, _tmp_home):
+    write_night(_tmp_home)
+    make_runner(monkeypatch)
+    monkeypatch.setattr(nv, "PUBLIC_COPIES", LIVE_COPIES)
+    monkeypatch.setattr(nv, "_split_pairs", lambda runner: ({AGENTS: "example/core"}, None))
+    seen = []
+    monkeypatch.setattr(nv, "_public_copy_component", lambda repo, copy, runner: (
+        seen.append(copy) or nv._component(nv._copy_name(repo), nv.STATUS_OK)))
+    nv.verdict(NOW)
+    assert seen == [CORE, "example/core"]
+
+
+def test_directory_in_place_of_the_conf_is_said(monkeypatch):
+    """Каталог по этому пути GitHub отдаёт как {}, а отсутствие — как null."""
+    page = split_page({"o/a": None}).replace('"object": null', '"object": {}')
+    (_pairs, error), _calls = search(monkeypatch, page)
+    assert "o/a: " in error
+
+
+def test_copy_changed_after_the_search_is_not_green(monkeypatch):
+    """Настройки сменили копию, пока сторож сверял старую: её совпавшие файлы ничего не значат."""
+    comp = copy_verdict(monkeypatch, conf=COPY_CONF.replace(CORE, "example/next"))
+    assert comp["status"] == nv.STATUS_UNKNOWN and "example/next" in comp["detail"], comp
+
+
+def test_search_under_another_account_is_said(monkeypatch):
+    page = split_page({}).replace(nv.SPLIT_OWNER, "someone")
+    (_pairs, error), _calls = search(monkeypatch, page)
+    assert nv.SPLIT_OWNER in error
