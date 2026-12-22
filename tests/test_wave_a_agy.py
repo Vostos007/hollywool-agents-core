@@ -63,6 +63,29 @@ def test_agy_policy_write_is_denied_as_json(tmp_path):
     assert json.loads(result.stdout)["decision"] == "deny"
 
 
+def test_agy_stray_agent_launch_is_denied_and_canonical_commands_pass(tmp_path):
+    for bad in (
+        "orca orchestration worker-start --task task_1 --terminal term_1",
+        "orca agent launch --agent codex",
+        "orca chat create --provider claude",
+        "codex exec hello",
+    ):
+        result = run_hook(tmp_path, "no_hidden_agents.py", bad)
+        assert result.returncode == 0
+        data = json.loads(result.stdout)
+        assert data["decision"] == "deny", bad
+        assert "hw-run" in data["reason"], bad
+    for ok in (
+        "orca orchestration reply --id msg_1 --body done",
+        "orca chat rename --name 'Fix CI'",
+        "hw-run status job-20261221T180000-abcdef",
+        "horcachat codex 'focus'",
+    ):
+        result = run_hook(tmp_path, "no_hidden_agents.py", ok)
+        assert result.returncode == 0
+        assert json.loads(result.stdout) == {"decision": "allow"}, ok
+
+
 def test_agy_missing_command_is_denied_as_json(tmp_path):
     result = run_hook(tmp_path, "no_hidden_agents.py", None)
     assert result.returncode == 0

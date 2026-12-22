@@ -64,6 +64,7 @@ LAUNCH_POSITIONS = [
     pytest.param(f"echo x | xargs {AGENT}", id="через-xargs"),
     pytest.param(f"env FOO=1 {AGENT} --help", id="через-env"),
     pytest.param(f"cd /tmp\n{AGENT} --help", id="вторая-строка-скрипта"),
+    pytest.param(f"ALLOW_HEADLESS_AGENT=1 {AGENT}", id="обход-env-запрещён"),
 ]
 
 DATA_MENTIONS = [
@@ -85,15 +86,14 @@ DATA_MENTIONS = [
     pytest.param(
         "orca terminal create --command 'python3 -m pytest -q' --focus", id="неагентная-панель-orca"
     ),
-    pytest.param(f"ALLOW_HEADLESS_AGENT=1 {AGENT}", id="явный-обход-владельца"),
     pytest.param("git status", id="обычная-команда"),
 ]
 
 
 @pytest.mark.parametrize("command", LAUNCH_POSITIONS)
-def test_hidden_agent_launch_passes_in_every_command_position(command: str) -> None:
-    # Запрет запуска агентов вне lane up снят 26.10.2026 по решению владельца.
-    assert run_hook(NO_HIDDEN_AGENTS, command) == ALLOWED
+def test_hidden_agent_launch_is_blocked_in_every_command_position(command: str) -> None:
+    # Запрет прямого запуска агентов восстановлен 21.12.2026 решением владельца (#1094).
+    assert run_hook(NO_HIDDEN_AGENTS, command) == BLOCKED
 
 
 @pytest.mark.parametrize("command", DATA_MENTIONS)

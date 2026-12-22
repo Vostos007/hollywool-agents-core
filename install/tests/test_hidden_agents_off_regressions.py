@@ -78,15 +78,24 @@ PASSED = [
     pytest.param("/bin/ls .agent/artifacts/", id="ls-каталога"),
     pytest.param("cp -t /tmp/dst /tmp/a", id="cp-t-посторонний"),
     pytest.param("rm GUARD_POLICY.json", id="rm-вне-artifacts"),
-    pytest.param("codex exec hi", id="codex"),
-    pytest.param("claude -p hi", id="claude"),
-    pytest.param("pi -p hi", id="pi"),
 ]
 
 
 @pytest.mark.parametrize("command", PASSED)
-def test_reads_unrelated_commands_and_agent_launches_pass(command: str) -> None:
+def test_reads_and_unrelated_commands_pass(command: str) -> None:
     assert rc(command) == 0
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("codex exec hi", id="codex"),
+        pytest.param("claude -p hi", id="claude"),
+        pytest.param("pi -p hi", id="pi"),
+    ],
+)
+def test_direct_agent_launches_are_denied(command: str) -> None:
+    assert rc(command) == 2
 
 
 # BL-75e5868d: слой Б не должен принимать за запись команду аудита, где имя политики лишь упомянуто.

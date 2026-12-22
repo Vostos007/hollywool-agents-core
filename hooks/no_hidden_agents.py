@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
-"""PreToolUse(Bash) хук: защита файлов политики GUARD_POLICY.* в `.agent/artifacts`.
+"""PreToolUse(Bash) хук: защита GUARD_POLICY.* и запрет сторонних агентных сессий.
 
-Запрет запуска LLM-агентов (headless `codex exec` / `claude -p`,
-`orca terminal create --command <агент>`, `orca orchestration task-create|worker-start`)
-снят 26.10.2026 по решению владельца: такие команды проходят без отказа.
-Файл остаётся на месте: его регистрируют ~/.claude/settings.json и другие харнессы.
+Решение владельца 21.12.2026 (отменяет снятие запрета 26.10.2026): оркестраторы и
+воркеры не запускают сторонние агентные сессии и Orca-воркеров через Bash в обход
+канона (прямые вызовы `claude`, `codex`, `agy`, `antigravity`, `opencode`, `pi`,
+`gemini`, `kimi`, `grok`, `cursor-agent`, `orca orchestration task-create|worker-start`,
+`orca agent launch|create|start|spawn`, `orca chat create|new|start|launch`,
+`orca terminal create|split` с агентной командой или непрозрачной подстановкой).
+Штатный путь: `hw-run` через Курьера плагина `hw-run-job`, встроенный субагент
+для чтения/поиска, `horcachat` для передачи чата. Разрешённые команды связи и
+инспекции (`orca orchestration reply|ask|worker-done|worker-list`, `orca chat rename`,
+`orca agent list|send`, `hw-peers send`, `horcachat`, `hw-run`, неагентные панели,
+упоминания в кавычках/heredoc/комментариях) проходят без отказа.
 
-Политика защищена двумя слоями, отказывает любой из них:
-  А. rewrites_policy — проверка из origin/main как есть (разбор оболочки, cd, realpath,
-     cp/rsync/install/ln в защищённый каталог, sed -i, интерпретаторы с путём политики);
-  Б. policy_write — сырой текст payload: имя GUARD_POLICY.* в каталоге artifacts рядом
-     с писателем (в том числе по полному пути и после флагов) и каталог .agent/artifacts
-     как аргумент писателя. Ловит то, что слой А не видит (вложенный -c, склейка кавычек).
-Чтение (cat, rg, sha256sum) проходит. Правило про `orca terminal send|read` снято 28.10.2026 вместе с полосами. Payload, который не разобран или без команды, — отказ.
+Политика GUARD_POLICY.* в `.agent/artifacts` защищена двумя слоями, отказывает любой:
+  А. rewrites_policy — разбор оболочки, cd, realpath, cp/rsync/install/ln, sed -i,
+     интерпретаторы с путём политики;
+  Б. policy_write — сырой текст payload (вложенный -c, склейка кавычек).
+Чтение (cat, rg, sha256sum) проходит. Payload, который не разобран или без команды, — отказ.
 """
 
 import json
@@ -39,6 +44,48 @@ POLICY_FIX = (
     "в .agent/artifacts не пишет ни один агент; запись, rm, mv, перенаправление и tee "
     "в них запрещены. Нужна другая политика — спроси владельца."
 )
+STRAY_AGENT_FIX = (
+    "ЗАПРЕЩЕНО (решение владельца 21.12.2026): прямой запуск сторонних агентных "
+    "сессий и Orca-воркеров через Bash запрещён. Для реализации и ревью используй "
+    "`hw-run` через Курьера плагина `hw-run-job`; для чтения/поиска — встроенного "
+    "субагента; для передачи чата — `horcachat`."
+)
+
+# Имена исполняемых файлов агентных CLI. Запрещены в позиции команды (включая
+# абсолютные пути, обёртки env/sudo/timeout/nice/lane_scope.sh, bash -c и eval).
+AGENT_EXECUTABLES = frozenset({
+    "claude",
+    "codex",
+    "agy",
+    "antigravity",
+    "opencode",
+    "pi",
+    "gemini",
+    "kimi",
+    "grok",
+    "cursor-agent",
+})
+_ORCA_EXECUTABLES = frozenset({"orca", "orca-ide", "orca-dev"})
+_ORCA_GLOBAL_VAL_FLAGS = frozenset({
+    "--environment", "--pairing-code", "--host", "--cwd", "--config", "--socket",
+})
+_ORCA_FORBIDDEN_ACTIONS = {
+    "orchestration": frozenset({"task-create", "worker-start"}),
+    "agent": frozenset({"launch", "create", "start", "spawn"}),
+    "chat": frozenset({"create", "new", "start", "launch"}),
+    "terminal": frozenset({"spawn"}),
+}
+_SHELL_WRAPPERS_NO_VAL = frozenset({
+    "command", "exec", "nice", "nohup", "time", "sudo", "xargs", "busybox",
+    "if", "then", "elif", "else", "do", "while", "until", "!",
+})
+_WRAPPER_SCRIPTS = frozenset({"lane_scope.sh"})
+_SHELL_INTERPRETERS = frozenset({
+    "sh", "bash", "zsh", "ksh", "dash", "ash", "fish", "mksh", "yash", "csh", "tcsh",
+})
+_OPAQUE_SUBST_RE = re.compile(r"\$\(|`")
+_REDIR_ONLY_RE = re.compile(r"^(?:\d+)?(?:<<<|<<-?|<>|>>|>&|<&|>\||[<>])|^&>>?$")
+_REDIR_WITH_TARGET_RE = re.compile(r"^(?:\d+)?(?:<<<|<<-?|<>|>>|>&|<&|>\||[<>]).+|^&>>?.+")
 
 # Инструменты правки файлов кладут ТЕКСТ ПАТЧА в поле команды и ничего не запускают
 # (Codex `apply_patch`).
@@ -415,6 +462,1585 @@ def list_commands_to_text(payload):
     return out
 
 
+def _exec_head_index(words: list[str]) -> int:
+    """Индекс реальной программы в сегменте после присваиваний и обёрток."""
+    pos = 0
+    n = len(words)
+    while pos < n:
+        tok = words[pos]
+        if "=" in tok and not tok.startswith("-"):
+            pos += 1
+            continue
+        if _REDIR_ONLY_RE.fullmatch(tok):
+            pos = min(pos + 2, n)
+            continue
+        if _REDIR_WITH_TARGET_RE.fullmatch(tok):
+            pos += 1
+            continue
+        base = os.path.basename(tok.strip("'\"();{}\\").rstrip("/"))
+        if base in _WRAPPER_SCRIPTS:
+            pos += 1
+            continue
+        if base == "command":
+            # `command -v` / `command -V` — запрос пути, а не запуск программы.
+            j = pos + 1
+            query_mode = False
+            while j < n and words[j].startswith("-") and words[j] != "--":
+                if "v" in words[j][1:] or "V" in words[j][1:]:
+                    query_mode = True
+                j += 1
+            if query_mode:
+                return pos
+            if j < n and words[j] == "--":
+                j += 1
+            pos = j
+            continue
+        if base == "env":
+            pos += 1
+            while pos < n and (words[pos].startswith("-") or "=" in words[pos]):
+                if words[pos] in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string") and pos + 1 < n:
+                    pos += 2
+                else:
+                    pos += 1
+            continue
+        if base == "sudo":
+            pos += 1
+            while pos < n and words[pos].startswith("-"):
+                if words[pos] in ("-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U") and pos + 1 < n:
+                    pos += 2
+                else:
+                    pos += 1
+            continue
+        if base == "timeout":
+            pos += 1
+            while pos < n and words[pos].startswith("-"):
+                if words[pos] in ("-k", "-s", "--kill-after", "--signal") and pos + 1 < n:
+                    pos += 2
+                else:
+                    pos += 1
+            if pos < n:
+                pos += 1  # duration
+            continue
+        if base == "nice":
+            pos += 1
+            while pos < n and words[pos].startswith("-"):
+                if words[pos] in ("-n", "--adjustment") and pos + 1 < n:
+                    pos += 2
+                else:
+                    pos += 1
+            continue
+        if base in _SHELL_WRAPPERS_NO_VAL:
+            pos += 1
+            while pos < n and base in ("exec", "xargs") and words[pos].startswith("-"):
+                pos += 1
+            continue
+        break
+    return pos
+
+
+_ANSI_C_SIMPLE = {
+    "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f",
+    "n": "\n", "r": "\r", "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?",
+}
+
+
+def _decode_ansi_c_escape(text: str, pos: int) -> tuple[str, int]:
+    """Декодировать одну escape-последовательность внутри Bash `$'...'` начиная с позиции `\\`."""
+    n = len(text)
+    if pos + 1 >= n:
+        return "\\", n
+    c = text[pos + 1]
+    if c in _ANSI_C_SIMPLE:
+        return _ANSI_C_SIMPLE[c], pos + 2
+    if c == "c" and pos + 2 < n:
+        ctrl = text[pos + 2]
+        if ctrl == "\\" and pos + 3 < n and text[pos + 3] == "\\":
+            return "\x1c", pos + 4
+        code = ord(ctrl)
+        if 0x61 <= code <= 0x7A:
+            code -= 0x20
+        return chr(0x7F if ctrl == "?" else (code ^ 0x40) & 0x7F), pos + 3
+    if c in "01234567":
+        j = pos + 1
+        while j < n and j < pos + 4 and text[j] in "01234567":
+            j += 1
+        return chr(int(text[pos + 1:j], 8) & 0xFF), j
+    if c in ("x", "u", "U"):
+        max_len = 2 if c == "x" else (4 if c == "u" else 8)
+        j = pos + 2
+        while j < n and j < pos + 2 + max_len and text[j] in "0123456789abcdefABCDEF":
+            j += 1
+        if j > pos + 2:
+            code = int(text[pos + 2:j], 16)
+            if 0 <= code <= 0x10FFFF:
+                return chr(code), j
+    return "\\" + c, pos + 2
+
+
+def _consume_ansi_c_quote(text: str, start: int) -> tuple[str, int] | None:
+    """Разобрать Bash ANSI-C литерал `$'...'`, начиная с позиции `$`.
+    Фаза 1 находит закрывающую `'` (как лексер Bash), фаза 2 декодирует escape-последовательности
+    с усечением по NUL. Возвращает `(decoded, next_pos)` или None при незакрытой кавычке."""
+    n = len(text)
+    raw_start = start + 2
+    j = raw_start
+    while j < n and text[j] != "'":
+        j += 2 if text[j] == "\\" and j + 1 < n else 1
+    if j >= n:
+        return None
+    raw = text[raw_start:j]
+    out: list[str] = []
+    seen_nul = False
+    k = 0
+    while k < len(raw):
+        if raw[k] == "\\" and k + 1 < len(raw):
+            decoded, k = _decode_ansi_c_escape(raw, k)
+            if decoded == "\x00":
+                seen_nul = True
+            elif not seen_nul:
+                out.append(decoded)
+        else:
+            if not seen_nul:
+                out.append(raw[k])
+            k += 1
+    return "".join(out), j + 1
+
+
+def _extract_dollar_subst(text: str, start: int, _depth: int = 0) -> tuple[str, int] | None:
+    """Извлечь тело `$(...)`, начиная с позиции `$`. None при незакрытой скобке."""
+    if _depth >= 16:
+        return None
+    i = start + 2
+    n = len(text)
+    depth = 1
+    quote = ""
+    in_word = False
+    word_quoted = False
+    at_cmd_pos = True
+    cmd_prefix = ""
+    word_buf: list[str] = []
+    # Стек активных конструкций `case <word> in [ ( ] <pat> [ | <pat> ] ) <body> ;; ... esac`:
+    # состояния: "word" (ждём субъект), "in" (ждём `in`), "pattern_start" (сразу после
+    # `in` или `;;`/`;&`/`;;&` — здесь `esac` закрывает `case`, а `(` или слово переводят в
+    # "pattern_mid"), "pattern_mid" (внутри шаблона до `)`), "body" (тело ветки).
+    case_stack: list[str] = []
+
+    def finish_word() -> None:
+        nonlocal in_word, word_quoted, at_cmd_pos, cmd_prefix
+        if not in_word:
+            return
+        w = "".join(word_buf)
+        quoted = word_quoted
+        word_buf.clear()
+        in_word = False
+        word_quoted = False
+        if case_stack:
+            st = case_stack[-1]
+            if st == "word":
+                case_stack[-1] = "in"
+                at_cmd_pos = False
+                cmd_prefix = ""
+                return
+            if st == "in":
+                if not quoted and w == "in":
+                    case_stack[-1] = "pattern_start"
+                at_cmd_pos = False
+                cmd_prefix = ""
+                return
+            if st == "pattern_start":
+                if not quoted and w == "esac":
+                    case_stack.pop()
+                else:
+                    case_stack[-1] = "pattern_mid"
+                at_cmd_pos = False
+                cmd_prefix = ""
+                return
+            if st == "pattern_mid":
+                at_cmd_pos = False
+                cmd_prefix = ""
+                return
+        if not quoted and at_cmd_pos:
+            if w == "case":
+                case_stack.append("word")
+                at_cmd_pos = False
+                cmd_prefix = ""
+                return
+            if w == "esac" and case_stack:
+                case_stack.pop()
+                at_cmd_pos = False
+                cmd_prefix = ""
+                return
+            if w == "time":
+                at_cmd_pos = True
+                cmd_prefix = "time"
+                return
+            if w == "coproc":
+                at_cmd_pos = True
+                cmd_prefix = "coproc"
+                return
+            if cmd_prefix == "time" and w == "-p":
+                at_cmd_pos = True
+                cmd_prefix = ""
+                return
+            if w in ("if", "then", "do", "else", "elif", "while", "until", "!", "{"):
+                at_cmd_pos = True
+                cmd_prefix = ""
+                return
+        if at_cmd_pos and cmd_prefix == "coproc" and w.isidentifier():
+            at_cmd_pos = True
+            cmd_prefix = ""
+            return
+        at_cmd_pos = False
+        cmd_prefix = ""
+
+    while i < n:
+        ch = text[i]
+        if quote == "'":
+            if ch == "'":
+                quote = ""
+            else:
+                word_buf.append(ch)
+            i += 1
+        elif quote == '"':
+            if ch == "\\" and i + 1 < n:
+                word_buf.append(text[i + 1])
+                i += 2
+                continue
+            if text.startswith("$(", i):
+                ext = _extract_dollar_subst(text, i, _depth + 1)
+                if ext is None:
+                    return None
+                _, i = ext
+                continue
+            if ch == '"':
+                quote = ""
+            else:
+                word_buf.append(ch)
+            i += 1
+        else:
+            if ch == "\\" and i + 1 < n:
+                if text[i + 1] == "\n":
+                    i += 2
+                    continue
+                in_word = True
+                word_quoted = True
+                word_buf.append(text[i + 1])
+                i += 2
+                continue
+            if ch == "#" and not in_word:
+                nl = text.find("\n", i)
+                if nl < 0:
+                    return None
+                i = nl + 1
+                in_word = False
+                at_cmd_pos = True
+                continue
+            if text.startswith("$(", i):
+                ext = _extract_dollar_subst(text, i, _depth + 1)
+                if ext is None:
+                    return None
+                _, i = ext
+                in_word = True
+                continue
+            if text.startswith("$'", i):
+                parsed = _consume_ansi_c_quote(text, i)
+                if parsed is None:
+                    return None
+                decoded, i = parsed
+                in_word = True
+                word_quoted = True
+                word_buf.append(decoded)
+                continue
+            if text.startswith('$"', i):
+                quote = '"'
+                in_word = True
+                word_quoted = True
+                i += 2
+                continue
+            if ch in "'\"":
+                quote = ch
+                in_word = True
+                word_quoted = True
+                i += 1
+            elif ch == ";" and i + 1 < n and text[i + 1] in ";&":
+                finish_word()
+                step = 3 if text[i:i + 3] == ";;&" else 2
+                if case_stack and case_stack[-1] == "body":
+                    case_stack[-1] = "pattern_start"
+                    at_cmd_pos = False
+                else:
+                    at_cmd_pos = True
+                i += step
+            elif ch == "(":
+                finish_word()
+                if case_stack and case_stack[-1] in ("pattern_start", "pattern_mid"):
+                    case_stack[-1] = "pattern_mid"
+                else:
+                    depth += 1
+                    at_cmd_pos = True
+                i += 1
+            elif ch == ")":
+                finish_word()
+                if case_stack and case_stack[-1] in ("pattern_start", "pattern_mid"):
+                    case_stack[-1] = "body"
+                    at_cmd_pos = True
+                    i += 1
+                    continue
+                depth -= 1
+                if depth == 0:
+                    return text[start + 2:i], i + 1
+                i += 1
+            elif ch in " \t\r":
+                finish_word()
+                i += 1
+            elif ch in "\n;&|":
+                finish_word()
+                if not (case_stack and case_stack[-1] in ("pattern_start", "pattern_mid")):
+                    at_cmd_pos = True
+                i += 1
+            else:
+                in_word = True
+                word_buf.append(ch)
+                i += 1
+    return None
+
+
+_BRACE_CMD_PREFIX_KW = frozenset((
+    "if", "then", "elif", "else", "do", "while", "until", "!", "time", "coproc",
+))
+
+
+def _at_brace_cmd_pos(words: list[str], words_quoted: list[bool]) -> bool:
+    """True, если текущая позиция в сегменте допускает зарезервированное `{`/`}`."""
+    idx = 0
+    while idx < len(words):
+        if words_quoted[idx]:
+            return False
+        w = words[idx]
+        if w == "time":
+            if idx + 1 < len(words) and not words_quoted[idx + 1] and words[idx + 1] == "-p":
+                idx += 2
+            else:
+                idx += 1
+        elif w == "coproc":
+            if (
+                idx + 1 < len(words)
+                and words[idx + 1].isidentifier()
+                and (words_quoted[idx + 1] or words[idx + 1] not in _BRACE_CMD_PREFIX_KW)
+            ):
+                idx += 2
+            else:
+                idx += 1
+        elif w in _BRACE_CMD_PREFIX_KW:
+            idx += 1
+        else:
+            return False
+    return True
+
+
+def _tokenize_shell(command: str) -> tuple[list[tuple[list[str], bool]], list[str]] | None:
+    """POSIX-подобный разбор: сегменты `(words, piped_from_prev)` и подстановки.
+
+    Возвращает None при синтаксической ошибке (незакрытая кавычка/подстановка) —
+    вызывающий обязан трактовать None как fail-closed отказ.
+    """
+    segments: list[tuple[list[str], bool]] = []
+    substitutions: list[str] = []
+    words: list[str] = []
+    words_quoted: list[bool] = []
+    buf: list[str] = []
+    in_word = False
+    word_quoted = False
+    in_dbl_bracket = False
+    piped = False
+    i = 0
+    n = len(command)
+
+    def end_word() -> None:
+        nonlocal in_word, word_quoted, in_dbl_bracket
+        if in_word:
+            tok = "".join(buf)
+            words.append(tok)
+            words_quoted.append(word_quoted)
+            if not word_quoted:
+                if tok == "[[":
+                    in_dbl_bracket = True
+                elif tok == "]]":
+                    in_dbl_bracket = False
+            buf.clear()
+            in_word = False
+            word_quoted = False
+
+    def end_segment(next_piped: bool = False) -> None:
+        nonlocal piped, in_dbl_bracket
+        end_word()
+        if words:
+            segments.append((list(words), piped))
+            words.clear()
+            words_quoted.clear()
+        in_dbl_bracket = False
+        piped = next_piped
+
+    while i < n:
+        ch = command[i]
+        if ch in " \t\r":
+            end_word()
+            i += 1
+            continue
+        if ch == "#" and not in_word:
+            nl = command.find("\n", i)
+            if nl < 0:
+                break
+            i = nl
+            continue
+        if ch == "\n":
+            # Перевод строки после `|` продолжает конвейер в Bash — не сбрасываем piped.
+            if words or in_word:
+                end_segment(False)
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            if command[i + 1] == "\n":
+                i += 2
+                continue
+            buf.append(command[i + 1])
+            in_word = True
+            word_quoted = True
+            i += 2
+            continue
+        if ch == "\\" and i + 1 == n:
+            return None
+        if command.startswith("$'", i):
+            parsed = _consume_ansi_c_quote(command, i)
+            if parsed is None:
+                return None
+            decoded, i = parsed
+            buf.append(decoded)
+            in_word = True
+            word_quoted = True
+            continue
+        if ch == "'":
+            j = command.find("'", i + 1)
+            if j < 0:
+                return None
+            buf.append(command[i + 1:j])
+            in_word = True
+            word_quoted = True
+            i = j + 1
+            continue
+        if ch == '"':
+            j = i + 1
+            closed = False
+            while j < n:
+                c = command[j]
+                if c == "\\" and j + 1 < n:
+                    buf.append(command[j + 1])
+                    j += 2
+                    continue
+                if c == '"':
+                    closed = True
+                    j += 1
+                    break
+                if command.startswith("$(", j):
+                    ext = _extract_dollar_subst(command, j)
+                    if ext is None:
+                        return None
+                    inner, j = ext
+                    substitutions.append(inner)
+                    buf.append("$(" + inner + ")")
+                    continue
+                if c == "`":
+                    k = j + 1
+                    found = False
+                    inner_chars: list[str] = []
+                    while k < n:
+                        if command[k] == "\\" and k + 1 < n:
+                            inner_chars.append(command[k + 1])
+                            k += 2
+                            continue
+                        if command[k] == "`":
+                            found = True
+                            k += 1
+                            break
+                        inner_chars.append(command[k])
+                        k += 1
+                    if not found:
+                        return None
+                    inner = "".join(inner_chars)
+                    substitutions.append(inner)
+                    buf.append("`" + inner + "`")
+                    j = k
+                    continue
+                buf.append(c)
+                j += 1
+            if not closed:
+                return None
+            in_word = True
+            word_quoted = True
+            i = j
+            continue
+        if command.startswith("$(", i):
+            ext = _extract_dollar_subst(command, i)
+            if ext is None:
+                return None
+            inner, i = ext
+            substitutions.append(inner)
+            buf.append("$(" + inner + ")")
+            in_word = True
+            continue
+        if ch == "`":
+            k = i + 1
+            found = False
+            inner_chars = []
+            while k < n:
+                if command[k] == "\\" and k + 1 < n:
+                    inner_chars.append(command[k + 1])
+                    k += 2
+                    continue
+                if command[k] == "`":
+                    found = True
+                    k += 1
+                    break
+                inner_chars.append(command[k])
+                k += 1
+            if not found:
+                return None
+            inner = "".join(inner_chars)
+            substitutions.append(inner)
+            buf.append("`" + inner + "`")
+            in_word = True
+            i = k
+            continue
+        if ch == "&" and i + 1 < n and command[i + 1] == ">":
+            end_word()
+            step = 3 if (i + 2 < n and command[i + 2] == ">") else 2
+            words.append(command[i:i + step])
+            words_quoted.append(False)
+            i += step
+            continue
+        if ch in "<>":
+            if in_word and not word_quoted and buf and "".join(buf).isdigit():
+                fd_prefix = "".join(buf)
+                buf.clear()
+                in_word = False
+                word_quoted = False
+            else:
+                end_word()
+                fd_prefix = ""
+            if command.startswith("<<<", i) or command.startswith("<<-", i):
+                op = command[i:i + 3]
+            elif i + 1 < n and command[i:i + 2] in ("<<", ">>", "<>", ">&", "<&", ">|"):
+                op = command[i:i + 2]
+            else:
+                op = ch
+            words.append(fd_prefix + op)
+            words_quoted.append(False)
+            i += len(op)
+            continue
+        if ch in ";&|()":
+            is_brace_sep = False
+        elif ch in "{}" and not in_word and _at_brace_cmd_pos(words, words_quoted):
+            k = i + 1
+            while command.startswith("\\\n", k):
+                k += 2
+            is_brace_sep = k == n or command[k] in " \t\n;&|()<>"
+        else:
+            is_brace_sep = False
+        if ch in ";&|()" or is_brace_sep:
+            if in_dbl_bracket:
+                if ch in "()":
+                    end_word()
+                    words.append(ch)
+                    words_quoted.append(False)
+                    i += 1
+                    continue
+                if ch in "&|" and i + 1 < n and command[i + 1] == ch:
+                    end_word()
+                    words.append(ch + ch)
+                    words_quoted.append(False)
+                    i += 2
+                    continue
+            if ch == "|":
+                if i + 1 < n and command[i + 1] == "|":
+                    end_segment(False)
+                    i += 2
+                elif i + 1 < n and command[i + 1] == "&":
+                    end_segment(True)
+                    i += 2
+                else:
+                    end_segment(True)
+                    i += 1
+                continue
+            if ch in ";&" and i + 1 < n and command[i + 1] == ch:
+                end_segment(False)
+                i += 2
+                continue
+            end_segment(False)
+            i += 1
+            continue
+        buf.append(ch)
+        in_word = True
+        i += 1
+
+    end_segment(False)
+    return segments, substitutions
+
+
+def _shell_c_payloads(words: list[str], pos: int) -> list[str]:
+    """Извлечь аргументы -c/-lc/-ec у sh/bash/zsh/ksh/dash, аргументы eval и -S у env."""
+    out: list[str] = []
+    if pos < len(words):
+        head = os.path.basename(words[pos].strip("'\"();{}\\").rstrip("/"))
+        if head == "eval" and pos + 1 < len(words):
+            out.append(" ".join(words[pos + 1:]))
+        elif head in _SHELL_INTERPRETERS:
+            i = pos + 1
+            seen_c = False
+            while i < len(words):
+                tok = words[i]
+                if tok == "--":
+                    if seen_c and i + 1 < len(words):
+                        out.append(words[i + 1])
+                    break
+                if tok.startswith("--command="):
+                    out.append(tok.split("=", 1)[1])
+                    break
+                if tok == "--command":
+                    if i + 1 < len(words):
+                        out.append(words[i + 1])
+                    break
+                if tok in ("-o", "+o", "-O", "+O") and i + 1 < len(words):
+                    i += 2
+                    continue
+                if tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]:
+                    seen_c = True
+                    i += 1
+                    continue
+                if tok.startswith("-") or tok.startswith("+"):
+                    i += 1
+                    continue
+                if seen_c:
+                    out.append(tok)
+                break
+    for idx in range(min(pos, len(words))):
+        if words[idx] in ("-S", "--split-string") and idx + 1 < len(words):
+            out.append(words[idx + 1])
+        elif words[idx].startswith("--split-string="):
+            out.append(words[idx].split("=", 1)[1])
+    return out
+
+
+def _orca_segment_is_forbidden(
+    words: list[str],
+    depth: int,
+    *,
+    piped_from: list[str] | None = None,
+) -> bool:
+    """Проверить один сегмент вызова: запретить агентные CLI, shell -c/eval и спавн Orca."""
+    if not words:
+        return False
+    pos = _exec_head_index(words)
+    nested_payloads = _shell_c_payloads(words, pos)
+    if nested_payloads:
+        if depth >= 3:
+            return True  # fail-closed при исчерпании лимита вложенности
+        for nested in nested_payloads:
+            if spawns_external_agent(nested, depth=depth + 1):
+                return True
+    if pos >= len(words):
+        return False
+    head = os.path.basename(words[pos].strip("'\"();{}\\").rstrip("/"))
+    if head in AGENT_EXECUTABLES:
+        return True
+    _is_exec_pipe_sink = head in _SHELL_INTERPRETERS
+    if not _is_exec_pipe_sink and piped_from:
+        if head == "sed":
+            _is_exec_pipe_sink = not _is_safe_sed_tail(
+                " ".join(shlex.quote(a) for a in words[pos + 1:]),
+                allow_numeric_arith=True,
+            )
+        elif head in ("awk", "gawk", "mawk", "nawk"):
+            _is_exec_pipe_sink = not _is_safe_awk_tail(
+                " ".join(shlex.quote(a) for a in words[pos + 1:])
+            )
+    if _is_exec_pipe_sink and piped_from:
+        if nested_payloads and all(
+            not any(ch in p for ch in ";&|()\n") and _is_inert_simple_command(p)
+            for p in nested_payloads
+        ):
+            return False
+        if depth >= 3:
+            return True
+        p_head_idx = _exec_head_index(piped_from)
+        p_head = (
+            os.path.basename(piped_from[p_head_idx].strip("'\"();{}\\").rstrip("/"))
+            if p_head_idx < len(piped_from)
+            else ""
+        )
+        raw_args: list[str] = []
+        p_idx = p_head_idx + 1
+        while p_idx < len(piped_from):
+            arg = piped_from[p_idx]
+            if _REDIR_ONLY_RE.fullmatch(arg):
+                p_idx += 2
+                continue
+            if _REDIR_WITH_TARGET_RE.fullmatch(arg):
+                p_idx += 1
+                continue
+            raw_args.append(arg)
+            p_idx += 1
+        if p_head == "printf":
+            # Разворачиваем базовую строку формата printf (`%s` / `%%` / `\n`) перед проверкой,
+            # чтобы `printf 'echo %s\n' 'codex' | bash` проверялся как `echo codex`, а не `codex`.
+            fmt_idx = 0
+            while fmt_idx < len(raw_args) and raw_args[fmt_idx].startswith("-"):
+                if raw_args[fmt_idx] == "--":
+                    fmt_idx += 1
+                    break
+                if raw_args[fmt_idx] == "-v" and fmt_idx + 1 < len(raw_args):
+                    fmt_idx += 2
+                else:
+                    fmt_idx += 1
+            if fmt_idx < len(raw_args):
+                fmt = raw_args[fmt_idx]
+                vals = raw_args[fmt_idx + 1:]
+                rendered_chunks: list[str] = []
+                val_pos = 0
+                while True:
+                    out_chars: list[str] = []
+                    fi = 0
+                    used_arg = False
+                    while fi < len(fmt):
+                        if fmt[fi] == "%" and fi + 1 < len(fmt):
+                            spec = fmt[fi + 1]
+                            if spec == "%":
+                                out_chars.append("%")
+                                fi += 2
+                                continue
+                            if spec in ("s", "b", "q"):
+                                val = vals[val_pos] if val_pos < len(vals) else ""
+                                out_chars.append(shlex.quote(val) if spec == "q" else val)
+                                val_pos += 1
+                                used_arg = True
+                                fi += 2
+                                continue
+                        if fmt[fi] == "\\" and fi + 1 < len(fmt):
+                            esc = fmt[fi + 1]
+                            out_chars.append({"n": "\n", "t": "\t", "r": "\r", "\\": "\\"}.get(esc, esc))
+                            fi += 2
+                            continue
+                        out_chars.append(fmt[fi])
+                        fi += 1
+                    rendered_chunks.append("".join(out_chars))
+                    if not used_arg or val_pos >= len(vals):
+                        break
+                rendered = "".join(rendered_chunks)
+                if spawns_external_agent(rendered, depth=depth + 1):
+                    return True
+        else:
+            for arg in raw_args:
+                if not arg.startswith("-") and spawns_external_agent(arg, depth=depth + 1):
+                    return True
+    if head not in _ORCA_EXECUTABLES:
+        return False
+
+    args = words[pos + 1:]
+    # Выделяем первые два позиционных аргумента (subcmd, action), пропуская флаги.
+    i = 0
+    positional: list[str] = []
+    while i < len(args) and len(positional) < 2:
+        tok = args[i]
+        if tok == "--":
+            positional.extend(args[i + 1:i + 1 + (2 - len(positional))])
+            break
+        if _REDIR_ONLY_RE.fullmatch(tok):
+            i += 2
+            continue
+        if _REDIR_WITH_TARGET_RE.fullmatch(tok):
+            i += 1
+            continue
+        if tok.startswith("-"):
+            name, eq, _ = tok.partition("=")
+            if name in _ORCA_GLOBAL_VAL_FLAGS and not eq:
+                i += 2
+            else:
+                i += 1
+            continue
+        positional.append(tok)
+        i += 1
+
+    if len(positional) < 2:
+        return False
+    subcmd, action = positional[0], positional[1]
+    if action in _ORCA_FORBIDDEN_ACTIONS.get(subcmd, ()):
+        return True
+
+    if subcmd == "terminal" and action in ("create", "split"):
+        j = 0
+        while j < len(args):
+            tok = args[j]
+            val = None
+            if tok in ("--command", "-c") and j + 1 < len(args):
+                val = args[j + 1]
+                j += 2
+            elif tok.startswith("--command="):
+                val = tok.split("=", 1)[1]
+                j += 1
+            else:
+                j += 1
+            if val is not None:
+                if _OPAQUE_SUBST_RE.search(val) or depth >= 3:
+                    return True
+                if spawns_external_agent(val, depth=depth + 1):
+                    return True
+    return False
+
+
+_UNQUOTED_HEREDOC_RISK_RE = re.compile(
+    r"\b(?:eval|sh|bash|zsh|ksh|dash|ash|fish|mksh|yash|csh|tcsh|orca|orca-ide|orca-dev|"
+    r"claude|codex|agy|antigravity|opencode|pi|gemini|kimi|grok|cursor-agent)\b"
+)
+_INERT_HEREDOC_CONSUMERS = frozenset({
+    "cat", "tee", "grep", "rg", "head", "tail", "wc", "sort", "uniq", "tr", "cut",
+    "diff", "cmp", "jq", "base64", "md5sum", "sha256sum", "apply_patch",
+})
+
+
+_POSIX_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+_RAW_REDIR_PREFIX_RE = re.compile(r"(?:\d+)?(?:<>|>>|>&|<&|>\||[<>])|&>>?")
+
+
+def _has_shell_substitution(s: str) -> bool:
+    """True, если в строке есть подстановка команды/процесса (`$(...)`, `` `...` ``, `<(...)`, `>(...)`)
+    вне одинарных кавычек, или незакрытая кавычка."""
+    n = len(s)
+    i = 0
+    quote = ""
+    at_word_start = True
+    while i < n:
+        c = s[i]
+        if quote == "'":
+            if c == "'":
+                quote = ""
+            i += 1
+        elif quote == '"':
+            if c == "\\" and i + 1 < n:
+                i += 2
+            elif c == "`" or s.startswith("$(", i):
+                return True
+            elif c == '"':
+                quote = ""
+                i += 1
+            else:
+                i += 1
+        else:
+            if c == "\\" and i + 1 < n:
+                at_word_start = False
+                i += 2
+            elif c in "'\"":
+                at_word_start = False
+                quote = c
+                i += 1
+            elif c == "#" and at_word_start:
+                break
+            elif c == "`" or s.startswith("$(", i) or s.startswith("<(", i) or s.startswith(">(", i):
+                return True
+            else:
+                at_word_start = c in " \t;&|()<>"
+                i += 1
+    return bool(quote)
+
+
+def _last_command_slice(before: str) -> str | None:
+    """Вернуть хвост `before` после последнего неэкранированного разделителя команд
+    (`;`, `&`, `|`, `(`, `{`, `\\n`) на верхнем уровне, не путая редиректы (`2>&1`, `>|`, `&>`)
+    и вложенные подстановки (`$(...)`, `<(...)`, `>(...)`, `` `...` ``) с разделителями.
+    Для `$(...)`/`<(...)`/`>(...)` используется полный разборщик `_extract_dollar_subst`
+    (с грамматикой `case ... in pat) ...;; esac`). При незакрытой кавычке/подстановке вернуть None."""
+    n = len(before)
+    i = 0
+    quote = ""
+    in_bt = False
+    at_word_start = True
+    last_sep = 0
+    while i < n:
+        c = before[i]
+        if quote == "'":
+            if c == "'":
+                quote = ""
+            i += 1
+        elif quote == '"':
+            if c == "\\" and i + 1 < n:
+                i += 2
+            elif c == "`":
+                in_bt = not in_bt
+                i += 1
+            elif before.startswith("$(", i):
+                res = _extract_dollar_subst(before, i)
+                if res is None:
+                    return None
+                i = res[1]
+            elif c == '"':
+                quote = ""
+                i += 1
+            else:
+                i += 1
+        else:
+            if c == "\\" and i + 1 < n:
+                at_word_start = False
+                i += 2
+            elif c in "'\"":
+                at_word_start = False
+                quote = c
+                i += 1
+            elif c == "`":
+                at_word_start = False
+                in_bt = not in_bt
+                i += 1
+            elif before.startswith("$(", i) or before.startswith("<(", i) or before.startswith(">(", i):
+                at_word_start = False
+                res = _extract_dollar_subst(before, i)
+                if res is None:
+                    return None
+                i = res[1]
+            elif in_bt:
+                i += 1
+            else:
+                m_redir = _RAW_REDIR_PREFIX_RE.match(before, i)
+                if m_redir:
+                    at_word_start = True
+                    i = m_redir.end()
+                elif c in ";&|\n":
+                    last_sep = i + 1
+                    at_word_start = True
+                    i += 1
+                elif c == "(" and at_word_start:
+                    last_sep = i + 1
+                    at_word_start = True
+                    i += 1
+                elif c == "{" and at_word_start and (i + 1 == n or before[i + 1] in " \t\n"):
+                    last_sep = i + 1
+                    at_word_start = True
+                    i += 1
+                else:
+                    at_word_start = c in " \t)"
+                    i += 1
+    if quote or in_bt:
+        return None
+    return before[last_sep:]
+
+
+def _tail_closes_group_into_pipe(tail: str) -> bool:
+    """True, если в `tail` после `;`/`||`/`&` есть некавыченное закрытие группы `)`/`}`,
+    вывод которой затем уходит в конвейер `|` (например `{ cat <<'EOF'; } | bash`),
+    или незакрытая кавычка."""
+    n = len(tail)
+    i = 0
+    quote = ""
+    at_word_start = True
+    closed_group = False
+    while i < n:
+        c = tail[i]
+        if quote == "'":
+            if c == "'":
+                quote = ""
+            i += 1
+        elif quote == '"':
+            if c == "\\" and i + 1 < n:
+                i += 2
+            elif c == '"':
+                quote = ""
+                i += 1
+            else:
+                i += 1
+        else:
+            if c == "\\" and i + 1 < n:
+                at_word_start = False
+                i += 2
+            elif c in "'\"":
+                at_word_start = False
+                quote = c
+                i += 1
+            elif c == "#" and at_word_start:
+                break
+            else:
+                m_redir = _RAW_REDIR_PREFIX_RE.match(tail, i)
+                if m_redir:
+                    if closed_group:
+                        k = m_redir.end()
+                        while k < n and tail[k] in " \t":
+                            k += 1
+                        if (
+                            tail.startswith(">(", k)
+                            or tail.startswith("<(", k)
+                            or tail.startswith("$(", k)
+                            or (k < n and tail[k] == "`")
+                        ):
+                            return True
+                    at_word_start = True
+                    i = m_redir.end()
+                elif tail.startswith("||", i):
+                    closed_group = False
+                    at_word_start = True
+                    i += 2
+                elif c == "|":
+                    if closed_group:
+                        return True
+                    at_word_start = True
+                    i += 1
+                elif c in ";&\n":
+                    closed_group = False
+                    at_word_start = True
+                    i += 1
+                elif c == ")" or (c == "}" and at_word_start):
+                    closed_group = True
+                    at_word_start = True
+                    i += 1
+                else:
+                    at_word_start = c in " \t"
+                    i += 1
+    return bool(quote)
+
+
+def _split_after_pipe_stages(after: str, *, allow_trailing_empty: bool = False) -> list[str] | None:
+    """Разбить хвост строки после ограничителя heredoc по конвейеру `|` / `|&`.
+    Вернуть None при любых неэкранированных `;`, `&`, `||`, `(`, `)` (не являющихся
+    частью редиректа вроде `2>&1`, `>|`, `&>`), незакрытой кавычке или пустой стадии конвейера."""
+    stages: list[str] = []
+    n = len(after)
+    i = 0
+    seg_start = 0
+    quote = ""
+    at_word_start = True
+    while i < n:
+        c = after[i]
+        if quote == "'":
+            if c == "'":
+                quote = ""
+            i += 1
+        elif quote == '"':
+            if c == "\\" and i + 1 < n:
+                i += 2
+            elif c == '"':
+                quote = ""
+                i += 1
+            else:
+                i += 1
+        else:
+            if c == "\\" and i + 1 < n:
+                at_word_start = False
+                i += 2
+            elif c in "'\"":
+                at_word_start = False
+                quote = c
+                i += 1
+            elif c == "#" and at_word_start:
+                break
+            else:
+                m_redir = _RAW_REDIR_PREFIX_RE.match(after, i)
+                if m_redir:
+                    at_word_start = True
+                    i = m_redir.end()
+                elif after.startswith("||", i):
+                    if _tail_closes_group_into_pipe(after[i + 2:]):
+                        return None
+                    break
+                elif after.startswith("|&", i):
+                    stages.append(after[seg_start:i])
+                    at_word_start = True
+                    i += 2
+                    seg_start = i
+                elif c == "|":
+                    stages.append(after[seg_start:i])
+                    at_word_start = True
+                    i += 1
+                    seg_start = i
+                elif c in ";&":
+                    if _tail_closes_group_into_pipe(after[i + 1:]):
+                        return None
+                    break
+                elif c == "(":
+                    return None
+                elif c == ")":
+                    at_word_start = True
+                    i += 1
+                else:
+                    at_word_start = c in " \t)"
+                    i += 1
+    if quote:
+        return None
+    stages.append(after[seg_start:i])
+    check_stages = stages[1:-1] if (allow_trailing_empty and len(stages) > 1) else stages[1:]
+    if any(not st.strip() for st in check_stages):
+        return None
+    return stages
+
+
+_SAFE_SED_FLAGS = frozenset(("-n", "-r", "-E", "--quiet", "--silent", "--regexp-extended"))
+_SAFE_SED_SUB_RE = re.compile(r"^s([^\s\\])(?:\\.|(?!\1)[^\\])*\1(?:\\.|(?!\1)[^\\])*\1[gpIi0-9]*$")
+_SAFE_SED_ADDR_CMD_RE = re.compile(
+    r"^(?:(?:\d+|\$|/(?:\\.|[^/\\\n])+/)(?:\s*,\s*(?:\d+|\$|/(?:\\.|[^/\\\n])+/))?\s*(?:!\s*)?)?[pdq=]$"
+)
+_PURE_NUMERIC_ARITH_RE = re.compile(r"\$\[[0-9+\-*/%() ]+\]")
+_AWK_EXEC_OR_IO_RE = re.compile(
+    r"\bsystem\b|\bgetline\b|@include\b|@load\b|\||>>|\bprintf?\b[^;}\n]*>"
+)
+
+
+def _extract_static_literal_args(rest: str, *, allow_numeric_arith: bool = False) -> list[str] | None:
+    """Разобрать хвост простой команды на список заведомо статических (литеральных) аргументов
+    без раскрытий оболочки (`$VAR`, `$(...)`, `` `...` ``, неэкранированных `*?[{`)."""
+    if _has_shell_substitution(rest):
+        return None
+    n = len(rest)
+    i = 0
+    args: list[str] = []
+    while i < n:
+        while i < n and rest[i] in " \t\r)":
+            i += 1
+        if i >= n:
+            break
+        m_redir = _RAW_REDIR_PREFIX_RE.match(rest, i)
+        if m_redir:
+            i = m_redir.end()
+            while i < n and rest[i] in " \t":
+                i += 1
+            while i < n and rest[i] not in " \t\r\n;&|<>()":
+                c = rest[i]
+                if c == "'":
+                    j = rest.find("'", i + 1)
+                    if j < 0:
+                        return None
+                    i = j + 1
+                elif c == '"':
+                    i += 1
+                    while i < n and rest[i] != '"':
+                        i += 2 if rest[i] == "\\" and i + 1 < n else 1
+                    if i >= n:
+                        return None
+                    i += 1
+                elif c == "\\" and i + 1 < n:
+                    i += 2
+                else:
+                    i += 1
+            continue
+        start = i
+        quote = ""
+        while i < n and (quote or rest[i] not in " \t\r\n;&|<>()"):
+            c = rest[i]
+            if quote == "'":
+                if c == "'":
+                    quote = ""
+                i += 1
+            elif quote == '"':
+                if c == "\\" and i + 1 < n:
+                    i += 2
+                elif c == '"':
+                    quote = ""
+                    i += 1
+                else:
+                    i += 1
+            else:
+                if c == "\\" and i + 1 < n:
+                    i += 2
+                elif c in "'\"":
+                    quote = c
+                    i += 1
+                elif c in "*?[{":
+                    return None
+                else:
+                    i += 1
+        if quote or i == start:
+            return None
+        raw_arg = rest[start:i]
+        if allow_numeric_arith and raw_arg.startswith('"') and raw_arg.endswith('"'):
+            raw_arg = _PURE_NUMERIC_ARITH_RE.sub("0", raw_arg)
+        lit = _unquote_literal_word(raw_arg)
+        if lit is None:
+            return None
+        args.append(lit)
+    return args
+
+
+def _is_safe_sed_tail(rest: str, *, allow_numeric_arith: bool = False) -> bool:
+    """True только для чистого текстового `sed` со статическими аргументами, без записи в файл
+    (`-i`, `w`), без `-f` и без исполняющего флага/команды `e` (только `s/.../.../[gpIi0-9]*`).
+    При `allow_numeric_arith=True` внутри замены допускается чистая числовая арифметика `$[1+2]`."""
+    args = _extract_static_literal_args(rest, allow_numeric_arith=allow_numeric_arith)
+    if not args:
+        return False
+    exprs: list[str] = []
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok in _SAFE_SED_FLAGS:
+            idx += 1
+        elif tok == "-e" and idx + 1 < len(args):
+            exprs.append(args[idx + 1])
+            idx += 2
+        elif tok.startswith("-"):
+            return False
+        elif not exprs:
+            exprs.append(tok)
+            idx += 1
+        else:
+            return False
+    return bool(exprs) and all(
+        _SAFE_SED_SUB_RE.match(e) is not None or _SAFE_SED_ADDR_CMD_RE.match(e.strip()) is not None
+        for e in exprs
+    )
+
+
+def _is_safe_awk_tail(rest: str) -> bool:
+    """True только для чистого текстового `awk` со статической программой (без `-f`/`-i`/`-l`,
+    без `system`, `getline`, конвейеров `|` и файловых перенаправлений `<`/`>`)."""
+    args = _extract_static_literal_args(rest)
+    if not args:
+        return False
+    prog: str | None = None
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "-F" and idx + 1 < len(args):
+            idx += 2
+        elif tok.startswith("-F") and len(tok) > 2:
+            idx += 1
+        elif tok == "-v" and idx + 1 < len(args):
+            idx += 2
+        elif tok.startswith("-"):
+            return False
+        elif prog is None:
+            prog = tok
+            idx += 1
+        else:
+            return False
+    if prog is None:
+        return False
+    prog_no_str = re.sub(r'"(?:\\.|[^"\\])*"', '""', prog)
+    return _AWK_EXEC_OR_IO_RE.search(prog_no_str) is None
+
+
+def _is_inert_simple_command(s: str) -> bool:
+    """True, если простая команда `s` после пропуска реальных POSIX-присваиваний и редиректов
+    начинается с заведомо инертного потребителя данных из `_INERT_HEREDOC_CONSUMERS`."""
+    n = len(s)
+    i = 0
+
+    def skip_word(pos: int) -> int | None:
+        while pos < n and s[pos] not in " \t\r\n;&|<>()":
+            c = s[pos]
+            if c == "'":
+                j = s.find("'", pos + 1)
+                if j < 0:
+                    return None
+                pos = j + 1
+            elif c == '"':
+                pos += 1
+                while pos < n and s[pos] != '"':
+                    if s[pos] == "\\" and pos + 1 < n:
+                        pos += 2
+                    else:
+                        pos += 1
+                if pos >= n:
+                    return None
+                pos += 1
+            elif c == "\\" and pos + 1 < n:
+                pos += 2
+            else:
+                pos += 1
+        return pos
+
+    while i < n:
+        while i < n and s[i] in " \t\r":
+            i += 1
+        if i >= n:
+            return False
+        m_assign = _POSIX_ASSIGN_RE.match(s, i)
+        if m_assign:
+            nxt = skip_word(m_assign.end())
+            if nxt is None:
+                return False
+            i = nxt
+            continue
+        m_redir = _RAW_REDIR_PREFIX_RE.match(s, i)
+        if m_redir:
+            i = m_redir.end()
+            while i < n and s[i] in " \t":
+                i += 1
+            nxt = skip_word(i)
+            if nxt is None:
+                return False
+            i = nxt
+            continue
+        end = skip_word(i)
+        if end is None or end == i:
+            return False
+        if _has_shell_substitution(s[:i]):
+            return False
+        cmd = _unquote_literal_word(s[i:end])
+        if not cmd:
+            return False
+        base = os.path.basename(cmd)
+        if base in _INERT_HEREDOC_CONSUMERS:
+            return not _tail_closes_group_into_pipe(f") {s[end:]}")
+        if base == "sed":
+            return _is_safe_sed_tail(s[end:], allow_numeric_arith=True)
+        if base in ("awk", "gawk", "mawk", "nawk"):
+            return _is_safe_awk_tail(s[end:])
+        return False
+    return False
+
+
+_BASH_DOLLAR_EXPAND_NEXT = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789{@*#?$!-(["
+)
+
+
+def _unquote_literal_word(raw: str) -> str | None:
+    """Снять кавычки и экранирование со статического слова; вернуть None, если есть
+    неэкранированное раскрытие оболочки (`$VAR`/`$(...)`/`` `...` ``) или незакрытая кавычка.
+    Буквальный `$` (например `s/a$/good/`), не начинающий раскрытие Bash, сохраняется."""
+    out: list[str] = []
+    n = len(raw)
+    i = 0
+    quote = ""
+    while i < n:
+        c = raw[i]
+        if quote == "'":
+            if c == "'":
+                quote = ""
+            else:
+                out.append(c)
+            i += 1
+        elif quote == '"':
+            if c == "\\" and i + 1 < n:
+                nxt = raw[i + 1]
+                if nxt in ('"', "\\", "$", "`"):
+                    out.append(nxt)
+                else:
+                    out.append("\\")
+                    out.append(nxt)
+                i += 2
+            elif c == "`":
+                return None
+            elif c == "$":
+                if i + 1 < n and raw[i + 1] in _BASH_DOLLAR_EXPAND_NEXT:
+                    return None
+                out.append("$")
+                i += 1
+            elif c == '"':
+                quote = ""
+                i += 1
+            else:
+                out.append(c)
+                i += 1
+        else:
+            if c == "\\" and i + 1 < n:
+                out.append(raw[i + 1])
+                i += 2
+            elif c == "\\":
+                return None
+            elif c in "'\"":
+                quote = c
+                i += 1
+            elif c == "`":
+                return None
+            elif c == "$":
+                if i + 1 < n and (raw[i + 1] in _BASH_DOLLAR_EXPAND_NEXT or raw[i + 1] in "'\""):
+                    return None
+                out.append("$")
+                i += 1
+            else:
+                out.append(c)
+                i += 1
+    if quote:
+        return None
+    return "".join(out)
+
+
+def _opener_is_known_inert_consumer(before: str, after: str) -> bool:
+    """True только если простая команда, к которой относится `<<`, и все последующие стадии
+    конвейера `|` в `after` вызывают заведомо инертные потребители данных (например `cat`, `'cat'`,
+    `true; cat`, `<<'EOF' cat`, `cat <<'EOF' | wc -l`, `LABEL="two words" cat`), без подстановок
+    команд/процессов и без `;`/`&`/`||` в `after`.
+    Префикс разбирается по исходной строке до снятия кавычек, чтобы `'A=1' cat` или `A\\=1 cat`
+    не путались с POSIX-присваиванием."""
+    stages = _split_after_pipe_stages(after)
+    if stages is None:
+        return False
+    cmd_before = _last_command_slice(before)
+    if cmd_before is None:
+        return False
+    if not _is_inert_simple_command(f"{cmd_before} {stages[0]}"):
+        return False
+    return all(_is_inert_simple_command(stage) for stage in stages[1:])
+
+
+def _strip_inert_unquoted_heredocs(cmd: str) -> str | None:
+    """Снять тела необолочечных unquoted heredoc-ов (`cat <<EOF\\nit's\\nEOF`),
+    если в теле нет подстановок `$()` / `` ` `` и строка открытия не кормит оболочку.
+    Иначе одиночный апостроф в теле (`it's`) ложно трактовался бы как незакрытая кавычка.
+    """
+    from hook_command_text import _HEREDOC_WORD
+
+    lines = cmd.split("\n")
+    out: list[str] = []
+    quote = ""
+    cont_prefix = ""
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        n = len(line)
+        openers = []
+        hash_seen = False
+        comment_pos = n
+        at_word_start = True
+        line_continued = False
+        j = 0
+        while j < n:
+            c = line[j]
+            if quote == "'":
+                if c == "'":
+                    quote = ""
+                j += 1
+            elif quote == '"':
+                if c == "`":
+                    return cmd
+                if line.startswith("$(", j):
+                    ext = _extract_dollar_subst(line, j)
+                    if ext is None:
+                        return cmd
+                    j = ext[1]
+                    continue
+                if c == '"':
+                    quote = ""
+                j += 2 if c == "\\" else 1
+            elif c == "\\":
+                if j == n - 1:
+                    if openers:
+                        return cmd
+                    cont_prefix += line[:-1]
+                    line_continued = True
+                    break
+                at_word_start = False
+                j += 2
+            elif line.startswith("$'", j):
+                return cmd
+            elif c in "'\"":
+                at_word_start = False
+                quote = c
+                j += 1
+            elif c == "#":
+                if at_word_start:
+                    comment_pos = j
+                    break
+                hash_seen = True
+                at_word_start = False
+                j += 1
+            elif line.startswith("<<<", j):
+                at_word_start = True
+                j += 3
+            elif line.startswith("<<", j):
+                k = j + 2
+                dash = line.startswith("-", k)
+                k += dash
+                while k < n and line[k] in " \t":
+                    k += 1
+                m = _HEREDOC_WORD.match(line, k)
+                delim = re.sub(r"['\"\\]", "", m.group(0)) if m else ""
+                if not delim:
+                    return cmd
+                openers.append((j, m.end(), delim, not hash_seen, dash, delim != m.group(0)))
+                at_word_start = False
+                j = m.end()
+            else:
+                at_word_start = c in " \t;&|()<>"
+                j += 1
+        out.append(line)
+        i += 1
+        if line_continued:
+            continue
+        if openers and quote:
+            return cmd
+        for start, end, delim, candidate, dash, is_quoted in openers:
+            body = i
+            while i < len(lines) and (lines[i].lstrip("\t") if dash else lines[i]) != delim:
+                if lines[i].strip() == delim:
+                    return cmd
+                i += 1
+            if i == len(lines):
+                return None
+            body_text = "\n".join(lines[body:i])
+            head = cont_prefix + line[:start]
+            tail = line[end:comment_pos]
+            eff_tail = tail
+            next_idx = i + 1
+            while True:
+                st = _split_after_pipe_stages(eff_tail, allow_trailing_empty=True)
+                if st is None or len(st) <= 1 or st[-1].strip():
+                    break
+                while next_idx < len(lines) and (not lines[next_idx].strip() or lines[next_idx].lstrip().startswith("#")):
+                    next_idx += 1
+                if next_idx >= len(lines):
+                    break
+                eff_tail = f"{'|'.join(st[:-1])} | {lines[next_idx]}"
+                next_idx += 1
+            base_inert = (
+                candidate
+                and len(openers) == 1
+                and _opener_is_known_inert_consumer(head, eff_tail)
+            )
+            if is_quoted:
+                inert = base_inert
+            else:
+                dequoted_body = re.sub(r"['\"\\]", "", body_text)
+                body_benign = (
+                    "$(" not in body_text
+                    and "`" not in body_text
+                    and "$'" not in body_text
+                    and not _UNQUOTED_HEREDOC_RISK_RE.search(body_text)
+                    and not _UNQUOTED_HEREDOC_RISK_RE.search(dequoted_body)
+                )
+                inert = base_inert and body_benign
+            if not inert:
+                out.extend(lines[body:i])
+            out.append(lines[i])
+            i += 1
+        cont_prefix = ""
+    if quote:
+        return cmd
+    return "\n".join(out)
+
+
+def spawns_external_agent(command: str, *, depth: int = 0) -> bool:
+    """True, если в ЛЮБОМ сегменте команды есть прямой запуск агента или Orca-воркера.
+
+    Fail-closed: ошибка разбора (незакрытая кавычка/подстановка) или исчерпание
+    лимита вложенности трактуются как отказ (True).
+    """
+    cleaned = _strip_inert_unquoted_heredocs(command)
+    if cleaned is None:
+        return True
+    parsed = _tokenize_shell(cleaned)
+    if parsed is None:
+        return True
+    segments, substitutions = parsed
+    if substitutions:
+        if depth >= 3:
+            return True
+        for inner in substitutions:
+            if spawns_external_agent(inner, depth=depth + 1):
+                return True
+    prev_words: list[str] | None = None
+    for words, is_piped in segments:
+        if _orca_segment_is_forbidden(
+            words, depth, piped_from=prev_words if is_piped else None
+        ):
+            return True
+        prev_words = words
+    return False
+
+
 def main() -> None:
     from tool_payload import _tool_name, normalize
 
@@ -446,6 +2072,9 @@ def main() -> None:
     if rewrites_policy(normalized.command) or (
             not is_pure_read_only(normalized.command) and policy_write(text)):
         deny(POLICY_FIX, payload)
+
+    if spawns_external_agent(normalized.command):
+        deny(STRAY_AGENT_FIX, payload)
 
     allow(payload)
 

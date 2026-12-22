@@ -74,8 +74,8 @@ MAIN_DENIED_SED_FLAGS = [
     "sed -E -i 's/a/b/' " + P,
 ]
 
-# Запуски агентов: main отказывал, по решению владельца 26.10.2026 проходят.
-AGENT_LAUNCH_EXCEPTIONS = [
+# Запуски агентов: запрет восстановлен решением владельца 21.12.2026 (#1094) — отказ (rc=2).
+AGENT_LAUNCH_DENIED = [
     "codex exec -s read-only 'привет'",
     "claude -p 'привет'",
     "opencode -p \"ответь ok\"",
@@ -93,9 +93,9 @@ def test_everything_main_denied_about_policy_and_terminal_is_still_denied(comman
     assert rc(command) == 2
 
 
-@pytest.mark.parametrize("command", AGENT_LAUNCH_EXCEPTIONS)
-def test_agent_launches_are_the_only_allowed_difference(command: str) -> None:
-    assert rc(command) == 0
+@pytest.mark.parametrize("command", AGENT_LAUNCH_DENIED)
+def test_agent_launches_are_denied_again_under_2026_12_21_policy(command: str) -> None:
+    assert rc(command) == 2
 
 
 @pytest.mark.parametrize(

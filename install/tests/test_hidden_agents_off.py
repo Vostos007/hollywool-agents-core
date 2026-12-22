@@ -28,13 +28,13 @@ LAUNCHES = [
 
 
 @pytest.mark.parametrize("command", LAUNCHES)
-def test_agent_launch_without_lane_passes(command: str) -> None:
+def test_agent_launch_without_canonical_route_is_blocked(command: str) -> None:
     payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
     done = subprocess.run(
         [sys.executable, str(HOOK)], input=payload, capture_output=True, text=True
     )
-    assert done.returncode == 0, done.stderr[-400:]
-    assert "ЗАПРЕЩЕНО" not in done.stderr
+    assert done.returncode == 2, done.stderr[-400:]
+    assert "ЗАПРЕЩЕНО" in done.stderr
 
 
 # Имя собрано из кусков: живой сторож читает и сам файл при правке через Bash.
@@ -64,7 +64,7 @@ def test_malformed_payload_is_denied(raw: str) -> None:
 
 def test_list_command_passes_through_remaining_checks() -> None:
     launch = json.dumps({"tool_name": "exec_command", "tool_input": {"cmd": ["codex", "exec", "hi"]}})
-    assert _run(launch).returncode == 0
+    assert _run(launch).returncode == 2
     write = json.dumps(
         {"tool_name": "exec_command",
          "tool_input": {"cmd": ["rm", "-f", "/x/.agent/artifacts/GUARD_POLICY.json"]}}
@@ -86,9 +86,9 @@ def test_list_shell_inner_command_is_checked(words, marker) -> None:
     assert done.returncode == 2 and marker in done.stderr, done.stderr[-300:]
 
 
-def test_list_shell_agent_launch_still_passes() -> None:
+def test_list_shell_agent_launch_is_blocked() -> None:
     raw = json.dumps({"tool_name": "exec_command", "tool_input": {"cmd": ["bash", "-lc", "codex exec hi"]}})
-    assert _run(raw).returncode == 0
+    assert _run(raw).returncode == 2
 
 
 RM = "rm -f .agent/artifacts/GUARD_POLICY.json"
@@ -122,11 +122,21 @@ def test_nested_shell_in_string_is_checked(command: str) -> None:
     [
         'bash -lc "codex exec hi"',
         "sh -c 'sh -c \"claude -p hi\"'",
+    ],
+)
+def test_nested_shell_agent_launches_are_blocked(command: str) -> None:
+    raw = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
+    assert _run(raw).returncode == 2
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
         "cat <<EOF\nit's fine\nEOF",
         "bash script.sh",
     ],
 )
-def test_nested_shell_launches_and_plain_commands_pass(command: str) -> None:
+def test_plain_commands_and_heredoc_pass(command: str) -> None:
     raw = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
     assert _run(raw).returncode == 0
 
@@ -177,11 +187,22 @@ def test_option_and_shell_variants_in_string_are_checked(words) -> None:
         ["bash", "-c", "-o", "posix", "codex exec hi"],
         ["busybox", "sh", "-c", "claude -p hi"],
         ["env", "-S", "codex exec hi"],
+    ],
+    ids=lambda w: " ".join(w),
+)
+def test_shell_variant_agent_launches_are_blocked(words) -> None:
+    raw = json.dumps({"tool_name": "exec_command", "tool_input": {"cmd": words}})
+    assert _run(raw).returncode == 2
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
         ["fish", "-c", "echo ok"],
     ],
     ids=lambda w: " ".join(w),
 )
-def test_variants_with_agent_launch_or_harmless_command_pass(words) -> None:
+def test_variants_with_harmless_command_pass(words) -> None:
     raw = json.dumps({"tool_name": "exec_command", "tool_input": {"cmd": words}})
     assert _run(raw).returncode == 0
 
@@ -260,18 +281,31 @@ def test_raw_text_safety_layer_denies_policy_writers(command: str) -> None:
 @pytest.mark.parametrize(
     "command",
     [
-        "cat .agent/artifacts/GUARD_POLICY.json",
-        "sha256sum .agent/artifacts/GUARD_POLICY.sha256",
-        "rg -n policy .agent/artifacts/GUARD_POLICY.json",
         "codex exec hi",
         "sudo -u root bash -c 'codex exec hi'",
         "fish --command 'claude -p hi'",
-        "bash -lc \"# it's fine\necho ok\"",
         "bash -c 'echo \"unterminated'",
     ],
     ids=lambda c: c[:50],
 )
-def test_reads_launches_and_unparsable_harmless_text_pass(command: str) -> None:
+def test_agent_launches_and_unterminated_shell_are_blocked(command: str) -> None:
+    for payload in _both(command, None):
+        if payload["tool_name"] == "exec_command":
+            continue
+        assert _run(json.dumps(payload)).returncode == 2, payload
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat .agent/artifacts/GUARD_POLICY.json",
+        "sha256sum .agent/artifacts/GUARD_POLICY.sha256",
+        "rg -n policy .agent/artifacts/GUARD_POLICY.json",
+        "bash -lc \"# it's fine\necho ok\"",
+    ],
+    ids=lambda c: c[:50],
+)
+def test_reads_and_harmless_shell_pass(command: str) -> None:
     for payload in _both(command, None):
         if payload["tool_name"] == "exec_command":
             continue  # shlex.split не принимает битые кавычки; строковая форма ниже
