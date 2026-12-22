@@ -1819,3 +1819,685 @@ def test_comment_inside_grouped_use_and_uppercase_keywords(repo):
     assert code == 1, err
     assert checks(rep)["depends"][0]["private"] == ["src/hidden/C.php"]
 
+
+# ---- dependencies through path variables and __DIR__ (Shopware misses on PR #900) ----
+
+def test_python_path_variable_reaches_a_private_file(repo):
+    """Module-level ROOT/HARNESS pair glued to a literal reaches the private file."""
+    repo.private_rules.append("tests/")
+    repo.write("tests/shopware/pdp_v2_render/hw_twig.php", "<?php // stub\n")
+    repo.write("src/gen.py", "\n".join([
+        "from pathlib import Path",
+        "ROOT = Path(__file__).resolve().parents[1]",
+        "HARNESS = ROOT / 'tests/shopware/pdp_v2_render'",
+        "print(f\"require {str(HARNESS / 'hw_twig.php')!r};\")",
+    ]) + "\n")
+    repo.approve("src/gen.py")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 1, err
+    assert {f["path"]: f["private"] for f in checks(rep)["depends"]}[
+        "src/gen.py"] == ["tests/shopware/pdp_v2_render/hw_twig.php"]
+
+
+@pytest.mark.parametrize("lines", [
+    ["ROOT = Path(__file__).resolve().parents[1]", "PLUGINS = ROOT / 'src' / 'hidden'",
+     "print(str(PLUGINS / 'conf.py'))"],
+    ["BASE = os.path.dirname(__file__)", "print(os.path.join(BASE, 'hidden', 'conf.py'))"],
+])
+def test_python_chained_variable_and_os_path_join_reach_a_private_file(repo, lines):
+    repo.write("src/gen.py", "\n".join(["from pathlib import Path", "import os.path", *lines]) + "\n")
+    repo.approve("src/gen.py")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 1, err
+    assert {f["path"]: f["private"] for f in checks(rep)["depends"]}[
+        "src/gen.py"] == ["src/hidden/conf.py"]
+
+
+@pytest.mark.parametrize("statement", [
+    "require_once __DIR__ . '/autoload_twig.php';",
+    "require_once __DIR__ . '/../parts/autoload_twig.php';",
+    "include dirname(__DIR__) . '/parts/autoload_twig.php';",
+    "require_once dirname(__FILE__) . '/autoload_twig.php';",
+    "include_once dirname(__DIR__, 2) . '/a/parts/autoload_twig.php';",
+    "require 'autoload_twig.php';",
+    "require_once('autoload_twig.php');",
+], ids=["dir", "dir-parent", "dirname-dir", "dirname-file", "dirname-levels", "bare", "bare-call"])
+def test_php_dir_relative_require_depends(repo, statement):
+    repo.write(".github/repo-split.conf", CONF + "EXCLUDE=src/a/parts/autoload_twig.php\n")
+    repo.private_rules.append("src/a/parts/autoload_twig.php")
+    repo.write("src/a/parts/autoload_twig.php", "<?php // stub\n")
+    repo.write("src/a/parts/page.php", "<?php\n" + statement + "\n")
+    repo.approve("src/a/parts/page.php")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 1, err
+    assert {f["path"]: f["private"] for f in checks(rep)["depends"]}[
+        "src/a/parts/page.php"] == ["src/a/parts/autoload_twig.php"]
+
+
+def test_php_dirname_chain_and_parent_dir_require_depend(repo):
+    """dirname(__DIR__, 3) and __DIR__ . '/../...' reach a private file outside the own tree."""
+    repo.write(".github/repo-split.conf",
+               CONF + "EXCLUDE=src/shopware/custom\nEXCLUDE=src/wave4_render/product_definition_stub.php\n")
+    repo.private_rules += ["src/shopware/custom/plugins/X/config.xml", "src/wave4_render/product_definition_stub.php"]
+    repo.write("src/shopware/custom/plugins/X/config.xml", "<config/>\n")
+    repo.write("src/wave4_render/product_definition_stub.php", "<?php // stub\n")
+    repo.write("src/a/b/c/page.php",
+               "<?php\nrequire_once dirname(__DIR__, 3) . '/shopware/custom/plugins/X/config.xml';\n")
+    repo.approve("src/a/b/c/page.php")
+    repo.write("src/pdp/page.php",
+               "<?php\nrequire_once __DIR__ . '/../wave4_render/product_definition_stub.php';\n")
+    repo.approve("src/pdp/page.php")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 1, err
+    assert {f["path"]: f["private"] for f in checks(rep)["depends"]} == {
+        "src/a/b/c/page.php": ["src/shopware/custom/plugins/X/config.xml"],
+        "src/pdp/page.php": ["src/wave4_render/product_definition_stub.php"],
+    }
+
+
+def test_open_unknown_and_out_of_root_targets_do_not_depend(repo):
+    repo.write("src/parts/open_helper.php", "<?php\n")
+    repo.approve("src/parts/open_helper.php")
+    repo.private_rules.append("outside.php")
+    repo.write("outside.php", "<?php\n")
+    repo.write("src/gen.py", "print(UNKNOWN / 'hidden' / 'conf.py')\n")  # UNKNOWN is no path: no guess
+    repo.approve("src/gen.py")
+    repo.write("src/parts/page.php", "<?php\n" + "\n".join([
+        "require_once __DIR__ . '/open_helper.php';",
+        "require_once $dynamic . '/autoload_twig.php';",
+        "require_once sprintf('%s/x.php', __DIR__);",
+        "require_once __DIR__ . '/../../../../outside.php';",
+    ]) + "\n")
+    repo.approve("src/parts/page.php")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 0, (err, rep)
+    assert "depends" not in checks(rep)
+
+
+def _paths_mod():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("audit_paths_mod", AUDIT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_py_path_refs_resolves_variables_and_skips_unknowns():
+    mod = _paths_mod()
+    files = {"tests/shopware/pdp_v2_render/hw_twig.php", "src/hidden/conf.py", "src/other.py"}
+    text = "\n".join([
+        "from pathlib import Path",
+        "import os.path",
+        "ROOT = Path(__file__).resolve().parents[1]",
+        "HARNESS = ROOT / 'tests/shopware/pdp_v2_render'",
+        "BASE = os.path.dirname(__file__)",
+        "print(str(HARNESS / 'hw_twig.php'))",
+        "print(os.path.join(BASE, 'hidden', 'conf.py'))",
+        "print(str(HIDE / 'hw_twig.php'))",  # never assigned at module level
+        "ROOT = UNKNOWN / 'other'",  # an unknown value adds nothing, the known one stays
+        "print(str(ROOT / 'src' / 'other.py'))",
+        "print(str(UNKNOWN / 'src' / 'hidden' / 'hw_twig.php'))",
+    ])
+    assert mod.py_path_refs(text, "src/gen.py", files) == {
+        "tests/shopware/pdp_v2_render/hw_twig.php", "src/hidden/conf.py", "src/other.py"}
+
+
+@pytest.mark.parametrize("code, want", [
+    ("require_once __DIR__ . '/twig.php';", "src/parts/twig.php"),
+    ("require dirname(__FILE__) . '/twig.php';", "src/parts/twig.php"),
+    ("include_once dirname(__DIR__) . '/twig.php';", "src/twig.php"),
+    ("require_once('twig.php');", "src/parts/twig.php"),
+    ("require __DIR__.'/../parts/twig.php';", "src/parts/twig.php"),
+    ("include __DIR__ . '/twig.php' ?>\n<b>", "src/parts/twig.php"),
+    ("$c = f(require __DIR__ . '/twig.php', 1);", "src/parts/twig.php"),
+    ("return (require __DIR__ . '/twig.php')['key'];", "src/parts/twig.php"),
+    ("if (!include 'twig.php') { die; }", "src/parts/twig.php"),
+    ("$c = (include 'twig.php') ?: [];", "src/parts/twig.php"),
+    ("$html = (include __DIR__ . '/twig.php') . $body;", "src/parts/twig.php"),
+    ("$html = (include('twig.php')) . $body;", "src/parts/twig.php"),
+    ("require \\dirname(__DIR__) . '/twig.php';", "src/twig.php"),
+    ("require dirname(dirname(__FILE__)) . DIRECTORY_SEPARATOR . 'twig.php';", "src/twig.php"),
+    ("require realpath(__DIR__ . '/../twig.php');", "src/twig.php"),
+    ("require (__DIR__ . '/') . 'twig.php';", "src/parts/twig.php"),
+    ("require '../' . 'twig.php';", "src/twig.php"),
+    ("if ($show):include __DIR__ . '/twig.php'; endif;", "src/parts/twig.php"),
+    ("$c = ['a'=>include 'twig.php'];", "src/parts/twig.php"),
+    ("Loader::include('twig.php');", None),
+    ("echo \"require __DIR__ . '/twig.php';\";", None),
+    ("$x->include('twig.php'); $require = 'twig.php';", None),
+    ("require dirname(__DIR__, 0) . '/twig.php';", None),
+    ("require " + "(" * 5000 + "'twig.php'" + ")" * 5000 + ";", None),
+    ("// require_once __DIR__ . '/twig.php';", None),
+    ("require_once $dynamic . '/twig.php';", None),
+    ("require __DIR__ . '/twig.php' . $suffix;", None),
+    ("require ('twig.php') . $suffix;", None),
+    ("require_once sprintf('%s/twig.php', __DIR__);", None),
+    ("require_once __DIR__ . '/../../../outside.php';", None),
+    ('require_once __DIR__ . "/interpolated_$v/twig.php";', None),
+])
+def test_php_require_refs_resolves_dir_and_literals(code, want):
+    files = {"src/parts/twig.php", "src/twig.php", "outside.php"}
+    refs = _paths_mod().php_require_refs(f"<?php\n{code}\n", "src/parts/page.php", files)
+    assert refs == ({want} if want else set())
+
+
+@pytest.mark.parametrize("code", [
+    "p = Path(__file__).parent\np /= 'hidden'\np /= 'conf.json'\np.read_text()",
+    "a = b = Path(__file__).parent / 'hidden'\nopen(b / 'conf.json')",
+    "if (p := Path(__file__).parent / 'hidden').is_dir():\n    open(p / 'conf.json')",
+    "p: Path = Path(__file__).parent / 'hidden'\nopen(p / 'conf.json')",
+    "open((base := Path(__file__).parent) / 'hidden' / 'conf.json')",
+    "base = Path('settings.ini').parent\nopen(f'{base}/src/hidden/conf.json')",
+    "open((Path(__file__).parent / 'hidden' / '..').absolute().parent / 'conf.json')",
+    "import pathlib\nopen(pathlib.Path(__file__).parent / 'hidden/conf.json')",
+    "open(Path(__file__).with_name('hidden') / 'conf.json')",
+    "open(str(Path(__file__).parent) + '/hidden/' + 'conf.json')",
+    "d = Path(__file__).absolute().parent\nopen(f'{d}/hidden/{\"conf\"}.json')",
+    "from os.path import dirname, join\nopen(join(dirname(__file__), 'hidden', 'conf.json'))",
+    "from os import path\nopen(path.join(path.dirname(__file__), 'hidden', 'conf.json'))",
+    "d = Path('/srv') if x else Path(__file__).parent\nopen(d / 'hidden' / 'conf.json')",
+])
+def test_every_way_to_assign_a_path_is_followed(code):
+    text = f"from pathlib import Path\n{code}\n"
+    assert _paths_mod().py_path_refs(text, "src/run.py", {"src/hidden/conf.json"}) == {"src/hidden/conf.json"}
+
+
+def test_php_dot_path_is_taken_from_both_usual_working_directories():
+    """`./x` и `../x` PHP берёт от рабочей папки: у веб-сервера это папка скрипта, у команды — корень репо."""
+    refs = _paths_mod().php_require_refs
+    files = {"src/config.php", "config.php", "src/bin/config.php"}
+    assert refs("<?php require realpath('./') . '/config.php';", "src/bin/run.php", files) == {
+        "src/bin/config.php", "config.php"}
+    assert refs("<?php require './config.php';", "src/bin/run.php", files) == {"src/bin/config.php", "config.php"}
+    assert refs("<?php require '../config.php';", "src/bin/run.php", files) == {"src/config.php"}
+    # a bare name is looked up in include_path: "." (the working directory), then the script's folder
+    assert refs("<?php require 'config.php';", "src/bin/run.php", files) == {"src/bin/config.php", "config.php"}
+    assert refs("<?php require 'src' . DIRECTORY_SEPARATOR . 'config.php';", "src/bin/run.php", files) == {
+        "src/config.php"}
+    # realpath() is absolute before anything around it is applied
+    assert refs("<?php require dirname(realpath('.')) . '/config.php';", "src/bin/run.php", files) == {"src/config.php"}
+    assert refs("<?php require dirname(realpath('../..')) . '/config.php';", "src/bin/run.php", files) == set()
+
+
+@pytest.mark.parametrize("code, value", [  # the values PHP 8 itself gives
+    ("dirname('.')", "."), ("dirname('..')", "."), ("dirname('./')", "."), ("dirname('a', 3)", "."),
+    ("dirname('')", ""), ("dirname('/')", "/"), ("dirname('//')", "/"), ("dirname('/a')", "/"),
+    ("dirname('../lib/')", ".."), ("dirname('a//b')", "a"), ("dirname('//a')", "/"),
+])
+def test_php_dirname_of_a_relative_path_is_the_one_php_gives(code, value):
+    mod = _paths_mod()
+    assert mod._php_path(code, 0, "/r/src/run.php", "/r/src", 0)[0] == value
+
+
+def test_php_path_with_a_doubled_leading_slash_is_the_same_file():
+    refs = _paths_mod().php_require_refs
+    assert refs("<?php require '/' . __DIR__ . '/config.php';", "src/run.php", {"src/config.php"}) == {"src/config.php"}
+
+
+@pytest.mark.parametrize("page", [
+    "<td>#<?php require __DIR__ . '/x.php'; ?></td>",
+    "<p>it's // <?= 1 ?> /* <?php require __DIR__ . '/x.php' ?></p>",
+    "<?php // note ?> <b>\"</b> <?php require __DIR__ . '/x.php';",
+    "<?php $a = '?>'; # end\nrequire __DIR__ . '/x.php';",
+    "<?xml version='1.0'?>\n#<? require __DIR__ . '/x.php' ?>",
+    "<?php $t = <<<'EOT'\n?> # '\nEOT;\nrequire __DIR__ . '/x.php';",
+])
+def test_html_around_php_is_not_code(page):
+    assert _paths_mod().php_require_refs(page, "src/page.php", {"src/x.php"}) == {"src/x.php"}
+
+
+@pytest.mark.parametrize("page", [
+    "<?php $a = 1; ?> require __DIR__ . '/x.php';", "<?php // require __DIR__ . '/x.php';\n",
+    "<?php /* ?> <?php require __DIR__ . '/x.php'; */",
+])
+def test_text_that_php_does_not_run_is_not_a_require(page):
+    assert _paths_mod().php_require_refs(page, "src/page.php", {"src/x.php"}) == set()
+
+
+def test_php_lexer_time_is_linear_on_many_tags():
+    for part in ("<b>#<?php a(); ?>", "?>", "<?php //", "?> <"):
+        ratio = _growth(lambda t: _paths_mod().php_code(t, keep_strings=True), lambda n: "<?php " + part * n, 2_000)
+        assert ratio < 24, (part, ratio)
+
+
+def _growth(fn, make, n: int) -> float:
+    """How many times longer fn takes on an 8x larger input (best of three runs each).
+    A ratio, not a wall-clock budget: a busy CI runner slows both sizes alike, so the
+    check does not depend on machine speed. Linear work gives about 8, quadratic about 64."""
+    import time
+
+    def best(text):
+        runs = []
+        for _ in range(3):
+            start = time.perf_counter()
+            fn(text)
+            runs.append(time.perf_counter() - start)
+        return min(runs)
+    small, large = make(n), make(8 * n)
+    best(small)  # warm-up
+    return best(large) / max(best(small), 1e-6)
+
+
+def test_path_variable_search_is_bounded_on_long_chains():
+    mod = _paths_mod()
+    py = lambda k: "ROOT = Path(__file__).resolve().parents[1]\n" + "x = ROOT / 'a'\n" * k
+    php = lambda k: "<?php\n" + "require_once __DIR__ . '/a.php';\n" * k
+    assert mod.py_path_refs(py(16_000), "src/gen.py", set()) == set()
+    assert mod.php_require_refs(php(16_000), "src/gen.php", set()) == set()
+    py_ratio = _growth(lambda t: mod.py_path_refs(t, "src/gen.py", set()), py, 2_000)
+    php_ratio = _growth(lambda t: mod.php_require_refs(t, "src/gen.php", set()), php, 2_000)
+    assert py_ratio < 24, f"py_path_refs: 8x input took {py_ratio:.1f}x time, expected < 24 (linear ~8)"
+    assert php_ratio < 24, f"php_require_refs: 8x input took {php_ratio:.1f}x time, expected < 24 (linear ~8)"
+
+
+def test_a_name_glued_to_a_path_variable_is_followed():
+    text = "import os\np = os.path.join(os.path.dirname(__file__), 'config')\np += '.json'\nopen(p)\n"
+    assert _paths_mod().py_path_refs(text, "src/run.py", {"src/config.json"}) == {"src/config.json"}
+
+
+def test_a_suffix_added_to_a_name_does_not_crowd_out_the_real_paths():
+    head = "from pathlib import Path\nbase = Path(__file__).parent / ('prod' if prod else 'dev')\nname = 'config.json'\n"
+    files = {f"src/{d}/config.json{s}" for d in ("prod", "dev") for s in ("", ".bak", ".old", ".bak.old", ".bak.bak")}
+    refs = _paths_mod().py_path_refs
+    once = {f"src/{d}/config.json{s}" for d in ("prod", "dev") for s in ("", ".bak")}
+    assert refs(head + "if backup:\n    name += '.bak'\nopen(base / name)\n", "src/run.py", files) == once
+    # two of them, in the order written, also when the value comes from a variable assigned below
+    two = "if backup:\n    name += '.bak'\nif old:\n    name = name + '.old'\nopen(base / name)\n"
+    late = head.replace("'config.json'", "default") + two + "default = 'config.json'\n"
+    for text in (head + two, late):
+        assert refs(text, "src/run.py", files) == files - {f"src/{d}/config.json.bak.bak" for d in ("prod", "dev")}
+    many = "".join(f"if a{i}:\n    name += '.x{i}'\n" for i in range(9))
+    assert refs(head + many + "open(base / name)\n", "src/run.py", files) >= {
+        "src/prod/config.json", "src/dev/config.json"}
+
+
+@pytest.mark.parametrize("default", [
+    "base = None\nbase = base or Path(__file__).parent", "base = base or Path(__file__).parent",
+    "base = None\nbase = Path(__file__).parent if base is None else base",
+    "def f(base=None):\n    base = base or Path(__file__).parent",
+])
+def test_a_default_for_an_unknown_variable_is_followed(default):
+    text = f"from pathlib import Path\n{default}\nopen(base / 'hidden' / 'conf.json')\n"
+    assert _paths_mod().py_path_refs(text, "src/run.py", {"src/hidden/conf.json"}) == {"src/hidden/conf.json"}
+
+
+def test_many_additions_to_one_unknown_variable_take_linear_time():
+    mod = _paths_mod()
+    ratio = _growth(lambda t: mod.py_path_refs(t, "src/run.py", set()), lambda k: "x = ''\n" + "x += extra\n" * k, 2_000)
+    assert ratio < 24, f"8x input took {ratio:.1f}x time, expected < 24 (linear ~8)"
+
+
+def test_a_page_without_php_tags_has_no_php_code():
+    page = "<pre>require __DIR__ . '/x.php';</pre>"
+    assert _paths_mod().php_require_refs(page, "src/page.php", {"src/x.php"}) == set()
+
+
+def test_an_empty_path_is_the_dot_pathlib_gives():
+    text = "from pathlib import Path\nb = Path('')\nf = 'cfg'\nopen(f'{b}/{f}/private.json')\n"
+    assert _paths_mod().py_path_refs(text, "src/run.py", {"cfg/private.json"}) == {"cfg/private.json"}
+
+
+@pytest.mark.parametrize("backwards", [False, True])
+def test_path_variable_values_travel_a_long_chain_in_linear_time(backwards):
+    """x0 = x1, x1 = x2 ... with the known value at the end, in both orders."""
+    mod = _paths_mod()
+
+    def chain(k):
+        lines = [f"x{i} = x{i + 1}" for i in range(k)] + [f"x{k} = Path(__file__).parent"]
+        return "\n".join(lines[::-1] if backwards else lines) + "\nopen(x0 / 'priv.json')\n"
+    assert mod.py_path_refs(chain(2_000), "t/gen.py", {"t/priv.json"}) == {"t/priv.json"}
+    ratio = _growth(lambda t: mod.py_path_refs(t, "t/gen.py", set()), chain, 1_000)
+    assert ratio < 24, f"8x longer chain took {ratio:.1f}x time, expected < 24 (linear ~8)"
+
+
+def test_growth_check_flags_quadratic_work():
+    """Negative control for _growth: quadratic work must exceed the bound the test above uses."""
+    def quadratic(text):
+        lines = text.splitlines()
+        return sum(1 for i in range(len(lines)) for _ in range(i))
+    assert _growth(quadratic, lambda k: "a\n" * k, 500) > 24
+
+
+# ---- path variables, round 2 (PR #928 review): reassignment, functions, joinpath,
+# os.path wrappers, broken files, dirname levels, parents above the root ----
+
+def _sample_files():
+    return {"t/x/priv.php", "t/priv.json", "cfg/p.yaml"}
+
+
+def test_reassigned_path_variable_follows_the_new_value():
+    """Переприсваивание R = R / 'x' внутри составной инструкции не теряется (на уровне модуля
+    оно и раньше шло). parents[1] от t/deep/test_a.py — это каталог t/; от t/test_a.py был бы
+    корень репо (семантика pathlib, её и держим)."""
+    mod = _paths_mod()
+    text = "\n".join([
+        "from pathlib import Path",
+        "import os",
+        "R = Path(__file__).resolve().parents[1]",
+        "if os.environ.get('HW_SPLIT'):",
+        "    R = R / 'x'",
+        "print(open(R / 'priv.php'))",
+    ]) + "\n"
+    assert mod.py_path_refs(text, "t/deep/test_a.py", _sample_files()) == {"t/x/priv.php"}
+    flat = "\n".join([  # control: the same reassignment at module level was already followed
+        "from pathlib import Path",
+        "R = Path(__file__).resolve().parents[1]",
+        "R = R / 'x'",
+        "print(open(R / 'priv.php'))",
+    ]) + "\n"
+    assert mod.py_path_refs(flat, "t/deep/test_a.py", _sample_files()) == {"t/x/priv.php"}
+
+
+def test_a_variable_stands_for_every_value_assigned_to_it():
+    """Порядок присваиваний не угадывается: какое значение увидит использование, зависит от запуска.
+    Потерянная зависимость хуже лишней, которую разберёт человек."""
+    mod = _paths_mod()
+    head = "from pathlib import Path\nR = Path(__file__).parent\n"
+    use = "(R / 'x' / 'priv.php').read_text()\n"
+    for later in ("R = None\n", "R = Path('other')\n"):
+        assert mod.py_path_refs(head + use + later, "t/test_a.py", _sample_files()) == {"t/x/priv.php"}, later
+    # a function defined between two assignments runs after both
+    text = head + "def f():\n    return open(R / 'priv.php')\nR = R / 'x'\nf()\n"
+    assert mod.py_path_refs(text, "t/test_a.py", _sample_files()) == {"t/x/priv.php"}
+
+
+@pytest.mark.parametrize("root", [
+    "os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))",
+    "(Path(__file__).parent / '..').resolve()",
+])
+def test_repo_root_reached_through_dots(root):
+    mod = _paths_mod()
+    text = f"import os\nfrom pathlib import Path\nR = {root}\nopen(os.path.join(R, 'cfg', 'p.yaml'))\n"
+    assert mod.py_path_refs(text, "t/test.py", _sample_files()) == {"cfg/p.yaml"}
+
+
+@pytest.mark.parametrize("expr, want", [
+    ("os.path.join(os.path.dirname(__file__), '', 'priv.json')", "t/priv.json"),
+    ("Path(__file__).parent / '' / 'priv.json'", "t/priv.json"),
+    ("(Path(__file__).parent / 'x/').parents[2] / 't' / 'priv.json'", None),  # above the root
+    ("(Path(__file__).parent / 'x/').parents[0] / 't' / 'priv.json'", "t/t/priv.json"),
+    ("Path(__file__).parent.joinpath('x//').parent / 'priv.json'", "t/priv.json"),
+    ("(Path(__file__).parent / './x/.').parent / 'priv.json'", "t/priv.json"),
+    ("os.path.join(os.path.dirname(os.path.join(os.path.dirname(__file__), 'x/')), 'priv.json')", "t/x/priv.json"),
+])
+def test_slashes_and_empty_parts_follow_python(expr, want):
+    """Пустая часть не теряет путь; pathlib убирает завершающий слеш, os.path.dirname — нет (ревью #928)."""
+    private = {"t/priv.json", "t/t/priv.json", "t/x/priv.json", "priv.json"}
+    refs = _paths_mod().py_path_refs(f"open({expr})\n", "t/main.py", private)
+    assert refs - {"priv.json"} == ({want} if want else set())
+
+
+@pytest.mark.parametrize("root, want", [
+    ('Path("..").resolve().parent', set()), ('Path("..").resolve()', set()),  # above the repo
+    ("Path().resolve()", {"cfg/secret.json"}), ("Path()", {"cfg/secret.json"}),
+    ("Path.cwd()", set()),  # a test may have moved to a temporary directory
+    ('Path("t").resolve().parent', {"cfg/secret.json"}), ('Path(os.path.abspath(""))', {"cfg/secret.json"}),
+])
+def test_a_relative_path_is_resolved_from_the_repo_root(root, want):
+    text = f"import os\nfrom pathlib import Path\nROOT = {root}\nopen(ROOT / 'cfg' / 'secret.json')\n"
+    assert _paths_mod().py_path_refs(text, "t/a.py", {"cfg/secret.json"}) == want
+
+
+@pytest.mark.parametrize("root", [
+    "os.path.normpath('.')", "os.path.normpath('')", "Path(__file__).resolve(strict=True).parents[1]",
+    "Path(__file__).resolve(True).parents[1]", "Path(os.path.realpath(__file__, strict=True)).parents[1]",
+])
+def test_common_spellings_of_the_repo_root(root):
+    text = f"import os\nfrom pathlib import Path\nROOT = {root}\nopen(os.path.join(ROOT, 'cfg', 'p.json'))\n"
+    assert _paths_mod().py_path_refs(text, "src/main.py", {"cfg/p.json"}) == {"cfg/p.json"}
+
+
+def test_dirname_of_a_bare_name_is_an_empty_part():
+    text = ("import os\nname = 'conf.py'\nfolder = os.path.dirname(name)\n"
+            "open(os.path.join(os.path.dirname(__file__), folder, name))\n")
+    assert _paths_mod().py_path_refs(text, "t/a.py", {"t/conf.py"}) == {"t/conf.py"}
+
+
+@pytest.mark.parametrize("n", [3, 40])
+def test_assignments_in_reverse_order_are_all_followed(n):
+    """Значения разрешаются до конца, сколько бы присваиваний ни шло в обратном порядке (ревью #928)."""
+    lines = [f"v{i} = v{i + 1} / 'd{i}'" for i in range(n)] + [f"v{n} = Path(__file__).parent"]
+    want = "t/" + "/".join(f"d{i}" for i in reversed(range(n))) + "/secret.json"
+    text = "from pathlib import Path\n" + "\n".join(lines) + "\nopen(v0 / 'secret.json')\n"
+    assert _paths_mod().py_path_refs(text, "t/test.py", {want}) == {want}
+
+
+@pytest.mark.parametrize("expr, want", [
+    ("dirname(__DIR__) . '//' . 'cfg' . '/secret.php'", {"cfg/secret.php"}),
+    ("dirname(__DIR__) . '_shared' . '/secret.php'", set()),  # PHP glues: a neighbour of the repo
+    ("dirname(__DIR__) . 'cfg/secret.php'", set()),
+    ("__DIR__ . '/../cfg//./secret.php'", {"cfg/secret.php"}),
+    ("dirname(__FILE__, 2) . '/cfg/secret.php'", {"cfg/secret.php"}),
+    ("dirname(__FILE__) . '/x.php'", {"t/x.php"}),
+    ("dirname(__DIR__, 2) . '/cfg/secret.php'", set()),
+    ("'x.php'", {"t/x.php"}),
+])
+def test_php_path_is_glued_the_way_php_does(expr, want):
+    private = {"cfg/secret.php", "_shared/secret.php", "t/x.php"}
+    assert _paths_mod().php_require_refs(f"<?php\nrequire {expr};\n", "t/main.php", private) == want
+
+
+@pytest.mark.parametrize("deep", ["1/" * 600 + "1", "a" + ".b" * 600 + "()", "Path('p')" + " / 'd'" * 600])
+def test_a_deep_expression_hides_nothing_else(deep):
+    text = f"from pathlib import Path\nopen(Path(__file__).parent / 'priv.json')\nx = {deep}\n"
+    assert _paths_mod().py_path_refs(text, "t/main.py", {"t/priv.json"}) == {"t/priv.json"}
+
+
+def test_above_the_root_through_resolve_does_not_invent_a_path():
+    mod = _paths_mod()
+    text = ("from pathlib import Path\nR = (Path(__file__).parent / '..').resolve().parents[0]\n"
+            "open(R / 't' / 'x' / 'priv.php')\n")
+    assert mod.py_path_refs(text, "t/test.py", _sample_files()) == set()
+
+
+def test_unmatched_php_require_is_scanned_in_linear_time():
+    mod = _paths_mod()
+    ratio = _growth(lambda t: mod.php_require_refs(t, "a.php", set()),
+                    lambda n: "<?php\nrequire" + " " * n + "$var;\n", 20_000)
+    assert ratio < 24, ratio
+
+
+def test_function_body_above_the_assignment_gets_the_final_value():
+    mod = _paths_mod()
+    text = ("from pathlib import Path\ndef f():\n    return open(R / 'priv.php')\n"
+            "R = Path(__file__).parent / 'x'\n")
+    assert mod.py_path_refs(text, "t/test_a.py", _sample_files()) == {"t/x/priv.php"}
+
+
+def test_assignment_inside_a_function_reaches_a_private_file():
+    mod = _paths_mod()
+    text = "\n".join([
+        "from pathlib import Path",
+        "def f():",
+        "    H = Path(__file__).parent / 'x'",
+        "    return H / 'priv.php'",
+        "print(f())",
+    ]) + "\n"
+    assert mod.py_path_refs(text, "t/test_a.py", _sample_files()) == {"t/x/priv.php"}
+
+
+def test_joinpath_reaches_a_private_file():
+    mod = _paths_mod()
+    text = "\n".join([
+        "from pathlib import Path",
+        "H = Path(__file__).parent",
+        "print(H.joinpath('x', 'priv.php'))",
+    ]) + "\n"
+    assert mod.py_path_refs(text, "t/test_a.py", _sample_files()) == {"t/x/priv.php"}
+
+
+@pytest.mark.parametrize("wrapper", ["abspath", "realpath", "normpath"])
+def test_os_path_wrapper_inside_dirname_reaches_a_private_file(wrapper):
+    mod = _paths_mod()
+    text = "\n".join([
+        "import os.path",
+        f"D = os.path.dirname(os.path.{wrapper}(__file__))",
+        "print(os.path.join(D, 'priv.json'))",
+    ]) + "\n"
+    assert mod.py_path_refs(text, "t/test_a.py", _sample_files()) == {"t/priv.json"}
+
+
+def test_broken_python_file_still_yields_its_path_refs():
+    """Файл с SyntaxError не даёт пустой ответ: построчный откат разбирает уцелевшие строки."""
+    mod = _paths_mod()
+    text = "\n".join([
+        "from pathlib import Path",
+        "H = Path(__file__).parent",
+        "print(H / 'priv.json')",
+        "this line is ( not python",
+    ]) + "\n"
+    assert mod.py_path_refs(text, "t/test_a.py", _sample_files()) == {"t/priv.json"}
+
+
+def test_audit_reports_path_dependency_in_a_broken_python_file(repo):
+    repo.write("src/gen.py", "H = Path(__file__).parent\nprint(H / 'hidden' / 'conf.py')\n)x(\n")
+    repo.approve("src/gen.py")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 1, err
+    assert {f["path"]: f["private"] for f in checks(rep)["depends"]}["src/gen.py"] == ["src/hidden/conf.py"]
+
+
+@pytest.mark.parametrize("expr", ["dirname(__DIR__)", "dirname(__DIR__, 1)"])
+def test_php_dirname_level_one_reaches_the_repo_root(expr):
+    """dirname(__DIR__) и dirname(__DIR__, 1) — одно и то же: корень репо; '/cfg/x' от корня —
+    это 'cfg/x' в координатах репо, а не абсолютный путь."""
+    mod = _paths_mod()
+    text = f"<?php\nrequire {expr} . '/cfg/p.yaml';\n"
+    assert mod.php_require_refs(text, "t/a.php", _sample_files()) == {"cfg/p.yaml"}
+
+
+def test_parents_above_the_repo_root_do_not_invent_a_path():
+    mod = _paths_mod()
+    text = "\n".join([
+        "from pathlib import Path",
+        "R = Path(__file__).parents[5]",
+        "print(R / 't' / 'priv.json')",
+    ]) + "\n"
+    assert mod.py_path_refs(text, "t/test_a.py", {"t/priv.json"}) == set()
+
+
+def test_audit_does_not_depend_through_parents_above_the_root(repo):
+    repo.write("src/gen.py", "from pathlib import Path\n"
+               "R = Path(__file__).parents[5]\n"
+               "print(R / 'src' / 'hidden' / 'conf.py')\n")
+    repo.approve("src/gen.py")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 0, (err, rep)
+    assert "depends" not in checks(rep)
+
+
+# ---- path variables, round 3 (PR #928 re-review): bounded value growth, dirname levels,
+# no in-repo path from above the repo root, indented lines in the broken-file fallback ----
+
+def test_self_referencing_path_variable_growth_stays_bounded():
+    """x = x / x удваивает значение на каждой строке: потолок длины MAX_PATH_VALUE превращает
+    его в None, экспоненциального роста значения и времени нет."""
+    import time
+    mod = _paths_mod()
+    start = time.process_time()
+    for first in ("__file__", "Path('ab')"):  # relative: the join really doubles the value
+        text = f"x = {first}\n" + "x = x / x\n" * 300
+        assert mod.py_path_refs(text, "src/gen.py", set()) == set()
+    assert time.process_time() - start < 1.0
+    values = mod.py_path_values(mod._children_first(mod.ast.parse("x / x").body[0].value), "a.py",
+                                {"x": frozenset({"a" * 3000})})
+    assert values == frozenset()
+
+
+def test_appending_path_variable_growth_stays_bounded():
+    """Цепочка x = x / 'a' растёт линейно на строку, суммарно квадратично: после потолка длины
+    переменная становится неизвестной и дальше каждая строка — O(1)."""
+    import time
+    mod = _paths_mod()
+    start = time.process_time()  # its own CPU time: neighbours on the machine do not count
+    assert mod.py_path_refs("x = __file__\n" + "x = x / 'a'\n" * 20_000, "src/gen.py", set()) == set()
+    assert time.process_time() - start < 2.0
+
+
+@pytest.mark.parametrize("expr", ["dirname(__DIR__)", "dirname(__DIR__, 0)", "dirname(__DIR__, 1)",
+                                  "dirname(__DIR__, 2)"])
+def test_php_dirname_of_dir_from_a_root_file_is_ignored(expr):
+    """Каталог корневого a.php — сам корень репо: любой dirname(__DIR__...) уходит за корень и
+    не может указывать внутрь репо (уровень 0 в PHP невалиден, уровни 1+ — выше корня)."""
+    mod = _paths_mod()
+    text = f"<?php\nrequire {expr} . '/cfg/p.yaml';\n"
+    assert mod.php_require_refs(text, "a.php", _sample_files()) == set()
+
+
+def test_php_dirname_level_above_the_directory_depth_is_ignored():
+    """dirname(__DIR__, 5) из t/a.php — пять уровней вверх при глубине каталога 1: за корнем."""
+    mod = _paths_mod()
+    text = "<?php\nrequire dirname(__DIR__, 5) . '/cfg/p.yaml';\n"
+    assert mod.php_require_refs(text, "t/a.php", _sample_files()) == set()
+
+
+def test_php_dirname_huge_level_is_rejected_without_a_loop():
+    """dirname(__DIR__, 10^7) и dirname(__FILE__, 10^7): уровень вне глубины файла — ссылка
+    игнорируется до цикла подъёма, никакого перебора уровней."""
+    import time
+    mod = _paths_mod()
+    start = time.monotonic()
+    assert mod.php_require_refs("<?php\nrequire dirname(__DIR__, 10000000) . '/cfg/p.yaml';\n",
+                                "t/a.php", _sample_files()) == set()
+    assert mod.php_require_refs("<?php\nrequire dirname(__FILE__, 10000000) . '/cfg/p.yaml';\n",
+                                "t/a.php", _sample_files()) == set()
+    assert time.monotonic() - start < 1.0
+
+
+def test_triple_os_path_dirname_above_the_root_does_not_invent_a_path():
+    """Тройной os.path.dirname из t/test.py — за корнем: dirname('') — None, а не корень,
+    поэтому join не собирает ложный путь t/priv.json. Двойной dirname — корень, находит."""
+    mod = _paths_mod()
+    text = "\n".join([
+        "import os.path",
+        "D = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))",
+        "print(os.path.join(D, 't', 'priv.json'))",
+    ]) + "\n"
+    assert mod.py_path_refs(text, "t/test.py", {"t/priv.json"}) == set()
+    ok = "\n".join([
+        "import os.path",
+        "D = os.path.dirname(os.path.dirname(__file__))",
+        "print(os.path.join(D, 't', 'priv.json'))",
+    ]) + "\n"
+    assert mod.py_path_refs(ok, "t/test.py", {"t/priv.json"}) == {"t/priv.json"}
+
+
+def test_parents_of_the_repo_root_do_not_invent_a_path():
+    """parents[1] из t/test.py — корень, но parents[0] от корня — за корнем: None, путь
+    t/priv.json не собирается (контроль: сам parents[1] как база — находит)."""
+    mod = _paths_mod()
+    text = "\n".join([
+        "from pathlib import Path",
+        "R = Path(__file__).resolve().parents[1].parents[0]",
+        "print(R / 't' / 'priv.json')",
+    ]) + "\n"
+    assert mod.py_path_refs(text, "t/test.py", {"t/priv.json"}) == set()
+    ok = "\n".join([
+        "from pathlib import Path",
+        "R = Path(__file__).resolve().parents[1]",
+        "print(R / 't' / 'priv.json')",
+    ]) + "\n"
+    assert mod.py_path_refs(ok, "t/test.py", {"t/priv.json"}) == {"t/priv.json"}
+
+
+def test_normpath_of_a_path_above_the_root_does_not_invent_a_path():
+    """normpath('..') и '../t' — выше корня репо; '' и '.' — сам корень, как всякий относительный путь."""
+    mod = _paths_mod()
+    for base in ("os.path.normpath('..')", "os.path.normpath('../t')"):
+        text = "\n".join(["import os.path", f"D = {base}", "print(os.path.join(D, 't', 'priv.json'))"]) + "\n"
+        assert mod.py_path_refs(text, "t/test.py", {"t/priv.json"}) == set(), base
+
+
+def test_broken_python_file_keeps_indented_lines_in_the_fallback():
+    """Построчный откат парсит строку без отступа: тело функции с путём не теряется, пока
+    файл в целом не разбирается из-за сломанной строки."""
+    mod = _paths_mod()
+    text = "\n".join([
+        "from pathlib import Path",
+        "def f():",
+        "    H = Path(__file__).parent",
+        "    print(H / 'x/priv.php')",
+        "this is ( not python",
+    ]) + "\n"
+    assert mod.py_path_refs(text, "t/test_a.py", _sample_files()) == {"t/x/priv.php"}
+

@@ -36,12 +36,23 @@ from the same commit <rev>: one `name<TAB>Python regex` per line, blank lines an
 skipped. Each matches `path + "\n" + content` (inside an archive: the member's name plus its
 content) and is named `domain_<name>` in findings and decisions. A broken signals file is a
 configuration error (exit 2); no file means no domain signals.
+
+Known limitations of the depends check's literal-path tracking (coverage gaps the split review
+accepts, not false paths; widening them is a separate decision): a PHP path through a variable, a
+constant or an own function ($p = __DIR__; require $p . '/x'); a Python path through a function
+argument or result, a list, a dict, an attribute (self.root), %, format() or with_suffix(), a
+variable or expression with more than 64 possible values (the shortest are kept), a suffix added
+to the same variable twice by one line (a loop), and
+Path.cwd()/os.getcwd() (tests run them in a temporary directory: on our repos they gave only
+false references).
 """
 from __future__ import annotations
 
 import argparse
 import ast
+import collections
 import fnmatch
+import functools
 import hashlib
 import io
 import json
@@ -67,12 +78,14 @@ try:  # optional in some Python builds: checked in run(), a missing one is a too
 except ImportError:  # pragma: no cover - depends on the interpreter build
     bz2 = gzip = lzma = zlib = None  # type: ignore[assignment]
     DECODERS_OK = False
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import NoReturn
 
 HERE = Path(__file__).resolve().parent
 EXPORT = HERE / "export.sh"
 MAX_ARCHIVE_BYTES = 64 * 1024 * 1024  # unpacked bytes read from one archive, then "archive_too_big"
+PATH_ROOT = "/\0repo"  # where the repo stands in a built path: a path above it is simply not under it
+MAX_PATH_VALUE = 4096  # a tracked path value longer than this is unknown (None): chains stay bounded
 
 SIGNALS = {
     "private_key": r"BEGIN [A-Z ]*PRIVATE KEY",
@@ -358,9 +371,11 @@ ROOT_LEAD = re.compile(r"(?:(?:\.\.?|~|\$\{?\w+\}?)/)+")
 # or heredocs (a declaration index fed by `// class C moved` would invent an open provider and
 # hide the real private class). `#[` starts an attribute, not a comment. Keywords are matched
 # case-insensitively, as PHP does.
-PHP_LEX = re.compile(r"""(?s)(?P<comment>(?://|\#(?!\[))[^\n]*|/\*.*?(?:\*/|\Z))"""
+PHP_OPEN = r"<\?(?!xml\b)(?:php\b|=)?"
+PHP_LEX = re.compile(r"""(?s)(?P<comment>(?://|\#(?!\[))(?:(?!\?>)[^\n])*|/\*.*?(?:\*/|\Z))"""
+                     rf"""|(?P<html>\?>.*?(?:{PHP_OPEN}|\Z))"""
                      r"""|(?P<string>'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"""  '"'
-                     r"""|<<<[ \t]*(['"]?)([A-Za-z_]\w*)\3\r?\n.*?\n[ \t]*\4\b)""")
+                     r"""|<<<[ \t]*(['"]?)([A-Za-z_]\w*)\4\r?\n.*?\n[ \t]*\5\b)""")
 PHP_NAME = r"[A-Za-z_\x80-\xff][\w\x80-\xff]*"
 PHP_DECL = re.compile(rf"(?<![$>:\\\w])(?P<ns>\bnamespace\b)\s*(?:(?P<name>{PHP_NAME}(?:\\{PHP_NAME})*)\s*[;{{]|\{{)"
                       rf"|(?<![:\w$])\b(?:class|interface|trait|enum)\s+(?P<cls>{PHP_NAME})", re.I)
@@ -368,14 +383,42 @@ PHP_USE = re.compile(r"(?<![$>:\\\w])\buse\b(?!\s*\()\s+([^;{}]+(?:\{[^{}]*\})?)
 PHP_TOKEN = re.compile(rf"(?<!->)(?<!::)(?<![$\\\w])\\?{PHP_NAME}(?:\\{PHP_NAME})*", re.I)
 PHP_IMPORT = re.compile(rf"^\s*\\?({PHP_NAME}(?:\\{PHP_NAME})*)(?:\s+as\s+({PHP_NAME}))?\s*$", re.I)
 
+PHP_STR = r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\""
+PHP_HEREDOC = r"<<<[ \t]*(['\"]?)([A-Za-z_]\w*)\1\r?\n.*?\n[ \t]*\2\b"
+PHP_REQUIRE = re.compile(rf"{PHP_HEREDOC}|{PHP_STR}|(?<![$\\\w])(?<!->)(?<!::)(?P<require>(?:require|include)(?:_once)?)\b", re.I | re.S)
+PHP_EXPR = re.compile(rf"\s*({PHP_STR}|\\?[A-Za-z_]\w*|\d+|\S)", re.S)
+PHP_LEVELS, PHP_CLOSE = re.compile(r"\s*,\s*(\d+)"), re.compile(r"\s*(?:,\s*)?\)")
+PHP_GLUE = re.compile(r"\s*\.(?![.=])")
+PHP_NESTING = 20  # brackets and calls inside one path expression
+
+
+def _php_str_value(raw: str, quote: str) -> str | None:
+    """The literal a PHP string token holds, or None when it interpolates ($ or { in \"...\")."""
+    if quote == '"' and ("$" in raw or "{" in raw):
+        return None
+    out, i = [], 0
+    while i < len(raw):
+        c = raw[i]
+        if c == "\\" and i + 1 < len(raw) and raw[i + 1] in ("\\", quote):
+            out.append(raw[i + 1])  # PHP unescapes \\ and \<quote>, everything else stays
+            i += 2
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
 
 def php_code(text: str, keep_strings: bool) -> str:
-    """PHP text with comments blanked, and strings too unless keep_strings."""
+    """PHP text with comments blanked, and strings too unless keep_strings. HTML around the PHP
+    tags is not code (a `#` or an apostrophe there opens nothing): it ends the statement, as `?>` does."""
     def blank(m: re.Match) -> str:
+        if m.group("html") is not None:
+            return " ; "
         if m.group("comment") is not None or not keep_strings:
             return " "
         return m.group()
-    return PHP_LEX.sub(blank, text)
+    first = re.search(PHP_OPEN, text)
+    return PHP_LEX.sub(blank, text[first.end():]) if first else ""
 
 
 def php_refs(text: str, classes: dict[str, set[str]]) -> set[str]:
@@ -448,6 +491,95 @@ def php_refs(text: str, classes: dict[str, set[str]]) -> set[str]:
     return refs
 
 
+def php_require_refs(text: str, path: str, private: set[str]) -> set[str]:
+    """Private files require/include reaches through a path built from string literals, __DIR__,
+    __FILE__, DIRECTORY_SEPARATOR, dirname(), realpath() and `.`; anything else in it (a variable, another
+    call) makes the path unknown. The path is built the way PHP does (`.` glues strings) under
+    PATH_ROOT, so one that climbs above the repo root is simply not under it."""
+    out: set[str] = set()
+    code = php_code(text, keep_strings=True)
+    here = posixpath.dirname(f"{PATH_ROOT}/{path}")
+    for m in PHP_REQUIRE.finditer(code):
+        if not m.group("require"):
+            continue
+        # A relative path is taken from the working directory (a bare one too: the default include_path
+        # is "."): the script's own folder (a web server) or the repo root (a command). Then PHP tries
+        # the script's folder, which is the first of the two.
+        for cwd in (here, PATH_ROOT):
+            value = _php_path(code, m.end(), f"{PATH_ROOT}/{path}", cwd, 0)[0]
+            if value:
+                out.add(_php_file(cwd, value).removeprefix(PATH_ROOT + "/"))
+    return out & private
+
+
+def _php_file(base: str, value: str) -> str:
+    """The absolute path a string names from <base>; POSIX normpath would keep a leading `//`."""
+    return "/" + posixpath.normpath(posixpath.join(base, value)).lstrip("/")
+
+
+def _php_dirname(value: str) -> str:
+    """dirname() of PHP: above a bare name is ".", and of nothing is nothing."""
+    bare = value.rstrip("/")
+    if not bare:
+        return value[:1]
+    above = posixpath.dirname(bare)
+    return (above.rstrip("/") or "/") if above else "."
+
+
+def _php_path(code: str, pos: int, file: str, cwd: str, depth: int) -> tuple[str | None, int]:
+    """(value or None when unknown, the end) of the string expression at <pos>, run in <cwd>."""
+    value: str | None = ""
+    while True:
+        m = PHP_EXPR.match(code, pos)
+        token = m.group(1) if m else ""
+        name = token.lstrip("\\").lower()
+        if not m or depth > PHP_NESTING:
+            return None, pos
+        pos = m.end()
+        if token[0] in "'\"" and len(token) > 1:
+            part = _php_str_value(token[1:-1], token[0])
+        elif name == "__dir__":
+            part = posixpath.dirname(file)
+        elif name == "__file__":
+            part = file
+        elif name == "directory_separator":
+            part = "/"
+        elif token == "(" or name in ("dirname", "realpath"):
+            if token != "(":
+                m = PHP_EXPR.match(code, pos)
+                if not m or m.group(1) != "(":
+                    return None, pos
+                pos = m.end()
+            part, pos = _php_path(code, pos, file, cwd, depth + 1)
+            levels = PHP_LEVELS.match(code, pos) if name == "dirname" else None
+            if levels:
+                pos = levels.end()
+            closing = PHP_CLOSE.match(code, pos)
+            if part is None or not closing:
+                return None, pos
+            pos = closing.end()
+            if name == "dirname":
+                steps = min(int(levels.group(1)[:9]), MAX_PATH_VALUE) if levels else 1
+                if steps < 1:  # an error in PHP
+                    return None, pos
+                for _ in range(steps):
+                    above = _php_dirname(part)
+                    if above == part:
+                        break
+                    part = above
+            elif name == "realpath":  # always absolute, so what is around it sees the real folder
+                part = _php_file(cwd, part)
+        else:
+            return None, pos
+        if part is None or len(value) + len(part) > MAX_PATH_VALUE:
+            return None, pos
+        value += part
+        glue = PHP_GLUE.match(code, pos)
+        if not glue:
+            return value, pos
+        pos = glue.end()
+
+
 def path_refs(text: str, names: set[str], deep: set[str], longest: int | None = None,
               spaced: set[str] | None = None) -> set[str]:
     """Private paths named in <text>: a path-like token equals a private path, or ends with
@@ -503,6 +635,228 @@ def py_imports(text: str, path: str = "") -> set[str]:
                 mods.add(base)
                 mods |= {f"{base}.{a.name}" for a in n.names}
     return mods
+
+
+def _py_tree(text: str) -> ast.Module:
+    """The AST of <text>. A file with a syntax error is not an empty answer: every line that
+    parses alone (its leading indentation ignored) contributes its statements, in order
+    (shortcut: multi-line statements around a broken line are lost to the fallback, until a
+    token-level parser is warranted)."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # SyntaxWarning of the scanned file, not of the audit
+            return ast.parse(text)
+    except (SyntaxError, ValueError):
+        pass
+    stmts = []
+    for line in text.split("\n"):
+        if not line.strip():
+            continue
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                stmts.extend(ast.parse(line.lstrip()).body)
+        except (SyntaxError, ValueError):
+            continue
+    return ast.Module(body=stmts, type_ignores=[])
+
+
+MAX_PATH_VALUES = 64  # values one variable or expression may hold
+
+
+def py_path_refs(text: str, path: str, private: set[str]) -> set[str]:
+    """Private files reached by path variables assigned from __file__ (Path(...)
+    .parent/.parents[N]/.resolve()/.joinpath(), os.path dirname/join/abspath/realpath/normpath,
+    or another such variable plus literal parts), wherever their `/`-glued literal parts name one.
+    A variable stands for every value assigned to it anywhere in the file: which of them a use
+    sees depends on the run, and a missed file is worse than an extra finding a person decides.
+    Only literals and known variables count; anything else is skipped."""
+    tree = _py_tree(text)
+    assigned: list[tuple[int, str, list[ast.AST]]] = []
+    nodes = list(ast.walk(tree))
+    for node in nodes:
+        value = getattr(node, "value", None)
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)):
+            targets = [node.target]
+        elif isinstance(node, ast.AugAssign) and isinstance(node.op, (ast.Div, ast.Add)):  # p = p / "x"
+            targets, value = [node.target], ast.BinOp(node.target, node.op, node.value)
+        else:
+            continue
+        names = [t.id for t in targets if isinstance(t, ast.Name)]
+        if value is not None and names:
+            expr = _children_first(value)
+            assigned += [(node.lineno, name, expr) for name in names]
+    assigned.sort(key=lambda a: a[0])  # as written: ast.walk gives outer blocks first
+    users: dict[str, list[int]] = {}  # variable -> assignments that read it
+    own: set[int] = set()  # assignments that read the variable they assign
+    for i, (_, target, expr) in enumerate(assigned):
+        for name in {n.id for n in expr if isinstance(n, ast.Name)}:
+            users.setdefault(name, []).append(i)
+            if name == target:
+                own.add(i)
+    vars: dict[str, frozenset[str]] = {}
+    # `x += ".bak"` reads its own variable: it extends a value once, and only after the ones written
+    # above it, or the repeats (.bak.bak...) would crowd the real values out of the limit.
+    extended: dict[str, dict[str, int]] = {}  # variable -> value -> the last assignment that extended it
+    queue = collections.deque(range(len(assigned)))  # until nothing changes: assignment order is no matter
+    waiting = set(queue)
+    while queue:
+        i = queue.popleft()
+        waiting.remove(i)
+        _, name, expr = assigned[i]
+        known, last = vars.get(name, frozenset()), extended.setdefault(name, {})
+        if len(known) < MAX_PATH_VALUES:
+            if i in own:
+                new = {}
+                for value in [v for v in known if last[v] < i]:
+                    vars[name] = frozenset({value})
+                    new |= dict.fromkeys(py_path_values(expr, path, vars), i)
+                vars[name] = frozenset()  # what does not come from the variable: base = base or X
+                new |= dict.fromkeys(py_path_values(expr, path, vars), -1)
+            else:
+                new = dict.fromkeys(py_path_values(expr, path, vars), -1)
+            vars[name] = _capped(known, new)
+            lowered = {v for v in known & new.keys() if new[v] < last[v]}
+            last |= {v: new[v] for v in (vars[name] - known) | lowered}
+            if vars[name] != known or lowered:
+                more = [j for j in users.get(name, ()) if j not in waiting]
+                queue.extend(more)
+                waiting.update(more)
+    memo: dict[int, frozenset[str]] = {}
+    found: set[str] = set()
+    for node in reversed(nodes):  # children before parents: no recursion, however deep the expression
+        memo[id(node)] = values = _path_step(node, path, vars, memo)
+        found |= values
+    return {posixpath.normpath(v).removeprefix(PATH_ROOT + "/") for v in found} & private
+
+
+def _children_first(expr: ast.AST) -> list[ast.AST]:
+    return list(ast.walk(expr))[::-1]
+
+
+def py_path_values(expr: list[ast.AST], path: str, vars: dict[str, frozenset[str]]) -> frozenset[str]:
+    """The paths a literal-built expression (its nodes, children first) may stand for."""
+    memo: dict[int, frozenset[str]] = {}
+    for node in expr:
+        memo[id(node)] = _path_step(node, path, vars, memo)
+    return memo[id(expr[-1])]
+
+
+def _capped(known: frozenset[str], new) -> frozenset[str]:
+    """<known> and as many of <new> as the limit lets in, the shortest (least extended) first."""
+    more = sorted(set(new) - known, key=lambda v: (len(v), v))
+    return known | frozenset(more[:MAX_PATH_VALUES - len(known)])
+
+
+def _pure(value: str) -> str:
+    """The text pathlib keeps for a path: no trailing or doubled slash, no `.` part, "." for nothing."""
+    return str(PurePosixPath(value)) if not value or re.search(r"/(?:$|/|\.)|^\./", value) else value
+
+
+@functools.lru_cache(maxsize=4096)
+def _path_join(left: frozenset[str], right: frozenset[str], pure: bool) -> frozenset[str]:
+    out = {posixpath.join(a, b) for a in left for b in right if len(a) + len(b) < MAX_PATH_VALUE}
+    return _capped(frozenset(), map(_pure, out) if pure else out)
+
+
+@functools.lru_cache(maxsize=4096)
+def _path_glue(left: frozenset[str], right: frozenset[str]) -> frozenset[str]:
+    """`+` and an f-string: the text goes on as it is."""
+    return _capped(frozenset(), {a + b for a in left for b in right if len(a) + len(b) < MAX_PATH_VALUE})
+
+
+def _path_absolute(values: frozenset[str]) -> frozenset[str]:
+    """A relative path is taken from the repo root, where the commands of a repo are run."""
+    return frozenset(posixpath.normpath(posixpath.join(PATH_ROOT, v)) for v in values)
+
+
+def _path_above(base: frozenset[str], steps: int, bare: str = ".") -> frozenset[str]:
+    """<steps> levels up; above a bare name pathlib gives "." and os.path.dirname gives ""."""
+    for _ in range(min(steps, MAX_PATH_VALUE)):
+        above = frozenset(posixpath.dirname(v) or bare for v in base)
+        if above == base:
+            break
+        base = above
+    return base
+
+
+def _path_step(node, path: str, vars: dict[str, frozenset[str]], memo: dict[int, frozenset[str]]) -> frozenset[str]:
+    """The values of one node, those of its children being in <memo>: string constants, path
+    variables, __file__, Path(...), .resolve(), .parent, .parents[N], .joinpath(), os.path
+    functions and `/`. Anything else is the empty set (no guessing). A path from __file__ is
+    absolute, under PATH_ROOT."""
+    nothing: frozenset[str] = frozenset()
+
+    def joined(parts: list, pure: bool) -> frozenset[str]:
+        known = memo[id(parts[0])] if parts else nothing
+        for part in parts[1:]:
+            known = _path_join(known, memo[id(part)], pure)
+        return frozenset(map(_pure, known)) if pure and len(parts) == 1 else known
+
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, str) and len(node.value) <= MAX_PATH_VALUE:
+            return frozenset({node.value})
+    elif isinstance(node, ast.Name):
+        return frozenset({f"{PATH_ROOT}/{path}"}) if node.id == "__file__" else vars.get(node.id, nothing)
+    elif isinstance(node, (ast.NamedExpr, ast.FormattedValue)):
+        if isinstance(node, ast.NamedExpr) or node.format_spec is None:
+            return memo[id(node.value)]
+    elif isinstance(node, ast.IfExp):
+        return _capped(memo[id(node.body)], memo[id(node.orelse)])
+    elif isinstance(node, ast.BoolOp):
+        return functools.reduce(_capped, (memo[id(v)] for v in node.values))
+    elif isinstance(node, ast.JoinedStr):
+        return functools.reduce(_path_glue, (memo[id(v)] for v in node.values), frozenset({""}))
+    elif isinstance(node, ast.Call) and all(k.arg == "strict" for k in node.keywords):  # resolve(strict=True)
+        func, args = node.func, node.args
+        name = _dotted_name(func) or ""
+        module, _, last = name.rpartition(".")
+        if last in ("Path", "PurePath", "PosixPath", "PurePosixPath") and module in ("", "pathlib"):
+            return joined(args, True) if args else frozenset({"."})
+        if module in ("", "path", "os.path", "posixpath") and args:  # "": from os.path import join
+            if last == "join":
+                return joined(args, False)
+            if last == "dirname":
+                return _path_above(memo[id(args[0])], 1, "")
+            if last == "normpath":
+                return frozenset(map(posixpath.normpath, memo[id(args[0])]))
+            if last in ("abspath", "realpath"):
+                return _path_absolute(memo[id(args[0])])
+        if name in ("str", "os.fspath", "fspath") and len(args) == 1:
+            return memo[id(args[0])]
+        if isinstance(func, ast.Attribute):
+            base = memo[id(func.value)]
+            if func.attr == "resolve":
+                return _path_absolute(base)
+            if func.attr == "absolute":  # keeps `..`, unlike resolve()
+                return _path_join(frozenset({PATH_ROOT}), base, True)
+            if func.attr in ("as_posix", "__str__", "__fspath__") and not args:
+                return base
+            if func.attr == "joinpath" and args:
+                return joined([func.value, *args], True)
+            if func.attr == "with_name" and len(args) == 1:
+                return _path_join(_path_above(base, 1), memo[id(args[0])], True)
+    elif isinstance(node, ast.Attribute) and node.attr == "parent":
+        return _path_above(memo[id(node.value)], 1)
+    elif isinstance(node, ast.Subscript) and isinstance(node.value, ast.Attribute) \
+            and node.value.attr == "parents" and isinstance(node.slice, ast.Constant) \
+            and isinstance(node.slice.value, int) and node.slice.value >= 0:
+        return _path_above(memo[id(node.value.value)], node.slice.value + 1)
+    elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        return joined([node.left, node.right], True)
+    elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _path_glue(memo[id(node.left)], memo[id(node.right)])
+    return nothing
+
+
+def _dotted_name(node) -> str | None:
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    return ".".join([node.id, *reversed(parts)]) if isinstance(node, ast.Name) else None
 
 
 def module_files(mod: str, files: set[str], prefix: str = ".") -> set[str]:
@@ -704,8 +1058,10 @@ def scan(a, repo, rev, pub, prefix, domain_rx, deny_b, private_rules,
         if path.endswith(".py"):
             for mod in py_imports(text, path):
                 refs |= module_files(mod, files, prefix) & private_files
+            refs |= py_path_refs(text, path, private_files)
         if path.endswith(".php"):
             refs |= php_refs(text, php_classes)
+            refs |= php_require_refs(text, path, private_files)
         else:
             for m in re.finditer(r"(?<!\w)[A-Za-z_\x80-\xff][\w\x80-\xff]*(?:\\[A-Za-z_\x80-\xff][\w\x80-\xff]*)+", text.replace("\\\\", "\\")):
                 refs |= php_classes.get(m.group().lower(), set())
