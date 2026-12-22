@@ -41,7 +41,7 @@ Known limitations of the depends check's literal-path tracking (coverage gaps th
 accepts, not false paths; widening them is a separate decision): a PHP path through a variable, a
 constant or an own function ($p = __DIR__; require $p . '/x'); a Python path through a function
 argument or result, a list, a dict, an attribute (self.root), %, format() or with_suffix(), a
-variable or expression with more than 64 possible values (the shortest are kept), a suffix added
+variable or expression with more than 64 possible values (the first ones found are kept), a suffix added
 to the same variable twice by one line (a loop), and
 Path.cwd()/os.getcwd() (tests run them in a temporary directory: on our repos they gave only
 false references).

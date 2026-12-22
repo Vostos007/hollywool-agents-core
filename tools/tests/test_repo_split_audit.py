@@ -2114,10 +2114,11 @@ def test_a_suffix_added_to_a_name_does_not_crowd_out_the_real_paths():
 @pytest.mark.parametrize("default", [
     "base = None\nbase = base or Path(__file__).parent", "base = base or Path(__file__).parent",
     "base = None\nbase = Path(__file__).parent if base is None else base",
-    "def f(base=None):\n    base = base or Path(__file__).parent",
+    "def f(base=None):\n    base = base or Path(__file__).parent\n    open(base / 'hidden' / 'conf.json')",
 ])
 def test_a_default_for_an_unknown_variable_is_followed(default):
-    text = f"from pathlib import Path\n{default}\nopen(base / 'hidden' / 'conf.json')\n"
+    use = "" if "open(" in default else "open(base / 'hidden' / 'conf.json')\n"
+    text = f"from pathlib import Path\n{default}\n{use}"
     assert _paths_mod().py_path_refs(text, "src/run.py", {"src/hidden/conf.json"}) == {"src/hidden/conf.json"}
 
 
