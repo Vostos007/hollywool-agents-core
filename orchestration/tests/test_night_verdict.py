@@ -1662,6 +1662,21 @@ def test_split_search_failure_is_said(monkeypatch, page, text):
     assert text in error
 
 
+def test_broken_conf_does_not_stop_the_search(monkeypatch):
+    """Испорченные настройки названы все, а пары после них, и на следующей странице, найдены."""
+    (pairs, error), _calls = search(
+        monkeypatch, split_page({"o/a": "SCHEME=snapshot\n", "o/b": "PUBLIC_REPO=o/b-core\n"}, after="X"),
+        split_page({"o/c": "", "o/d": "PUBLIC_REPO=o/d-core\n"}))
+    assert pairs == {"o/b": "o/b-core", "o/d": "o/d-core"}
+    assert "o/a: " in error and "o/c: " in error
+
+
+def test_broken_conf_is_not_lost_when_the_next_page_fails(monkeypatch):
+    (_pairs, error), _calls = search(
+        monkeypatch, split_page({"o/a": "SCHEME=snapshot\n"}, after="X"), (1, "", "gh: отказ"))
+    assert "o/a: " in error and "gh: отказ" in error
+
+
 def test_found_pair_is_checked_and_named_apart_from_nightly(monkeypatch, _tmp_home):
     """Разделённый репо проверяется без записи в коде; строка ночного прогона остаётся."""
     write_night(_tmp_home)

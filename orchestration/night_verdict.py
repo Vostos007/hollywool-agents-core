@@ -488,13 +488,15 @@ def _expected_copy(repo: str, copy: str, sha: str, runner: BudgetRunner):
 
 def _split_pairs(runner: BudgetRunner) -> tuple[dict[str, str], str | None]:
     """Все закрытые репо владельца, у которых на main лежит SPLIT_CONF: ({закрытый:
-    открытый}, None). Причина отказа вместо None — список неполон."""
+    открытый}, None). Причина отказа вместо None — список неполон. Нечитаемые настройки
+    одного репо поиск остальных не обрывают."""
     pairs: dict[str, str] = {}
+    broken: list[str] = []
     after: list[str] = []
     for _page in range(GH_MAX_PAGES):
         rc, out, err = runner.run(["gh", "api", "graphql", "-f", f"query={SPLIT_QUERY}", *after])
         if rc != 0:
-            return pairs, err or f"gh rc={rc}"
+            return pairs, "; ".join([*broken, err or f"gh rc={rc}"])
         viewer = json.loads(out)["data"]["viewer"]
         if viewer["login"] != SPLIT_OWNER:
             return pairs, f"gh вошёл не под {SPLIT_OWNER}"
@@ -505,12 +507,13 @@ def _split_pairs(runner: BudgetRunner) -> tuple[dict[str, str], str | None]:
             repo = node["nameWithOwner"]
             copies = re.findall(r"(?m)^PUBLIC_REPO=(\S+)\s*$", node["object"].get("text") or "")  # каталог вместо файла: {}
             if node["object"].get("isTruncated") or len(copies) != 1:
-                return pairs, f"{repo}: в {SPLIT_CONF} не читается открытая копия"
+                broken.append(f"{repo}: в {SPLIT_CONF} не читается открытая копия")
+                continue
             pairs[repo] = copies[0]
         if not found["pageInfo"]["hasNextPage"]:
-            return pairs, None
+            return pairs, "; ".join(broken) or None
         after = ["-f", f"after={found['pageInfo']['endCursor']}"]
-    return pairs, "слишком много репо"
+    return pairs, "; ".join([*broken, "слишком много репо"])
 
 
 def _run_on_head(repo: str, workflow: str | None, sha: str, events, word: str, name: str,
