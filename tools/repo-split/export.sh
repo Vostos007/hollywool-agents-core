@@ -198,8 +198,9 @@ snapshot_tree() {
   [ "$n" = "$rel" ] \
     || die "one INCLUDE gives a file where another gives a directory"
   for exc in "${EXCLUDES[@]}"; do
-    # :(top): from the repository root, whatever directory the script runs in
-    GIT_INDEX_FILE=$tmp/index git rm -r -q -f --cached --ignore-unmatch -- ":(top)$exc" > /dev/null
+    # top: from the repository root, whatever directory the script runs in; literal: pr_lists adds
+    # file names here, and a name is not a pattern
+    GIT_INDEX_FILE=$tmp/index git rm -r -q -f --cached --ignore-unmatch -- ":(top,literal)$exc" > /dev/null
   done
   # A mapped file keeps its private name only here: the forbidden-path list applies to it too
   # (guards check the public name). INCLUDE=docs:manual must not publish docs/private/x.
@@ -470,10 +471,12 @@ same_lists_as_base() {
 }
 
 # pr_lists: the INCLUDE list for the preview of a PR (HEAD is its merge commit, HEAD^1 the
-# base whose conf is in use). The trusted list stays, with the two changes every ordinary PR needs:
-#   - an INCLUDE the PR drops shrinks to the files it opened in the base that still exist, so a
-#     new file beside them stays closed. A line left behind for a deleted path still stops here:
-#     after the merge it would stop the export of main;
+# base whose conf is in use). The trusted list stays, with the changes an ordinary PR needs:
+#   - an INCLUDE the PR drops shrinks to the files it opened in the base that the PR left as they
+#     were, so a new file beside them and new text in a file the PR closes stay closed. An edited
+#     file stays when another line of the PR opens it under the same name. A line left behind for
+#     a deleted path still stops here: after the merge it would stop the export of main;
+#   - an EXCLUDE the PR adds hides what the PR changed or created under it, for the same reason;
 #   - an INCLUDE the PR adds counts only for a file the PR creates. It is exposed like any edit
 #     of an open file: before review, after the same guards. Anything the base already holds stays
 #     closed until the merge: a path that exists there, a path under a private rule of the base,
@@ -482,18 +485,28 @@ same_lists_as_base() {
 # private file moved or copied under an open name opens with the merge, after the review.
 # Lines that do not count are named in the log and left out, as before.
 pr_lists() {
-  local conf=.github/repo-split.conf dec=.github/repo-split.decisions pfx= tmp inc src n why rule sha tree
+  local conf=.github/repo-split.conf dec=.github/repo-split.decisions pfx= tmp inc src n why rule sha tree new exc list
   local -A listed=() trusted=() closed=() older=()
-  local kept=() rules=() lines=()
+  local -A shown=() changed=()
+  local kept=() rules=() lines=() hidden=()
   [ "$PREFIX" = . ] || pfx=$PREFIX/
   tmp=$(mktemp -d); trap 'rm -rf "$tmp"' RETURN
   git ls-tree HEAD -- "$conf" > "$tmp/entry"
   [[ $(<"$tmp/entry") == "100644 blob "* ]] || die "the PR must keep $conf a regular file"
   git cat-file blob "HEAD:$conf" > "$tmp/conf"
+  # Bash cuts or drops a NUL depending on how a line is read: one line could mean two names.
+  tr -d '\0' < "$tmp/conf" | cmp -s - "$tmp/conf" || die "$conf of the PR must not contain NUL bytes"
   sed -n 's/^INCLUDE=//p' "$tmp/conf" > "$tmp/lines"
   mapfile -t lines < "$tmp/lines" # keeps a last line without a newline, as the main export does
   # "x" and "x:x" are one line: both sides are compared as source:public, as run_fast_tests.py does.
   for inc in "${lines[@]}"; do [ -z "$inc" ] || listed[${inc%%:*}:${inc#*:}]=1; done
+  # Read and checked as the export of main does: a line it would refuse stops the preview too.
+  list=$(sed -n 's/^EXCLUDE=//p' "$tmp/conf")
+  [ -z "$list" ] || mapfile -t hidden <<<"$list"
+  for exc in "${hidden[@]}"; do
+    [[ $exc =~ $REL_RE && ! /$exc/ =~ /\.\.?/ ]] \
+      || die "EXCLUDE of the PR must be one relative public path: $(printf %q "$exc")"
+  done
 
   for inc in "${INCLUDES[@]}"; do
     trusted[${inc%%:*}:${inc#*:}]=1
@@ -501,11 +514,22 @@ pr_lists() {
       git ls-tree -r -z --name-only HEAD -- "$pfx${inc%%:*}" > "$tmp/entry"
       git ls-tree -r -z --name-only HEAD^1 -- "$pfx${inc%%:*}" > "$tmp/before"
       sort -z "$tmp/entry" "$tmp/before" | uniq -z -d > "$tmp/both"
+      git diff-tree -r -z --name-only --no-renames HEAD^1 HEAD -- "$pfx${inc%%:*}" > "$tmp/diff"
+      changed=()
+      while IFS= read -r -d '' n; do changed[$n]=1; done < "$tmp/diff"
       log "dropped by the PR, only its older files stay in this preview: $inc"
       while IFS= read -r -d '' n; do
         # An unusual name could act as a pattern or a mapping in the list: leave the file out.
         [[ $n =~ $REL_RE ]] || { log "not in this preview (unusual name)"; continue; }
         rule=${n#"$pfx${inc%%:*}"}
+        if [ -n "${changed[$n]:-}" ]; then
+          src=${inc%%:*}$rule new=${inc#*:}$rule why=closed
+          for exc in "${!listed[@]}"; do # does a line of the PR still give this file this name?
+            if [ "$src:$new" = "$exc" ] || { [[ $src == "${exc%%:*}"/* ]] \
+              && [ "$new" = "${exc#*:}${src#"${exc%%:*}"}" ]; }; then why=; fi
+          done
+          [ -z "$why" ] || { log "not in this preview (closed and changed by the PR): $new"; continue; }
+        fi
         kept+=("${inc%%:*}$rule:${inc#*:}$rule")
         older[${inc#*:}$rule]=1
       done < "$tmp/both"
@@ -518,6 +542,8 @@ pr_lists() {
   git ls-tree -r HEAD^1 > "$tmp/base"
   tree=$(snapshot_tree HEAD^1)
   git ls-tree -r "$tree" > "$tmp/pub"
+  git ls-tree -r -z "$tree" > "$tmp/entry"
+  while IFS= read -r -d '' n; do shown[${n#*$'\t'}]=${n%%$'\t'*}; done < "$tmp/entry"
   awk '{print $3}' "$tmp/base" > "$tmp/base.ids"
   awk '{print $3}' "$tmp/pub" > "$tmp/pub.ids"
   while IFS= read -r sha; do closed[$sha]=1; done < "$tmp/base.ids"
@@ -561,10 +587,16 @@ pr_lists() {
   tree=$(snapshot_tree HEAD)
   git ls-tree -r -z "$tree" > "$tmp/entry"
   while IFS= read -r -d '' n; do
-    sha=${n%%$'\t'*}; sha=${sha##* } n=${n#*$'\t'}
-    [ -n "${closed[$sha]:-}" ] || continue
-    [[ $n =~ $REL_RE ]] || die "a copy of a private file under an unusual name"
-    log "not in this preview (a copy of a private file): $n"
+    new=${n%%$'\t'*} n=${n#*$'\t'}
+    sha=${new##* } why=
+    [ -z "${closed[$sha]:-}" ] || why="a copy of a private file"
+    if [ "${shown[$n]:-}" != "$new" ]; then
+      for exc in "${hidden[@]}"; do
+        if [[ $n == "$exc" || $n == "$exc"/* ]]; then why="closed and changed by the PR"; fi
+      done
+    fi
+    [ -n "$why" ] || continue
+    log "not in this preview ($why): $(printf %q "$n")"
     EXCLUDES+=("$n")
   done < "$tmp/entry"
 }

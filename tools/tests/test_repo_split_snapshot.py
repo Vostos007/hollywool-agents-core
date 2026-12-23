@@ -344,6 +344,92 @@ def test_preview_keeps_an_open_file_whose_line_alone_was_dropped(snap, tmp_path)
     assert "docs/open.md" in files
 
 
+def close_line(priv: Path, line: str, *instead: str) -> None:
+    conf = priv / ".github" / "repo-split.conf"
+    text = conf.read_text()
+    assert f"INCLUDE={line}\n" in text
+    conf.write_text(text.replace(f"INCLUDE={line}\n", "".join(f"{new}\n" for new in instead)))
+
+
+@needs_gitleaks
+@pytest.mark.parametrize("line, path", [("docs/open.md", "docs/open.md"), ("tools", "tools/open/a.py")])
+def test_preview_hides_what_the_pr_writes_into_a_file_it_closes(snap, tmp_path, line, path):
+    def change(priv):
+        (priv / path).write_text("supplier margin\n")
+        close_line(priv, line)
+
+    r, files = preview_pr(snap, tmp_path, change)
+    assert r.returncode == 0, r.stderr
+    assert files == sorted({"docs/open.md", "tools/open/a.py"} - {path})
+    assert f"not in this preview (closed and changed by the PR): {path}" in r.stderr
+
+
+@needs_gitleaks
+@pytest.mark.parametrize("changed", [True, False])
+def test_preview_of_a_pr_that_closes_a_file_with_exclude(snap, tmp_path, changed):
+    def change(priv):
+        if changed:
+            (priv / "tools" / "open" / "a.py").write_text("supplier margin\n")
+        with open(priv / ".github" / "repo-split.conf", "a") as f:
+            f.write("EXCLUDE=tools/open\n")
+
+    r, files = preview_pr(snap, tmp_path, change)
+    assert r.returncode == 0, r.stderr
+    assert files == ["docs/open.md"] + ([] if changed else ["tools/open/a.py"])
+
+
+@needs_gitleaks
+@pytest.mark.parametrize("exclude", ["../tools", "tools/open:x", "tools/open/a.py\r", "\nEXCLUDE=tools/open"])
+def test_preview_refuses_a_malformed_exclude_of_the_pr(snap, tmp_path, exclude):
+    def change(priv):
+        with open(priv / ".github" / "repo-split.conf", "ab") as f:
+            f.write(f"EXCLUDE={exclude}\n".encode())
+
+    r, _ = preview_pr(snap, tmp_path, change)
+    refused(r, "EXCLUDE of the PR")
+
+
+@needs_gitleaks
+def test_preview_of_a_new_exclude_hides_new_files_whatever_their_names(snap, tmp_path):
+    def change(priv):
+        for name in ("my notes.md", "a[1].md", "да.md"):
+            (priv / "tools" / "open" / name).write_text(f"closed {name}\n")
+        (priv / "tools" / "open" / "a.py").write_text("supplier margin\n")
+        with open(priv / ".github" / "repo-split.conf", "a") as f:
+            f.write("EXCLUDE=tools/open\n")
+
+    r, files = preview_pr(snap, tmp_path, change)
+    assert r.returncode == 0, r.stderr
+    assert files == ["docs/open.md"]
+
+
+@needs_gitleaks
+@pytest.mark.parametrize("line", ["INCLUDE=tools/open/a.py\0:other.py", "EXCLUDE=tools/op\0en", "# \0"])
+def test_preview_refuses_a_list_of_the_pr_with_a_nul_byte(snap, tmp_path, line):
+    def change(priv):
+        (priv / "tools" / "open" / "a.py").write_text("supplier margin\n")
+        close_line(priv, "tools", line)
+
+    r, _ = preview_pr(snap, tmp_path, change)
+    refused(r, "must not contain NUL bytes")
+
+
+@needs_gitleaks
+@pytest.mark.parametrize("instead, shown", [
+    (["INCLUDE=tools/open/a.py"], True),  # still open under a narrower line: an ordinary edit
+    (["INCLUDE=tools/open"], True),
+    (["INCLUDE=tools/open/a.py:other.py"], False),  # opens another public name, not this one
+])
+def test_preview_of_an_edited_file_whose_line_is_replaced(snap, tmp_path, instead, shown):
+    def change(priv):
+        (priv / "tools" / "open" / "a.py").write_text("A = 2\n")
+        close_line(priv, "tools", *instead)
+
+    r, files = preview_pr(snap, tmp_path, change)
+    assert r.returncode == 0, r.stderr
+    assert ("tools/open/a.py" in files) is shown
+
+
 @needs_gitleaks
 def test_prefix_is_cut_from_public_paths(snap):
     priv, pub = snap
