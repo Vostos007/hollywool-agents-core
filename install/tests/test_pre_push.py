@@ -217,9 +217,9 @@ def _fast_repo(tmp_path, fast_body):
     return repo, sha, git
 
 
-def _push_hook(repo, sha, **env):
+def _push_hook(repo, sha, ref="refs/heads/hh/test", **env):
     return subprocess.run(["sh", str(repo / "install/git_pre_push.sh")], cwd=repo,
-                          input=f"refs/heads/test {sha} refs/heads/test {'0' * 40}\n",
+                          input=f"refs/heads/test {sha} {ref} {'0' * 40}\n",
                           capture_output=True, text=True, env={**os.environ, **env})
 
 
@@ -255,6 +255,19 @@ def test_fast_tests_run_on_pushed_commit_in_temporary_worktree(tmp_path):
     assert _worktree_count(git) == 1
 
 
+def test_only_branches_without_ci_run_tests_before_push(tmp_path):
+    """CI пропускает hh/* (test_pre_push_private_ci.py сверяет с ci.yml): там тесты идут здесь, у остальных веток — только в CI."""
+    probe = tmp_path / "probe.txt"
+    repo, sha, git = _fast_repo(tmp_path, _probe(probe, rc=1))
+    for ref in ("refs/heads/test", "refs/heads/main", "refs/heads/fix/hh/x"):
+        result = _push_hook(repo, sha, ref)
+        assert result.returncode == 0 and "запустит CI" in result.stdout, result.stderr
+        assert not probe.exists()
+    for ref in ("refs/heads/hh/x", "refs/heads/HH/x", "refs/heads/Hh/x"):
+        assert _push_hook(repo, sha, ref).returncode != 0 and probe.exists(), ref
+        probe.unlink()
+
+
 def test_red_fast_tests_cancel_the_push(tmp_path):
     repo, sha, git = _fast_repo(tmp_path, _probe(tmp_path / "probe.txt", rc=1))
     result = _push_hook(repo, sha)
@@ -280,7 +293,7 @@ def test_signal_during_fast_tests_cancels_the_push(tmp_path):
     hook = subprocess.Popen(["sh", str(repo / "install/git_pre_push.sh")], cwd=repo,
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, env=os.environ)
-    hook.stdin.write(f"refs/heads/test {sha} refs/heads/test {'0' * 40}\n")
+    hook.stdin.write(f"refs/heads/test {sha} refs/heads/hh/test {'0' * 40}\n")
     hook.stdin.close()
     deadline = time.monotonic() + 30
     while not marker.exists():

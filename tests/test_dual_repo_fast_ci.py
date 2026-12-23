@@ -85,6 +85,34 @@ def test_private_only_excludes_exported_public_tests_and_keeps_excluded_and_priv
     assert "public-ci" in note
 
 
+@pytest.mark.parametrize("change, here", [
+    ("edited", False), ("copy_of_closed", True), ("symlink", True), ("dropped_line", True), ("no_base", True)])
+def test_changed_open_test_runs_once_unless_the_cloud_may_lack_it(tmp_path, monkeypatch, change, here):
+    """Изменённый открытый тест идёт только в public-ci; здесь — когда preview мог его не взять."""
+    path = "tests/test_open_exported.py"
+    closed = "def test_closed(): assert 1\n"
+    base = _make_git_tree(tmp_path, conf_text=DEFAULT_CONF, extra_files={"tests/test_priv_affected.py": closed})
+    target = tmp_path / path
+    target.write_text(closed if change == "copy_of_closed" else "def test_edited(): assert 2\n", encoding="utf-8")
+    if change == "symlink":
+        target.unlink()
+        target.symlink_to("test_priv_affected.py")
+    if change == "dropped_line":
+        (tmp_path / ".github/repo-split.conf").write_text(DEFAULT_CONF.replace(f"INCLUDE={path}\n", ""), encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "pr"], cwd=tmp_path, check=True)
+    rft = _load_rft()
+    monkeypatch.setattr(rft, "ROOT", tmp_path)
+    monkeypatch.setattr(rft, "PRIVATE_SMOKE", ("tests/test_priv_smoke.py",))
+    monkeypatch.setattr(rft, "_changed_files", lambda b: [path])
+    for full in (True, False):
+        monkeypatch.setattr(
+            rft, "_run_selector", lambda files, full=full: SimpleNamespace(full=full, why_full=["x"], selected=[path])
+        )
+        targets, _ = rft.select_fast_targets("" if change == "no_base" else base, private_only=True)
+        assert (path in targets) is here, (change, full)
+
+
 def test_private_only_reads_base_conf_so_new_pr_test_is_never_skipped(tmp_path, monkeypatch):
     base = _make_git_tree(tmp_path, conf_text=DEFAULT_CONF)
     # PR adds a brand-new test and registers it in PR's repo-split.conf, but base does not export it yet.
@@ -326,4 +354,4 @@ def test_private_only_runs_every_test_of_a_dropped_line(tmp_path, monkeypatch, n
     targets, _ = rft.select_fast_targets(base, private_only=True)
     for name in ("test_a.py", "with space/test_b.py"):
         assert (f"tests/o/{name}" in targets) is private, name
-    assert "tests/o/test_new.py" in targets  # изменённый тест всегда идёт и в закрытом прогоне
+    assert "tests/o/test_new.py" in targets  # новый файл идёт в закрытом прогоне

@@ -124,11 +124,15 @@ PY
             exit 1
         fi
     fi
-    # Быстрый набор тестов, как шаг tests дневного CI: на точном отправляемом коммите во
+    # Тесты идут один раз: закрытые — в CI репозитория, открытые — в public-ci, без них слияния
+    # нет. Здесь они нужны только веткам hh/*, где CI не запускается вовсе (ci.yml).
+    # Быстрый набор тестов hh/*: на точном отправляемом коммите во
     # временном отдельном worktree (не рабочая копия), с временным HOME, без stdin хука.
     fast=.github/checks/run_fast_tests.py
     if [ "${HW_PREPUSH_FAST:-1}" = 0 ]; then
         echo "pre-push: быстрые тесты выключены (HW_PREPUSH_FAST=0), пропущено"
+    elif [ "${remote_ref#refs/heads/[hH][hH]/}" = "$remote_ref" ]; then  # startsWith в Actions не различает регистр
+        echo "pre-push: тесты $remote_ref запустит CI, здесь не повторяются"
     elif [ ! -f "$tmp/tree/$fast" ]; then
         echo "pre-push: в $local_ref нет $fast, быстрые тесты пропущены"
     elif ! base=$(git rev-parse --verify -q 'refs/remotes/origin/main^{commit}'); then

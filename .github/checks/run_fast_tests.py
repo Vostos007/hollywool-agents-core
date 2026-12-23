@@ -225,6 +225,28 @@ def _exported_public_tests(root: pathlib.Path, known_files: list[str], conf_ref:
     return {src for pub, src in pub_to_src.items() if _is_test_file(pub)}
 
 
+def _only_here(root: pathlib.Path, changed: list[str], base_ref: str) -> set[str]:
+    """Изменённые файлы, которых в облаке может не быть. Preview не берёт точную копию закрытого
+    файла (pr_lists в export.sh); здесь отбор строже: любое содержимое, которое уже есть где-то
+    в базе, новый и необычный файл остаются в закрытом прогоне."""
+    if not base_ref or set(base_ref) == {"0"}:
+        return set(changed)
+
+    def entries(ref: str) -> dict[str, tuple[str, str]]:
+        out = subprocess.run(["git", "ls-tree", "-r", "-z", ref], cwd=root, capture_output=True, check=True).stdout
+        rows = (row.split("\t", 1) for row in out.decode("utf-8", "surrogateescape").split("\0") if row)
+        return {path: (meta.split()[0], meta.split()[2]) for meta, path in rows}
+
+    base = entries(base_ref)
+    known = {blob for _mode, blob in base.values()}
+    parents = subprocess.run(["git", "rev-parse", "HEAD^@"], cwd=root, capture_output=True, text=True, check=True)
+    if len(parents.stdout.split()) > 1:  # merge-коммит PR: база preview — его первый родитель
+        known |= {blob for _mode, blob in entries("HEAD^1").values()}
+    head = entries("HEAD")
+    return {path for path in changed
+            if path not in head or path not in base or head[path][0] not in ("100644", "100755") or head[path][1] in known}
+
+
 def _is_test_file(rel: str) -> bool:
     name = pathlib.Path(rel).name
     return rel != "tools/test_select.py" and (
@@ -259,9 +281,9 @@ def select_fast_targets(
     if private_only:
         conf_ref = base_ref if split_conf_ref is None else split_conf_ref
         known_files = list(dict.fromkeys([*test_select.tracked(ROOT), *[p for p in changed if (ROOT / p).is_file()]]))
-        # Изменённый тест идёт и здесь: preview не берёт точную копию закрытого файла, и тест,
-        # перенесённый в открытую папку, иначе не запустился бы нигде.
-        public_tests = _exported_public_tests(ROOT, known_files, conf_ref) - set(changed)
+        # Открытый изменённый тест идёт только в облаке. Здесь остаётся тот, которого там может не
+        # быть (_only_here): иначе он не запустился бы нигде.
+        public_tests = _exported_public_tests(ROOT, known_files, conf_ref) - _only_here(ROOT, changed, base_ref)
 
     if not filtered:
         chosen = sorted(smoke_set)
