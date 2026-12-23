@@ -17,10 +17,11 @@ import hw_run
 # +2 строки 16.12.2026 — Gemini через pi (hydrogen-pi, neon-pi), временно до 09.01.2027.
 # +1 строка 22.12.2026 — gpt-6.3-astra у astra-codex, рядом с 6.2 (отрисовка, владелец).
 # +2 строки 22.12.2026 — opus 5.5 рядом с 5.6 у opus-claude и opus-cursor.
-# JSON считает только строки моделей (71). Текст — на одну больше: в конце блока идёт строка
+# +2 строки 23.12.2026 — sonnet 5.5 рядом с 5.6 у sonnet-claude и sonnet-cursor.
+# JSON считает только строки моделей (73). Текст — на одну больше: в конце блока идёт строка
 # состояния обзора моделей («обзор моделей: …»), это не модель.
-MAX_SHORT_JSON_ROWS = 71
-MAX_SHORT_TEXT_ROWS = 72
+MAX_SHORT_JSON_ROWS = 73
+MAX_SHORT_TEXT_ROWS = 74
 
 
 @pytest.mark.parametrize("all_models", [False, True])

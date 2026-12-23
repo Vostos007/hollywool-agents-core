@@ -229,7 +229,7 @@ models:
   - id: cursor-sonnet
     can: [reviewer]
     cost: mid
-    note: "малая квота cursor — не для повседневной работы, только на всякий случай; Claude Sonnet 5.5 через cursor-agent, только hw-run review"
+    note: "малая квота cursor — не для повседневной работы, только на всякий случай; Claude Sonnet 5.6 через cursor-agent, только hw-run review"
   - id: cursor-haiku
     can: [reviewer]
     cost: cheap
@@ -676,6 +676,8 @@ models:
 
   - id: sonnet-claude
     can: [worker, reviewer]
+    # Владелец 23.12.2026: «добавь в художники модель sonnet latest» (--kind render). worker_kinds не
+    # нужен: роль worker уже есть. Причина и потолок доли claude (ADR 0004) те же, что у opus-claude.
     cost: mid
     note: "Claude Sonnet через claude -p; воркер последнего резерва (ADR 0004)"
     hw_run:

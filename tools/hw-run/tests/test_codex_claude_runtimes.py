@@ -28,7 +28,7 @@ ROUTES = {  # agent -> (program, role set, cost, family, model of the recipe)
     "terra-codex": ("codex", ["worker", "reviewer"], "mid", "terra", "gpt-6.1-terra"),
     "luna-codex": ("codex", ["worker"], "cheap", "luna", "gpt-6-luna"),
     "opus-claude": ("claude", ["reviewer", "orchestrator"], "expensive", "opus", "claude-opus-5-6"),
-    "sonnet-claude": ("claude", ["worker", "reviewer"], "mid", "sonnet", "claude-sonnet-5-5"),
+    "sonnet-claude": ("claude", ["worker", "reviewer"], "mid", "sonnet", "claude-sonnet-5-6"),
     "haiku-claude": ("claude", ["worker", "reviewer"], "cheap", "haiku", "claude-haiku-5-5"),
 }
 
@@ -51,6 +51,16 @@ def test_previous_opus_stays_selectable_by_name(canon, agent, effort, runtime):
     assert plan["resolved_model_id"] == runtime
     assert not [w for w in plan.get("warnings") or [] if "effort" in w]
     assert hw_run.resolve_plan(agent, task_mode="review")["resolved_model_id"].startswith("claude-opus-5-6")
+
+
+@pytest.mark.parametrize("agent,effort,runtime", [
+    ("sonnet-claude", None, "claude-sonnet-5-5"),
+    ("sonnet-cursor", "high", "claude-sonnet-5-5-high"),
+    ("cursor-sonnet", "high", "claude-sonnet-5-5-high"),
+])
+def test_previous_sonnet_stays_selectable_by_name(canon, agent, effort, runtime):
+    assert hw_run.resolve_plan(agent, "claude-sonnet-5-5", effort, task_mode="review")["resolved_model_id"] == runtime
+    assert hw_run.resolve_plan(agent, task_mode="review")["resolved_model_id"].startswith("claude-sonnet-5-6")
 
 
 # --- slice 1: registry data -------------------------------------------------------------------------
@@ -215,6 +225,15 @@ def test_render_goes_through_the_command(canon, tmp_path, capsys):
     capsys.readouterr()
     assert hw_run.main([*run, "--agent", "opus-claude", "hi"]) == 2
     assert "claude_worker_reason_required" in capsys.readouterr().out
+
+
+def test_sonnet_draws_on_the_newest_version(canon):
+    """Владелец 23.12.2026: «добавь в художники модель sonnet latest»."""
+    hw_run.check_route_role("sonnet-claude", "implementation", "render")
+    plan = hw_run.resolve_plan("sonnet-claude", task_mode="implementation", work_kind="render")
+    assert plan["resolved_model_id"] == "claude-sonnet-5-6"
+    with pytest.raises(hw_run.HwRunError, match="claude-worker-reason"):
+        hw_run.check_claude_worker(plan, "implementation", None)
 
 
 @pytest.mark.parametrize("agent,mode,kind,role", [

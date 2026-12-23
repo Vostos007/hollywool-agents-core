@@ -18,6 +18,8 @@
 `render` — отрисовка (Blender, Figma, Canva). Только на ней воркерами могут быть `astra-codex` и
 `opus-claude`, только по имени и только на модели по умолчанию (новейшей): `--agent astra-codex --kind render`, для opus ещё `--claude-worker-reason` (`worker_kinds` в `roster.yaml`, владелец 22.12.2026).
 Подбор `auto` и `suggest` их не берёт.
+Третий художник — `sonnet-claude` на Sonnet 5.6 (владелец 23.12.2026): `--agent sonnet-claude --kind render --claude-worker-reason <почему>`.
+Он и так воркер, поэтому `worker_kinds` ему не нужен; потолок доли claude (ADR 0004) общий с opus.
 
 Вид работы — что делало задание: `bugfix, feature, refactor, review, check, docs, infra,
 data, chore, research` и с #672 — `council` (ответ участника совета: в квитанции он есть,

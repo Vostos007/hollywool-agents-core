@@ -151,7 +151,7 @@ def block(clock):
 
 
 def block_sonnet_carriers(clock):
-    """Модель claude-sonnet-5-5 с 30.11.2026 едёт и через программу claude (sonnet-claude; ключ
+    """Модель семейства sonnet с 30.11.2026 едёт и через программу claude (sonnet-claude; ключ
     квоты там — сама модель, без пула): закрыты обе квоты, иначе подсказка законно берёт
     открытого носителя."""
     block(clock)
@@ -1768,7 +1768,7 @@ def test_without_pool_only_actual_model_is_blocked(fleet, tmp_path, clock):
         next(e for e in data["models"] if e["id"] == "sonnet-cursor")["hw_run"].pop("quota_pool")
     change_roster(fleet, changes)
     run(fleet, tmp_path)
-    assert set(clock.active()) == {"claude-sonnet-5-5"}
+    assert set(clock.active()) == {"claude-sonnet-5-6"}
     assert any(r["available"] for r in hw_run.available_models("opus-cursor"))
 
 

@@ -52,6 +52,8 @@ models:
     runtimes: [cursor-agent, claude]
   claude-opus-5-5:
     runtimes: [cursor-agent, api, claude, agy]
+  claude-sonnet-5-6:   # 23.12.2026: каталоги claude и cursor-agent; в agy ещё нет
+    runtimes: [cursor-agent, claude]
   claude-sonnet-5-5:
     runtimes: [cursor-agent, api, claude, agy]
   claude-haiku-5-5:   # 30.11.2026: id Claude Code (программа claude) семейства haiku, как claude-opus-5-5/claude-sonnet-5-5
@@ -112,6 +114,16 @@ models:
   claude-opus-5-5-xhigh:
     runtimes: [cursor-agent]
   claude-opus-5-5-max:
+    runtimes: [cursor-agent]
+  claude-sonnet-5-6-low:
+    runtimes: [cursor-agent]
+  claude-sonnet-5-6-medium:
+    runtimes: [cursor-agent]
+  claude-sonnet-5-6-high:
+    runtimes: [cursor-agent]
+  claude-sonnet-5-6-xhigh:
+    runtimes: [cursor-agent]
+  claude-sonnet-5-6-max:
     runtimes: [cursor-agent]
   claude-sonnet-5-5-low:
     runtimes: [cursor-agent, agy]
@@ -638,16 +650,17 @@ families:
             efforts: {}
   sonnet:
     vendor: claude
-    latest: claude-sonnet-5-5
+    latest: claude-sonnet-5-6
     recipes:
+      # В каталоге agy пока только 5.5: версия записана явно, вернуть {latest}, когда появится 5.6.
       agy:
-        default_model: '{latest}'
+        default_model: 'claude-sonnet-5-5'
         models:
-          '{latest}':
+          'claude-sonnet-5-5':
             efforts:
-              low: '{latest}-low'
-              medium: '{latest}-medium'
-              high: '{latest}-high'
+              low: 'claude-sonnet-5-5-low'
+              medium: 'claude-sonnet-5-5-medium'
+              high: 'claude-sonnet-5-5-high'
             default_effort: high
       cursor-agent:
         default_model: '{latest}'
@@ -660,10 +673,20 @@ families:
               xhigh: '{latest}-xhigh'
               max: '{latest}-max'
             default_effort: medium
+          claude-sonnet-5-5:
+            efforts:
+              low: claude-sonnet-5-5-low
+              medium: claude-sonnet-5-5-medium
+              high: claude-sonnet-5-5-high
+              xhigh: claude-sonnet-5-5-xhigh
+              max: claude-sonnet-5-5-max
+            default_effort: medium
       claude:
         default_model: '{latest}'
         models:
           '{latest}':
+            efforts: {}
+          claude-sonnet-5-5:   # прежняя версия: явный выбор остаётся
             efforts: {}
   haiku:
     vendor: claude

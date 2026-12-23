@@ -32,7 +32,7 @@
 | ds-flash-free-oc | opencode2 | opencode | ds-flash-free | opencode/deepseek-v4.1-flash-free | free | worker |
 | ds-flash-pi | pi | deepseek | ds-flash | deepseek-flash | paid | worker, reviewer |
 | opus-cursor | cursor-agent | cursor | opus | claude-opus-5-6-medium | expensive | reviewer |
-| sonnet-cursor | cursor-agent | cursor | sonnet | claude-sonnet-5-5-medium | mid | reviewer |
+| sonnet-cursor | cursor-agent | cursor | sonnet | claude-sonnet-5-6-medium | mid | reviewer |
 | haiku-cursor | cursor-agent | cursor | haiku | claude-haiku-5-5-thinking-medium | cheap | reviewer |
 | grok-cursor | cursor-agent | cursor | grok | grok-4.7-high | mid | reviewer |
 | glm-flash-pi | pi | zai-coding-cn | glm-flash | glm-5.3-flash | cheap | worker |
@@ -54,7 +54,7 @@
 | terra-codex | codex | openai | terra | gpt-6.1-terra | mid | worker, reviewer |
 | luna-codex | codex | openai | luna | gpt-6-luna | cheap | worker |
 | opus-claude | claude | anthropic | opus | claude-opus-5-6 | expensive | reviewer, orchestrator |
-| sonnet-claude | claude | anthropic | sonnet | claude-sonnet-5-5 | mid | worker, reviewer |
+| sonnet-claude | claude | anthropic | sonnet | claude-sonnet-5-6 | mid | worker, reviewer |
 | haiku-claude | claude | anthropic | haiku | claude-haiku-5-5 | cheap | worker, reviewer |
 
 Маршруты `codex` и `claude` (ADR 0004, билет 05): роль проверяется по `can` до плана и запуска —
@@ -439,6 +439,11 @@ max и ultra — только с явным `--effort`.
 только 5.5, поэтому в рецепте agy версия записана явно; когда 5.6 там появится, вернуть `{latest}`.
 Обзор моделей сам эту версию не нашёл: он понимает версию через точку (`6.3`), а у Claude она через
 дефис (`5-6`). Новые версии claude поэтому вводятся вручную.
+
+### Sonnet 5.6 (23.12.2026)
+
+`latest` семейства sonnet — `claude-sonnet-5-6` для claude и cursor-agent, по той же схеме, что Opus 5.6:
+в рецепте agy явно записана 5.5, прежняя версия доступна по имени.
 
 ## Быстрые режимы
 
