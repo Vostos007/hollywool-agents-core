@@ -436,14 +436,14 @@ orchestration:
     kind: own
     source: hollywool-agents
     version: "5"
-    sha256: "9d240da924811487c5bbb338694486a4f76ac95b061d8499f587b1ce3d784635"
+    sha256: "910cdbda2417930aa7beb4f8536080b4af952710594458913601fc3d81acc647"
 
   - name: hw-run-scores
     path: tools/hw-run/hw_scores.py
     kind: own
     source: hollywool-agents
     version: "2"
-    sha256: "aadf2637315c898e413e3f25c35984761358edbc1c356ba05739d08acd945689"
+    sha256: "8f5f64eafa16f5ab4cfd6bfd41abc74c65942f06ebc448f4cf81c13e12135f17"
 
   - name: hw-run-work-stats
     path: tools/hw-run/hw_work_stats.py
@@ -591,7 +591,7 @@ tools:
     kind: own
     source: hollywool-agents
     version: "10"
-    sha256: "717cedb48c0719c989683711f36d57211a4ef0f597e7694b73947431ed2c5ba6"
+    sha256: "4a82d580dfa69589a738d2bf981f5372f6ea164089140b2394175e812d8ebe41"
 
   # Ящик замечаний ревью в PR (канон pr-review-dialog): приём событий, сверка
   # пропущенного, ответы с квитанциями, блокеры и напоминания. Адаптеры gh/orca
@@ -622,7 +622,7 @@ tools:
     kind: own
     source: hollywool-agents
     version: "1"
-    sha256: "07844cbf0366b58e6408db88970caacee60b8cec199712621fb331dfe9967eae"
+    sha256: "b6c913f873c6dd50b9528e1f96acd519eea191dda9ac4f45864cdd3544354b94"
 
   - name: hw-run-models-stale-check
     path: tools/hw-run/models_stale_check.py

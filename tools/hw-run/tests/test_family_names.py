@@ -370,12 +370,14 @@ def test_scoring_ladders_and_fallbacks_follow_the_method(source):
     composer = ("composer-cursor", key("composer", "cursor-agent"))
     terra_pi, sol_pi = ("terra-pi", terra), ("sol-pi", sol)
     grok_cursor = ("grok-cursor", grok)
+    # Owner 22.12.2026: hermes (paid OpenAI API under a monthly cap) is the first replacement of glm-pi
+    hermes = ("hermes", key("luna", "hermes"))
     haiku_claude = ("haiku-claude", key("haiku", "claude"))
     sonnet_claude = ("sonnet-claude", key("sonnet", "claude"))
     assert actual_fallback == {
         # claude workers are the last resort (ADR 0004): always the last two of code/large
-        "code": [hydrogen, composer, terra_pi, sol_pi, haiku_claude, sonnet_claude],
-        "large": [("orch-argon-agy", key("orch-argon", "agy")), terra_pi, sol_pi, composer, haiku_claude, sonnet_claude],
+        "code": [hermes, hydrogen, composer, terra_pi, sol_pi, haiku_claude, sonnet_claude],
+        "large": [hermes, ("orch-argon-agy", key("orch-argon", "agy")), terra_pi, sol_pi, composer, haiku_claude, sonnet_claude],
         "check": [hydrogen, grok_cursor, terra_pi],
         "review": [grok_cursor, sol_pi, terra_pi],
     }
@@ -425,7 +427,8 @@ def test_agy_models_are_help_and_second_opinion_not_main_rungs(source):
     for kind in ("code", "large", "check"):
         assert set(agy_defaults.values()).isdisjoint(config["ladder"][kind]), kind
     assert config["ladder"]["review"][0] == agy_defaults["agy-argon"]  # second opinion after mandatory Codex
-    assert config["fallback"]["code"][0] == "hydrogen-agy" and config["fallback"]["large"][0] == "orch-argon-agy"
+    assert config["fallback"]["code"][:2] == ["hermes", "hydrogen-agy"]
+    assert config["fallback"]["large"][:2] == ["hermes", "orch-argon-agy"]
 
 
 @pytest.mark.parametrize("task_type,agent", [

@@ -564,6 +564,8 @@ def render(data, entries, *, now=None, jobs=None):
     for entry in entries:
         quota = (entry.get('hw_run') or {}).get('quota')
         agent = entry.get('id')
+        if (entry.get('hw_run') or {}).get('paid_route'):
+            continue  # платный маршрут не «без учёта»: его строку с потолком пишет spend_cap
         if (quota in QUOTA_KEYS and isinstance(agent, str)
                 and _NAME.fullmatch(agent)
                 and not agent.startswith(_TOKEN_PREFIXES)):

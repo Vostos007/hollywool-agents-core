@@ -21,12 +21,13 @@ models:
   gemini-4-argon-high:
     runtimes: [agy]
   gpt-6-luna:
-    runtimes: [codex, pi, api]
+    runtimes: [codex, pi, api, hermes]
     cost: paid
   gpt-6.1-terra:
-    runtimes: [pi, codex]
+    runtimes: [pi, codex, hermes]
     min_version: 6
     roles: [terra_worker]
+    paid_runtimes: [hermes]
   gpt-5.6-terra:
     runtimes: [pi]
   opencode/deepseek-v4.1-flash-free:
@@ -192,7 +193,7 @@ models:
     runtimes: [agy]
 hw_run_kits:
   full:
-    programs: [pi, cursor-agent, opencode2, agy, codex, claude]
+    programs: [pi, cursor-agent, opencode2, agy, codex, claude, hermes]
   bare:
     programs: [pi]
     unavailable:
@@ -201,6 +202,7 @@ hw_run_kits:
       opencode2: "флагов сужения у run нет (opencode2 run --help); конфиг читает сервер программы: в implementation общая фоновая служба, в review приватный (--standalone); review идёт в песочнице (bwrap), секция mcp конфига в review вычищается целиком"
       codex: "флагов сужения контекста у exec нет (codex exec --help, 30.11.2026): AGENTS.md и ~/.codex/config.toml читаются; --ignore-user-config отключает только config.toml (аутентификация остаётся), --ephemeral не пишет сессию; эффект без запуска не проверен; в review HOME изолирован (bwrap), папка программы доступна через overlay"
       claude: "механизм сужения есть (claude --help, 30.11.2026): --bare — без auto-discovery CLAUDE.md, хуков, плагинов и auto-memory, --disable-slash-commands — без скиллов и команд; --bare меняет и аутентификацию (только ANTHROPIC_API_KEY), без живого запуска не проверено — комплект не собран; в review HOME изолирован (bwrap), папка программы доступна через overlay"
+      hermes: "сужать почти нечего (hermes chat --help, 23.12.2026): --ignore-rules убирает AGENTS.md и память; свой пустой HERMES_HOME задания уже без MCP, памяти и чужих скиллов, инструменты — terminal и file; AGENTS.md проекта нужен исполнителю"
     flags:
       pi: [--no-context-files, --no-skills, --no-mcp]
     skills:
@@ -448,10 +450,22 @@ families:
               high: high
               xhigh: xhigh
             default_effort: low
+      hermes:
+        default_model: '{latest}'
+        models:
+          '{latest}':
+            efforts:
+              low: low
+              medium: medium
+              high: high
+              xhigh: xhigh
+              max: max
+            default_effort: low
     speeds:
     - fast
     paid_runtimes:
     - pi
+    - hermes
   terra:
     vendor: gpt
     latest: gpt-6.1-terra
@@ -499,8 +513,21 @@ families:
               high: high
               xhigh: xhigh
             default_effort: low
+      hermes:
+        default_model: '{latest}'
+        models:
+          '{latest}':
+            efforts:
+              low: low
+              medium: medium
+              high: high
+              xhigh: xhigh
+              max: max
+            default_effort: low
     speeds:
     - fast
+    paid_runtimes:
+    - hermes
   ds-flash-free:
     vendor: deepseek
     latest: opencode/deepseek-v4.1-flash-free

@@ -166,6 +166,12 @@ def main() -> int:
             catalogs[cli] = catalog_ids(cli, output)
             print(f"{cli}: catalog OK ({len(catalogs[cli])} ids)")
     for entry in roster_entries():
+        cli = (entry.get("hw_run") or {}).get("cli")
+        if cli not in COMMANDS:
+            # hermes (issue #1124): каталога CLI нет, рецепт и деньги держит реестр —
+            # живой проверки принадлежности не существует, строка не падает
+            print(f"{entry['id']} | {cli} | - | - | нет команды каталога (реестр)")
+            continue
         row = check_entry(entry, catalogs)
         status = "MISSING: " + ", ".join(row["missing"]) if row["missing"] else "YES"
         failed |= bool(row["missing"])

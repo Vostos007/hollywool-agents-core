@@ -4400,17 +4400,22 @@ def route_role_refusal(entry: dict, task_type: str, task_mode: str | None, model
 
 def route_refusal(entry: dict, task_type: str, task_mode: str | None, model=None, *, roles=_UNSET) -> str | None:
     """Причина, по которой маршрут недопустим для подсказки и подмены, или None: недоступный, без
-    роли (route_role_refusal), платный и быстрый маршрут. Программа роли не решает (opencode2 под
-    review идёт с `--standalone` внутри песочницы — 30.11). Подсказка и подмена — выбор, не запрет:
-    прямой запуск (hw_run._check_route) жёстко требует reviewer; без worker правка идёт
-    с предупреждением, кроме codex и claude (ADR 0004)."""
+    роли (route_role_refusal), платный и быстрый маршрут. Платный маршрут допустим только с
+    узким допуском (issue #1124: программа hermes, провайдер openai-api) и меткой paid_auto у самой
+    записи: hermes-terra её не имеет и запускается только по имени; остальные платные закрыты.
+    Программа роли не решает (opencode2 под review идёт с `--standalone` внутри песочницы —
+    30.11). Подсказка и подмена — выбор, не запрет: прямой запуск (hw_run._check_route)
+    жёстко требует reviewer; без worker правка идёт с предупреждением, кроме codex и
+    claude (ADR 0004)."""
     if entry.get("available") is False:
         return "агент недоступен (available: false)"
     reason = route_role_refusal(entry, task_type, task_mode, model, roles=roles)
     if reason is not None:
         return reason
     block = entry.get("hw_run") or {}
-    if entry.get("cost") == "paid":
+    import hw_run
+
+    if entry.get("cost") == "paid" and not hw_run.paid_auto_allowed(block):
         return "платный маршрут"
     if block.get("speed") or str(entry.get("id") or "").endswith(("-fst", "-ufst")):
         return "быстрый маршрут"
@@ -4584,10 +4589,10 @@ def pick_agent_and_effort(entries: list[dict], model: str, task_type: str,
     spec = best_entry["hw_run"]["models"][model] or {}
     efforts = spec.get("efforts") or {}
     if task_type in ("code", "large", "review"):
-        # Тот же выбор, что у запуска (_resolve_plan): у agy умолчание ростера сильнее общего
+        # Тот же выбор, что у запуска (_resolve_plan): у agy и hermes умолчание ростера сильнее общего
         # правила; иначе ревью — medium, если он есть, остальное — #664.
         roster_default = spec.get("default_effort")
-        if best_entry["hw_run"].get("cli") == "agy" and isinstance(roster_default, str) \
+        if best_entry["hw_run"].get("cli") in ("agy", "hermes") and isinstance(roster_default, str) \
                 and roster_default in efforts:
             return best_entry["id"], roster_default
         mode = "review" if task_type == "review" else None

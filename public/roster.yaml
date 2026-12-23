@@ -494,6 +494,27 @@ models:
       provider: anthropic
       quota: claude
       family: haiku
+  - id: hermes
+    can: [worker]
+    cost: paid
+    hw_run:
+      cli: hermes
+      provider: openai-api
+      paid_route: openai-api
+      paid_auto: true
+      quota: none
+      quota_pool: openai-api
+      family: luna
+  - id: hermes-terra
+    can: [worker]
+    cost: paid
+    hw_run:
+      cli: hermes
+      provider: openai-api
+      paid_route: openai-api
+      quota: none
+      quota_pool: openai-api
+      family: terra
 hw_run_aliases:
   glm-5.3: glm-oc
   glm-flash: glm-flash-oc
@@ -510,6 +531,29 @@ hw_run_aliases:
   cursor-haiku: haiku-cursor
   grok: grok-cursor
   cursor-auto: auto-cursor
+hermes:
+  secrets:
+    project: shared-services
+    env: dev
+    paths: [/hermes-worker, /hermes-worker-2]
+    key: OPENAI_API_KEY
+  spend:
+    cap_usd_per_month: 300
+    max_turns: 220
+    window_tokens: 262144
+    prices:
+      gpt-6-luna:
+        input: 0.10
+        cached_input: 0.01
+        cache_write: 0.125
+        output: 0.50
+        job_cap_usd: 1
+      gpt-6.1-terra:
+        input: 1.00
+        cached_input: 0.05
+        cache_write: 1.25
+        output: 5.00
+        job_cap_usd: 5
 scoring:
   min_samples: 5
   threshold: 0.7
@@ -526,8 +570,8 @@ scoring:
     'family:argon@agy': 0.15
     'family:terra@pi': 0.2
   fallback:
-    code: [hydrogen-agy, composer-cursor, terra-pi, sol-pi, haiku-claude, sonnet-claude]
-    large: [orch-argon-agy, terra-pi, sol-pi, composer-cursor, haiku-claude, sonnet-claude]
+    code: [hermes, hydrogen-agy, composer-cursor, terra-pi, sol-pi, haiku-claude, sonnet-claude]
+    large: [hermes, orch-argon-agy, terra-pi, sol-pi, composer-cursor, haiku-claude, sonnet-claude]
     check: [hydrogen-agy, grok-cursor, terra-pi]
     review: [grok-cursor, sol-pi, terra-pi]
   ladder:

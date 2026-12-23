@@ -3,8 +3,8 @@
 ## Правило имени
 
 Имя имеет вид `<семейство>-<программа>[-fst|-ufst]`, строчными буквами.
-Программы обозначаются `pi`, `oc` (только opencode2), `agy`, `cursor`, `codex` и `claude`
-(последние две — с 30.11.2026, ADR 0004).
+Программы обозначаются `pi`, `oc` (только opencode2), `agy`, `cursor`, `codex`, `claude`
+(обе — с 30.11.2026, ADR 0004) и `hermes` (с 23.12.2026, #1124).
 Усилие задаётся `--effort` и записывается в квитанцию, в имя оно не входит.
 `agy` и `agy-argon` сохраняются как исключения для существующих маршрутов Gemini.
 Новые маршруты agy называются по правилу: `hydrogen-agy`, `orch-argon-agy` (13.11.2026).
@@ -20,6 +20,8 @@
 | Имя | Программа | Провайдер | Семейство | Текущий id | Цена | Роль |
 |---|---|---|---|---|---|---|
 | glm-pi | pi | zai-coding-cn | glm | glm-5.3 | cheap | worker |
+| hermes | hermes | openai-api | luna | gpt-6-luna | paid | worker |
+| hermes-terra | hermes | openai-api | terra | gpt-6.1-terra | paid | worker |
 | agy | agy | google | gemini-flash | gemini-3.8-flash-high | cheap | worker, reviewer |
 | agy-argon | agy | google | argon | gemini-4-argon-high | cheap | reviewer |
 | hydrogen-agy | agy | google | hydrogen | gemini-4-hydrogen-high | cheap | worker, reviewer |
@@ -58,8 +60,8 @@
 | haiku-claude | claude | anthropic | haiku | claude-haiku-5-5 | cheap | worker, reviewer |
 
 Маршруты `codex` и `claude` (ADR 0004, билет 05): роль проверяется по `can` до плана и запуска —
-`implementation` требует `worker`, `review` требует `reviewer` (opus-claude и astra-codex никогда не
-воркеры, luna-codex никогда не проверяющий). Воркеры claude (`haiku-claude`, `sonnet-claude`) — последний
+`implementation` требует `worker`, `review` требует `reviewer` (opus-claude и astra-codex — не
+воркеры, кроме рисования `--kind render`; luna-codex никогда не проверяющий). Воркеры claude (`haiku-claude`, `sonnet-claude`) — последний
 резерв: прямой запуск правками требует `--claude-worker-reason <почему>` (записывается в квитанцию как
 `claude_worker_reason`), замена при исчерпании `scoring.fallback` идёт и без него; в обоих случаях
 запуск проходит проспективную долю — `(claude_impl_7d + 1) / (total_impl_7d + 1) ≤ 10%` по записям
@@ -68,6 +70,27 @@ opus-claude, не считаются). Отказ — код 2, JSON с точн
 уровней усилия: вывод программы (`--output-format json`, 2.1.332) их не сообщает. Явный
 `--effort` отклоняется до запуска. Модель по-прежнему проверяется по выводу программы.
 `luna-codex` наследует денежный запрет реестра для gpt-6-luna, как `luna-pi` и `luna-oc`.
+
+## Программа hermes: платный API OpenAI (#1124)
+
+`hermes` — первая замена `glm-pi` для кода (`scoring.fallback`: code, large); `hermes-terra` включают
+только по имени, когда luna не тянет: без метки `paid_auto: true` подбор и замена платный маршрут не берут.
+Обе — только исполнители. Вся настройка — блок `hermes:` в `roster.yaml`:
+
+- **Потолок** $300 за календарный месяц UTC. До запуска бронируется предел задания с запасом; не
+  помещается — отказ, замена идёт дальше. Расход и брони показывает `hw-run limits`.
+  Журнал — `~/.local/state/hw-run/hermes-spend.jsonl`; больше 1 МиБ — закрытые прошлые месяцы уходят
+  в `hermes-spend.archive-*.jsonl` рядом.
+- **Предел задания** $1 (luna) и $5 (terra): `hw-run` раз в 5 секунд читает расход из `state.db`
+  задания и останавливает Hermes заранее — на $0,74 и $2,38: остаток держит запас на последние запросы.
+  Суммы — расчёт по токенам и ценам из `roster.yaml`, а не счёт OpenAI. Предел ходов — 220; упёрлось — `turn_limit`, это не успех.
+- **Ключи** — в Infisical, по одному в папке из `secrets.paths`. Квота кончилась или ключ отвергнут —
+  папка отдыхает сутки, следующее задание берёт другую. Вернуть раньше:
+  `hw-run limits clear hermes-key-<папка>`. Нет ключа — Hermes пропускается.
+- **Чего защита не видит:** расход того же бонуса вне `hw-run` (Михалыч) и правку цифр внутри `state.db`
+  самим исполнителем. Поэтому журнал сверяют с кабинетом OpenAI.
+- Hermes работает с `--yolo` и без песочницы, как прочие исполнители `hw-run` (решение владельца
+  28.10.2026). `~/.hermes` и `/etc/hermes` не читаются: у задания свой `HERMES_HOME`.
 
 `luna-pi` сохраняет существующий денежный запрет реестра для gpt-6-luna.
 Каталог pi знает модель, но hw-run не разрешает платный маршрут.
@@ -91,7 +114,8 @@ Composer, Auto и Grok в запас не входят. `models` показыв�
 пекинской дате при `now` следующего дня): такой штамп не отбрасывается.
 
 `task` заменяет заблокированную модель по `scoring.fallback` из roster.
-Платные и быстрые модели никогда не попадают в замену, даже с `--fast-ok`.
+Платные и быстрые модели никогда не попадают в замену, даже с `--fast-ok`; единственное исключение —
+запись с меткой `paid_auto: true` (`hermes`, под потолком месяца).
 При первом обнаружении возможен один повтор в том же job_id в git-папке.
 Для повтора нужны пустой ответ, ненулевой код и отсутствие использованных инструментов
 во всём потоке. HEAD и `git status --porcelain --ignored` до и после должны совпасть.

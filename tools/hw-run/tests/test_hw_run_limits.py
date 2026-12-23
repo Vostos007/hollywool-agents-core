@@ -1443,7 +1443,9 @@ def test_monthly_reset_date_window_includes_today(days, valid):
     assert hw_run.monthly_limit_date(1, "", error, today) == (reset if valid else None)
 
 
-def test_preblocked_task_substitutes_receipts_and_scores(fleet, tmp_path, clock, capsys):
+def test_preblocked_task_substitutes_receipts_and_scores(fleet, tmp_path, clock, capsys, monkeypatch):
+    # hermes — первая замена (#1124); есть ли на машине ключ, тест не решает
+    monkeypatch.setattr(hw_run, "_hermes_fallback_reason", lambda _plan: "нет ключа")
     block(clock)
     configure(fleet, failures=0)
     requested = hw_run.resolve_plan("sonnet-cursor")["model_key"]
@@ -1459,10 +1461,10 @@ def test_preblocked_task_substitutes_receipts_and_scores(fleet, tmp_path, clock,
     request = hw_run.read_json(Path(result["job_dir"]) / "request.json")
     for key in ("requested_model", "substituted_from", "substitution_reason", "model_key"):
         assert request[key] == result[key]
-    assert capsys.readouterr().err == ("limits: unavailable\n"
+    assert capsys.readouterr().err == ("skip hermes: нет ключа\nlimits: unavailable\n"
                                        "hw-run: sonnet-cursor недоступна (лимит cursor-premium до 25.11.2026), "
                                        "запускаю composer-cursor\n")
-    assert (Path(result['job_dir']) / 'limits.log').read_text() == 'limits: unavailable\n'
+    assert (Path(result['job_dir']) / 'limits.log').read_text() == 'skip hermes: нет ключа\nlimits: unavailable\n'
     assert hw_scores.read_records()[-1]["model"] == composer["model_key"]
     assert hw_scores.cmd_score(result["job_id"], "accept")["model"] == composer["model_key"]
     events = [json.loads(line) for line in (clock.path().parent / "events/events.jsonl").read_text().splitlines()]
@@ -1831,3 +1833,22 @@ def test_review_answer_is_the_last_message(glm_env, tmp_path, first, expected):
     assert result["answer"] == expected
     assert "last_message_answer" not in read(Path(result["job_dir"]), "result.json")
     assert "earlier_messages" not in read(Path(result["job_dir"]), "result.json")
+
+
+def test_monthly_retry_skips_hermes_refused_under_the_lock(fleet, tmp_path, clock, monkeypatch):
+    """Замена посреди задания (#1124): предфильтр пустил hermes, а деньги под замком занял сосед —
+    то же задание идёт к следующему кандидату, а не кончается отказом."""
+    refused = []
+    monkeypatch.setattr(hw_run, "_hermes_fallback_reason", lambda _plan: "потолок" if refused else None)
+    monkeypatch.setattr(hw_run, "hermes_key_reason", lambda *_a: None)
+
+    def admission(_model, job_id, **_kw):
+        refused.append(job_id)
+        raise hw_run.spend_cap.SpendError("потолок месяца")
+    monkeypatch.setattr(hw_run.spend_cap, "admission", admission)
+    configure(fleet, failures=1)
+    change_roster(fleet, lambda d: d["scoring"]["fallback"].update(code=["hermes", "glm-pi"]))
+    result = run(fleet, tmp_path, workdir=committed_repo(tmp_path / "repo"))
+    assert (result["agent"], result["status"]) == ("glm-pi", "ok"), result
+    assert refused == [result["job_id"]] and len(result["attempts"]) == 1
+    assert hw_run.read_json(Path(result["job_dir"]) / "status.json")["state"] == "done"

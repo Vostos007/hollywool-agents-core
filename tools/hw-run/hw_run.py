@@ -26,7 +26,8 @@ reviewer holds its own program's token and has a shell and the internet.
 An agent's hw-run launch recipe is the `hw_run:` block of its roster.yaml entry (program, models,
 effort levels). It is separate from `launch:`, which only starts panels. A model or effort that the
 block does not list is refused before anything starts. Dated quota blocks alone permit a
-role-compatible, non-paid, non-fast replacement from scoring.fallback.
+role-compatible, non-paid, non-fast replacement from scoring.fallback; the one paid exception is an
+entry marked paid_auto (hermes), under the monthly cap of spend_cap.
 
 Every program runs with its own bypass flags (yolo / dangerously-skip-permissions / --auto /
 --approve), in review and in implementation alike (owner decision 28.10). Implementation runs
@@ -62,10 +63,12 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import contextvars
 import copy
 import errno
 import fcntl
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -83,6 +86,7 @@ import time
 import uuid
 from datetime import timedelta, timezone
 from functools import lru_cache
+from decimal import Decimal
 from pathlib import Path
 
 import yaml
@@ -91,6 +95,7 @@ import hw_events  # общий журнал проблем с потолком �
 import hw_check  # объявленная проверка после задания-правки: README tools/hw-run
 import hw_scores  # тот же каталог: оценки связок «агент+модель+уровень» (docs/HW_RUN_SCORES.md)
 import hw_limits
+import spend_cap  # денежный журнал платного API OpenAI программы hermes (issue #1124)
 import provider_slots
 from hw_process import STAT_STARTTIME, process_alive, start_ticks
 from hw_redact import LIMIT_WINDOWS_MAX, NO_LIMIT_REPLACEMENT, auto_owner, limit_refusal_message
@@ -503,9 +508,11 @@ ADAPTER_ENV = {}
 
 # Programs hw-run can start. codex and claude joined on 30.11.2026 (ADR 0004): their roster
 # routes are bounded by role (check_route_role), a claude worker also by the last-resort rule and
-# the prospective share (claude_worker_share in hw_scores). No program is banned by name.
-HW_RUN_CLIS = ("pi", "cursor-agent", "opencode2", "agy", "codex", "claude")
-ROLE_CHECKED_CLIS = ("codex", "claude")
+# the prospective share (claude_worker_share in hw_scores). hermes joined on 23.12.2026
+# (issue #1124): платный API OpenAI, только воркер, деньги — spend_cap под потолком месяца.
+# No program is banned by name.
+HW_RUN_CLIS = ("pi", "cursor-agent", "opencode2", "agy", "codex", "claude", "hermes")
+ROLE_CHECKED_CLIS = ("codex", "claude", "hermes")  # роль — только своя: у hermes нет и песочницы ревью
 
 # `hw-run task --agent auto`: авто-выбор связки (агент, модель, уровень) по лестнице и оценкам —
 # тот же выбор, что печатает `hw-run suggest`. Идентификатор живёт только в этом смысле;
@@ -679,7 +686,12 @@ AGY_GEN_MODEL_FIELD = 28
 # opencode2 2.4.1 `session export` may print this human line after the JSON body (live fixture).
 _OPENCODE_EXPORT_TAIL_RE = re.compile(r"\s*Exported session ses_[A-Za-z0-9_-]+\s*\Z")
 # These print one JSON body at the very end, so "no output yet" is not a failed start.
-NO_EARLY_OUTPUT = {"agy", "cursor-agent"}
+HERMES_REFUSED_TRIES = 2  # отказал Hermes-замена — второй план строится уже без него
+# Причина отказа Hermes в этом задании: подбор замены (_hermes_fallback_reason) его больше не предлагает.
+_HERMES_REFUSED: contextvars.ContextVar[str | None] = contextvars.ContextVar("hermes_refused", default=None)
+HERMES_SPEND_CHECK_S = 5.0  # шаг надзора за расходом задания hermes (issue #1124)
+HERMES_MISSES = 6  # столько чтений подряд база может не ответить после первого удачного
+NO_EARLY_OUTPUT = {"agy", "cursor-agent", "hermes"}  # hermes chat -Q печатает ответ только в конце
 # pi gets every built-in tool, MCP stays on, and `--approve` answers the project-trust question
 # (owner decision 28.10). `codemode` is named because MCP servers default to codemode
 # exposure (pi docs mcp.md): `--tools` without it leaves codegraph/serena/graphify/gbrain undeclared.
@@ -806,6 +818,11 @@ class QuotaRefused(HwRunError):
         super().__init__(message)
 
 
+class HermesRefused(HwRunError):
+    """Hermes не допущен к запуску: деньги месяца или ключ. Предфильтр замены мог пропустить его
+    раньше соседнего задания, поэтому автоматическая замена идёт к следующему кандидату."""
+
+
 class CleanerUnavailable(HwRunError):
     """The trusted secret cleaner cannot be used for a retry."""
 
@@ -902,6 +919,34 @@ def _registry_check(model_id: str, cli: str) -> None:
         raise HwRunError(f"model registry unusable: {exc}") from exc
 
 
+def paid_route_allowed(block) -> bool:
+    """Узкий денежный допуск (issue #1124): платный API OpenAI — только программа hermes с
+    провайдером openai-api и явной меткой paid_route того же провайдера в ростере. Эти два
+    условия держат допуск у записей этой программы; любой другой программе
+    платные модели по-прежнему закрыты (запрет реестра cost: paid прежний)."""
+    return (isinstance(block, dict) and block.get("cli") == "hermes"
+            and block.get("provider") == "openai-api"
+            and block.get("paid_route") == "openai-api")
+
+
+def paid_auto_allowed(block) -> bool:
+    """Автоматический подбор и замена тратят деньги только через запись с явной меткой
+    paid_auto: true; без неё платный маршрут запускают по имени."""
+    return paid_route_allowed(block) and block.get("paid_auto") is True
+
+
+def _paid_registry_check(model_id: str, cli: str) -> None:
+    """Гейт реестра для маршрута с узким допуском: платные записи пускаются (allow_paid),
+    остальные ворота (unknown/disabled/runtime) прежние."""
+    registry = model_registry()
+    try:
+        registry.check(model_id, cli, allow_paid=True)
+    except registry.ModelRefused as exc:
+        raise HwRunError(exc.message) from exc
+    except registry.RegistryError as exc:
+        raise HwRunError(f"model registry unusable: {exc}") from exc
+
+
 def _candidate_check(model_id: str, cli: str) -> None:
     """Registry gate for a manual probe candidate: a new version is unknown to the registry —
     that is the reason to probe it; an id the registry does know (an explicit record in
@@ -932,7 +977,7 @@ def probe_plan(agent_id: str, candidate: dict) -> dict:
 
 def _quota_key(provider: str | None, model_id: str, key: str) -> str:
     """Quota follows the actual Cursor model, including legacy agent overrides."""
-    if provider == "cursor":
+    if provider in ("cursor", "openai-api"):
         data = _load_roster(Path(os.environ.get("HW_RUN_ROSTER", DEFAULT_ROSTER)))
         for entry in data["models"]:
             block = (entry.get("hw_run") or {}) if isinstance(entry, dict) else {}
@@ -1090,6 +1135,10 @@ def _resolve_plan(agent_id: str, model: str | None = None, effort: str | None = 
     cli = block.get("cli")
     if cli not in HW_RUN_CLIS:
         raise HwRunError(f"{agent_id}: no adapter for the roster hw_run cli")
+    if paid_route_allowed(roster_block):
+        # узкий денежный допуск (issue #1124): только маршруту hermes/openai-api реестр
+        # пускает платные записи; всем остальным программам запрет прежний
+        registry_check = _paid_registry_check
     if block.get("speed") and not fast_ok:
         raise HwRunError(f"{agent_id}: быстрый режим тратит много токенов; включается только по прямому слову владельца — добавь --fast-ok")
     if recipe is None:
@@ -1169,19 +1218,20 @@ def _resolve_plan(agent_id: str, model: str | None = None, effort: str | None = 
             efforts = {effort: effort} if effort is not None else {}
     mode_default = spec.get("implementation_default_effort") if task_mode == "implementation" else None
     fallbacks = (mode_default, spec.get("default_effort"))
-    agy_roster_default = None
-    if (effort is None and cli == "agy" and isinstance(spec.get("default_effort"), str)
+    roster_default = None
+    if (effort is None and cli in ("agy", "hermes") and isinstance(spec.get("default_effort"), str)
             and spec["default_effort"] in efforts):
-        # agy: roster default_effort beats #664 high, but must not look like explicit --effort
-        agy_roster_default = spec["default_effort"]
+        # agy: roster default_effort beats #664 high, but must not look like explicit --effort;
+        # hermes too (issue #1124): a paid API must not fall onto high by default
+        roster_default = spec["default_effort"]
     # Ревью с объявленным риском (--review-risk: деньги, прод, данные клиентов, безопасность,
     # канон, крупное) — confirmed_only — без явного уровня остаётся на правиле #664 (high).
     effort_mode = None if confirmed_only else task_mode
     choice = effort_choice(choice_named, effort_reason, efforts, *fallbacks,
                            proposed=proposed, adopt=adopt, task_mode=effort_mode)
-    if agy_roster_default is not None and choice["level"] != proposed:
+    if roster_default is not None and choice["level"] != proposed:
         # принятая ступень автоповтора (proposed) сильнее умолчания ростера — источник остаётся её
-        choice = {**choice, "level": agy_roster_default, "source": "default", "refused": False}
+        choice = {**choice, "level": roster_default, "source": "default", "refused": False}
     if choice["refused"]:
         if choice_named is not None and not efforts:
             raise HwRunError(f"{agent_id}: model {key} accepts no effort levels; no automatic substitution")
@@ -1196,9 +1246,10 @@ def _resolve_plan(agent_id: str, model: str | None = None, effort: str | None = 
     if cli == "pi":
         provider = _native_token(provider, "provider", agent_id)
         resolved = base
-    elif cli in ("opencode2", "codex", "claude"):
+    elif cli in ("opencode2", "codex", "claude", "hermes"):
         resolved = base  # opencode2: full provider/model, the effort rides on it as `#variant`;
-        # codex and claude: the level is its own flag (-c model_reasoning_effort=… / --effort)
+        # codex, claude and hermes: the level is its own flag (-c model_reasoning_effort=… /
+        # --effort / --reasoning)
     else:
         # agy and cursor-agent carry the level in the model id itself.
         if efforts and token is None and not off_roster:
@@ -1591,6 +1642,13 @@ def _fallback_plan(original: dict, task_type: str, task_mode: str, reason: str, 
                 continue
             if plan["resolved_model_id"].endswith(("-fast", "-ultrafast")):
                 continue
+            if plan["cli"] == "hermes":
+                # предфильтр замены (issue #1124): нет цены, потолок месяца, повреждённый
+                # журнал или нет ключа — кандидат пропускается с причиной, идёт следующий
+                refusal = _hermes_fallback_reason(plan)
+                if refusal:
+                    skipped.append(f"skip {agent}: {refusal}")
+                    continue
         except HwRunError:
             continue  # registry enforces paid/disabled/runtime gates on every candidate
         if hw_scores.auth_excluded(agent, records, now):
@@ -1718,7 +1776,9 @@ def _live_plan(plan, task_type, task_mode, data=None, review: tuple | None = Non
 def _monthly_quota_block_reason(plan: dict, blocks: dict | None = None) -> str | None:
     """Месячный блок на resolved_model_id или quota_key — как у exact reviewer."""
     blocks = hw_limits.active() if blocks is None else blocks
-    for key in (plan.get("resolved_model_id"), plan.get("quota_key")):
+    # имя модели — лимит подписки; платный API hermes держат потолок и отметки папок ключа
+    model = None if plan.get("cli") == "hermes" else plan.get("resolved_model_id")
+    for key in (model, plan.get("quota_key")):
         if isinstance(key, str):
             reason = hw_limits.reason(key, blocks)
             if reason:
@@ -1825,8 +1885,8 @@ def available_models(agent_id: str | None = None, *, all_models: bool = False) -
             paid = bool(registry.money_refusal(canonical, record, runtime=cli))
             levels = []
             reason = None
-            try:
-                _registry_check(canonical, cli)
+            try:  # узкий допуск hermes/openai-api: гейт тот же, что у запуска (issue #1124)
+                (_paid_registry_check if paid_route_allowed(block) else _registry_check)(canonical, cli)
             except HwRunError as exc:
                 reason = str(exc)
             if reason is None:
@@ -1853,7 +1913,7 @@ def available_models(agent_id: str | None = None, *, all_models: bool = False) -
                 continue
             provider = block.get('provider')
             quota_reason = hw_limits.reason(_quota_key(provider, canonical, key), blocks)
-            reason = quota_reason or reason
+            reason = quota_reason or reason or (_hermes_money_reason(canonical) if cli == "hermes" else None)
             status = f'недоступна: {reason}' if reason else 'доступна'
             if not in_roster and not reason:
                 status = (f'вне списка агента: принимается по runtime {cli}; '
@@ -3052,6 +3112,56 @@ def _pi_positional(prompt: str) -> str:
     return "\n" + prompt if prompt.startswith(("@", "-")) else prompt
 
 
+HERMES_KEY_REST = timedelta(hours=24)  # квота ключа кончилась или ключ отвергнут: папка отдыхает
+
+
+def _hermes_key_mark(folder: str) -> str:
+    """Имя отметки папки ключа в limits.json; снять раньше срока — `hw-run limits clear <имя>`."""
+    return "hermes-key-" + folder.strip("/").replace("/", "-")
+
+
+def hermes_key_folder(conf: dict) -> str:
+    """Папка ключа для запуска: первая по порядку, у которой нет отметки отказа. Ротация как у
+    пула fill_first. Hermes видит один ключ: пул он держал бы на диске рядом с исполнителем."""
+    blocks = hw_limits.active()
+    for folder in conf["secrets"]["paths"]:
+        if hw_limits.reason(_hermes_key_mark(folder), blocks) is None:
+            return folder
+    raise HermesRefused("ключи OpenAI для hermes на паузе: квота кончилась или ключ отвергнут "
+                        "(снять — hw-run limits clear hermes-key-<папка>)")
+
+
+def _hermes_key_rest(argv: list[str], reason: str | None, job_id: str) -> None:
+    """Отказ по квоте или ключу: папка, с которой шёл запуск, отдыхает; следующее задание берёт
+    другую. Предел частоты (rate_limited) ключ не меняет."""
+    if reason in ("limit", "auth") and "--source" in argv:
+        folder = argv[argv.index("--source") + 1].rpartition(":")[0]
+        hw_limits.remember(_hermes_key_mark(folder), hw_limits.now() + HERMES_KEY_REST, job_id)
+
+
+def hermes_key_prefix() -> list[str]:
+    """argv-префикс, подводящий ключ платного API (issue #1124): hw-secrets run с адресом из
+    одного места настройки (блок hermes: ростера). Значение ключа не проходит через hw-run:
+    hw-secrets ставит его в окружение одного ребёнка (exec). --source выбирает из папки
+    адреса ровно именованный ключ: лишние секреты папки до Hermes не доходят."""
+    try:
+        conf = spend_cap.settings()
+    except spend_cap.SpendError as exc:
+        raise HwRunError(str(exc)) from None
+    secrets = conf["secrets"]
+    return ["hw-secrets", "run", "--project", secrets["project"], "--env", secrets["env"],
+            "--source", f"{hermes_key_folder(conf)}:{secrets['key']}", "--"]
+
+
+def _hermes_limits() -> dict:
+    """Предел ходов и окно — один снимок на запуск: argv, config.yaml, бронь, надзор и итог считают
+    по нему. Между ними задание может долго ждать слота, а roster за это время — измениться."""
+    try:
+        return spend_cap.settings()["limits"]
+    except spend_cap.SpendError as exc:
+        raise HwRunError(str(exc)) from None
+
+
 def argv_for(
     plan: dict,
     prompt: str,
@@ -3060,6 +3170,7 @@ def argv_for(
     workspace: Path | str | None = None,
     kit: str = DEFAULT_KIT,
     task_mode: str | None = None,
+    hermes_limits: dict | None = None,
 ) -> list[str]:
     exe, model = plan["cli"], plan["resolved_model_id"]
     token = plan["native_effort_token"]
@@ -3152,6 +3263,16 @@ def argv_for(
             model,
             prompt,
         ]
+    if exe == "hermes":
+        # `chat -Q`, а не `-z`: проба 23.12 (0.21.1) показала, что -z не передаёт ни предел ходов,
+        # ни --reasoning. Перевод строки перед «-» — как у pi: argparse примет промпт за флаг.
+        # --yolo — флаг обхода самой программы, его ставит только hw-run (владелец 28.10).
+        max_turns = (hermes_limits or _hermes_limits())["max_turns"]
+        return [*hermes_key_prefix(), "hermes", "chat", "-Q", "--yolo", "-t", "terminal,file",
+                "--provider", "openai-api", "--model", model,
+                *(("--reasoning", token) if token else ()),
+                "--max-turns", str(max_turns),
+                "-q", _pi_positional(prompt)]
     raise HwRunError(f"{plan['agent']}: no adapter for {exe}")
 
 
@@ -3186,6 +3307,7 @@ CONTEXT_SOURCES = {
            "~/.pi/agent/skills", "~/.agents/skills"],
     "opencode2": ["AGENTS.md (рабочая папка и родители)", "глобальный и проектный opencode.json(c)"],
     "agy": ["AGENTS.md (рабочая папка и родители)"],
+    "hermes": ["AGENTS.md (рабочая папка и родители)"],
     "cursor-agent": ["AGENTS.md (рабочая папка и родители)", ".cursor/rules"],
 }
 
@@ -3203,6 +3325,235 @@ CONTEXT_DISABLE_FLAG = {
 
 def _codex_final_path(job: Path, task_mode: str) -> Path:
     return job.absolute() / ("scratch/final_message.txt" if task_mode == "review" else "final_message.txt")
+
+
+HERMES_HOME_NAME = "hermes-home"  # свой HERMES_HOME попытки: настройка, state.db с расходом
+
+
+def _hermes_usage(job: Path) -> dict | None:
+    """Расход текущей попытки из её state.db или None (нет базы, не читается, нет настройки)."""
+    try:
+        return spend_cap.store_usage(job / HERMES_HOME_NAME, spend_cap.settings())
+    except spend_cap.SpendError:
+        return None
+
+
+class _HermesSpendGuard:
+    """Надзор за деньгами: вызов возвращает причину остановки или None. state.db лежит там, где
+    работает сам исполнитель, поэтому показания могут только расти: уменьшились или пропали
+    после первого чтения — остановка и вся бронь (tampered). База молчит с самого старта дольше
+    spend_cap.blind_seconds — тоже остановка. Замена файла — тоже. Правку или
+    заморозку цифр внутри того же файла отсюда не видно: их ловит сверка с кабинетом."""
+
+    def __init__(self, job: Path, model_id: str, limits: dict, clock=time.monotonic) -> None:
+        self.job, self.model_id, self.clock = job, model_id, clock
+        self.conf = {**spend_cap.settings(), "limits": limits}  # потолок и цены — свежие, пределы — запуска
+        self.blind_s = spend_cap.blind_seconds(model_id, self.conf) - 2 * HERMES_SPEND_CHECK_S
+        self.started = self.next_check = clock()
+        self.peak: dict | None = None
+        self.misses = 0
+        self.file_id: tuple[int, int] | None = None
+        self.tampered = False
+
+    def observe(self) -> dict | None:
+        usage = spend_cap.store_usage(self.job / HERMES_HOME_NAME, self.conf)
+        if usage is None:
+            self.misses += self.peak is not None
+            if self.misses >= HERMES_MISSES:  # одно неудачное чтение — занятая база, не пропажа
+                self.tampered = True
+            return None
+        self.misses = 0
+        with contextlib.suppress(OSError):
+            info = os.stat(self.job / HERMES_HOME_NAME / spend_cap.STORE_NAME)
+            file_id = (info.st_dev, info.st_ino)
+            self.file_id = self.file_id or file_id
+            if file_id != self.file_id:  # Hermes свой файл не заменяет
+                self.tampered = True
+        if self.peak and (usage["usd"] < self.peak["usd"] or usage["calls"] < self.peak["calls"]):
+            self.tampered = True
+        else:
+            self.peak = usage
+        return usage
+
+    def __call__(self) -> str | None:
+        now = self.clock()
+        if now < self.next_check:
+            return None
+        self.next_check = now + HERMES_SPEND_CHECK_S
+        usage = self.observe()
+        if self.tampered:
+            return "spend_tampered"
+        if usage is None:
+            return "spend_unreadable" if self.peak is None and now - self.started > self.blind_s else None
+        return "job_spend_cap" if spend_cap.over_job_cap(self.model_id, usage, self.conf) else None
+
+
+def _bound_to_parent(argv: list[str]) -> list[str]:
+    """Умер hw-run — ядро гасит и Hermes, иначе он тратил бы деньги без надзора. Сигнал ставится
+    уже в ребёнке: погиб hw-run раньше — родитель другой, и программа не запускается."""
+    check = '[ "$PPID" = "$1" ] || exit 125; shift; exec "$@"'
+    return ["setpriv", "--pdeathsig", "KILL", "sh", "-c", check, "sh", str(os.getpid()), *argv]
+
+
+class _SpendWatch:
+    """Надзор за деньгами своим потоком с первой секунды: git, доска и прочие дела раннера его не
+    задерживают. Поток создаётся до Hermes (не создался — нет и запуска) и ждёт процесс из watch().
+    Причина остановки — в reason; её же видит _supervise."""
+
+    def __init__(self, guard) -> None:
+        self.guard, self.proc, self.pid_start = guard, None, None
+        self.reason: str | None = None
+        self._stop, self._ready = threading.Event(), threading.Event()
+        self._thread = threading.Thread(target=self._run, name="hermes-spend", daemon=True)
+        self._thread.start()
+
+    def watch(self, proc) -> None:
+        self.proc = proc
+        try:
+            self.pid_start = start_ticks(proc.pid)
+        finally:
+            self._ready.set()  # будить поток, только когда всё для остановки готово
+
+    def _run(self) -> None:
+        self._ready.wait()
+        if self.proc is None:
+            return  # запуск не состоялся
+        while self.reason is None and self.proc.poll() is None:
+            try:
+                self.reason = self.guard()
+            except Exception:  # надзор не должен умереть молча при живом Hermes
+                self.reason = "spend_unreadable"
+            if self.reason is not None:
+                try:
+                    _kill_group(self.proc, self.pid_start)
+                finally:
+                    self.proc.kill()  # группу не опознали — остановить хотя бы сам Hermes
+            elif self._stop.wait(0.5):
+                return
+
+    def __call__(self) -> str | None:
+        return self.reason
+
+    def finish(self) -> str | None:
+        self._stop.set()
+        self._ready.set()
+        self._thread.join()
+        return self.reason
+
+
+def _hermes_settle(job_id: str, plan: dict, usage: dict | None, *, conf: dict, clean: bool, floor=None) -> dict:
+    """Итог денег попытки: расход из state.db, без неё — вся бронь (spend_cap.final_cost). conf —
+    настройка, с которой задание бронировали: правка roster посреди работы итог не занижает. Сбой
+    журнала итог задания не меняет: бронь остаётся открытой и дальше занимает потолок."""
+    try:
+        actual = spend_cap.final_cost(plan["resolved_model_id"], usage, conf, clean=clean)
+        record = spend_cap.settle(job_id, actual, floor=floor)
+    except spend_cap.SpendError as exc:
+        print(f"hw-run warning: журнал расхода не записан: {exc}", file=sys.stderr)
+        return {"note": "журнал расхода не записан"}
+    if record is None:
+        return {"note": "брони не было"}
+    return {"charged": record["usd"], "reserved": record["reserved"],
+            "source": "store" if actual is not None else "reservation"}
+
+
+def hermes_key_reason(conf: dict | None = None) -> str | None:
+    """Нет ключа платного API — понятная причина, замена идёт дальше (issue #1124). Проверка —
+    имена из `hw-secrets names` по адресу настройки: значение ключа не читается и не
+    печатается никогда. hw-secrets недоступен или не отвечает — тоже «нет ключа»."""
+    try:
+        conf = spend_cap.settings() if conf is None else conf
+    except spend_cap.SpendError as exc:
+        return str(exc)
+    secrets = conf["secrets"]
+    try:
+        folder = hermes_key_folder(conf)
+    except HwRunError as exc:
+        return str(exc)
+    argv = ["hw-secrets", "names", "--project", secrets["project"], "--env", secrets["env"],
+            "--path", folder]
+    try:
+        done = subprocess.run(argv, capture_output=True, text=True, timeout=45,
+                              stdin=subprocess.DEVNULL, check=False, env=worker_env())
+    except (OSError, subprocess.SubprocessError):
+        return f"нет ключа {secrets['key']}: hw-secrets недоступен"
+    if done.returncode != 0:
+        return f"нет ключа {secrets['key']}: hw-secrets names завершился с кодом {done.returncode}"
+    names = {line.split("\t")[-1].strip() for line in done.stdout.splitlines() if "\t" in line}
+    if secrets["key"] not in names:
+        return f"нет ключа {secrets['key']} в {secrets['project']}/{secrets['env']}{folder}"
+    return None
+
+
+def _hermes_money_reason(model_id: str) -> str | None:
+    """Без сети: потолок месяца, журнал, цена или все ключи на паузе."""
+    try:
+        conf = spend_cap.settings()
+        reason = spend_cap.would_refuse(model_id, conf)
+        if reason is None:
+            hermes_key_folder(conf)
+    except (spend_cap.SpendError, HermesRefused) as exc:
+        return str(exc)
+    return reason
+
+
+def _hermes_fallback_reason(plan: dict) -> str | None:
+    """Предфильтр замены для кандидата hermes (issue #1124): нет цены, потолок месяца,
+    повреждённый журнал или нет ключа — кандидат пропускается с причиной, идёт следующий."""
+    if (refused := _HERMES_REFUSED.get()) is not None:
+        return refused
+    return _hermes_money_reason(plan["resolved_model_id"]) or hermes_key_reason()
+
+
+def _hermes_stale_job(reserve: dict) -> Decimal | None:
+    """Осиротевшая бронь: None — держать (раннер или группа процессов Hermes живы), иначе
+    наименьшая сумма списания: расход из state.db с запасом. Меньше брони не спишется."""
+    job = jobs_root() / reserve["job_id"]
+    try:
+        status = read_json(job / "status.json")
+    except (OSError, ValueError, TypeError):
+        status = None
+    if isinstance(status, dict):
+        if status.get("state") in ("starting", "running") and _runner_alive(status):
+            return None
+        pid = status.get("pid")
+        if type(pid) is int and pid > 0 and (process_alive(pid, status.get("pid_start"), alive=pid_alive, ticks=start_ticks)
+                                             or (not pid_alive(pid) and group_alive(pid))):
+            return None
+    usage = _hermes_usage(job)
+    if usage is None:
+        return Decimal("0")
+    try:  # модель — из брони: имя в базе бывает датированным или чужим
+        return spend_cap.final_cost(reserve["model"], usage, spend_cap.settings(), clean=False)
+    except spend_cap.SpendError:  # модель брони уже убрана из настройки
+        return usage["usd"]
+
+
+def _hermes_job_env(job: Path, timeout_s: float | None, limits: dict) -> dict[str, str]:
+    """Свой HERMES_HOME попытки и пустой HERMES_MANAGED_DIR: ~/.hermes и /etc/hermes не
+    участвуют. Повтор идёт в той же папке задания, поэтому прежний HERMES_HOME отодвигается —
+    иначе расход первой попытки посчитался бы дважды. Побочные платные запросы (заголовок, фоновый
+    обзор, память) выключены; сжатие остаётся, его расход тоже в state.db."""
+    home = job / HERMES_HOME_NAME
+    if home.exists():
+        home.rename(next(old for n in itertools.count(1)
+                         if not (old := job / f"{HERMES_HOME_NAME}.{n}").exists()))
+    managed = job / "hermes-managed"
+    private_directory(home)
+    private_directory(managed)
+    config = {
+        "model": {"context_length": limits["window_tokens"]},
+        "agent": {"max_turns": limits["max_turns"]},
+        "memory": {"memory_enabled": False, "user_profile_enabled": False, "nudge_interval": 0},
+        "skills": {"creation_nudge_interval": 0, "project_discovery": False},
+        "auxiliary": {"background_review": {"enabled": False}, "title_generation": {"enabled": False}},
+        "curator": {"enabled": False},
+        "security": {"tirith_enabled": False},  # сканер не установлен, предупреждение попадало в ответ
+    }
+    if timeout_s is not None and timeout_s > 0:
+        config["agent"]["run_budget_seconds"] = int(timeout_s)
+    write_json(home / "config.yaml", config)  # JSON — допустимый YAML, запись атомарная 0600
+    return {"HERMES_HOME": str(home), "HERMES_MANAGED_DIR": str(managed)}
 
 
 def _fmt_seconds(value: float) -> str:
@@ -3492,7 +3843,8 @@ def plan_launch(
         "claude_worker_reason": claude_worker_reason,  # почему воркер claude (ADR 0004), иначе None
         "prompt": prompt,  # the task as given; the skill preamble is in front of it in argv
     }
-    argv = argv_for(plan, full_prompt, timeout_s, workspace=workdir, kit=kit, task_mode=task_mode)
+    hermes = {"hermes_limits": _hermes_limits()} if exe == "hermes" else {}
+    argv = argv_for(plan, full_prompt, timeout_s, workspace=workdir, kit=kit, task_mode=task_mode, **hermes)
     if admission is not None or advisor_source_vendor is not None:
         bypass = {"pi": "--approve", "agy": "--dangerously-skip-permissions", "opencode2": "--auto"}.get(exe)
         if bypass in argv[:-1]:
@@ -3514,6 +3866,7 @@ def plan_launch(
             raise HwRunError("argv contains NUL (\\0); cannot pass to subprocess")
     return {
         "argv": argv,
+        **hermes,
         "env_overlay": dict(ADAPTER_ENV.get(exe, {})),
         "preamble": preamble,
         "preamble_bytes": len(preamble.encode("utf-8")),
@@ -3767,6 +4120,14 @@ PARSERS = {
 }
 
 
+def _parse_hermes(stdout: str, _stderr: str) -> dict:
+    """hermes chat -Q печатает только финальный ответ. Модель и сессию знает state.db: итог
+    дописывает их после разбора."""
+    answer = stdout.strip()
+    return {"answer": answer, "reported_model": None, "session_id": None,
+            "complete": bool(answer)}
+
+
 def _terminal_cursor_error(events: list[dict]) -> dict | None:
     """Последнее событие cursor-agent, если оно сообщает об ошибке: error, результат с is_error
     или system/error. Инструменты и ответ события не читаются."""
@@ -3955,17 +4316,25 @@ def _runtime_crash_signature(stderr: str) -> str | None:
 def classify(exe: str, rc: int, stdout: str, stderr: str, kill_reason: str | None, *,
              provider: str | None = "cursor") -> dict:
     events = _json_lines(stdout)  # один разбор потока: и для ответа, и для сообщений об ошибке
-    try:
-        parsed = PARSERS[exe](events, stderr)
-    except (AttributeError, TypeError, KeyError, ValueError, IndexError, RecursionError) as exc:
-        # An event of unexpected shape is a failed job with its cause, never a traceback that
-        # leaves no result.json (audit HWR-A02). stdout.txt keeps the raw output.
-        parsed = {
-            "answer": "",
-            "complete": False,
-            "reason": "protocol_error",
-            "protocol_error": f"{type(exc).__name__}: {exc}"[:200],
-        }
+    if exe == "hermes":
+        # не JSON-события, а финальный текст
+        parsed = _parse_hermes(stdout, stderr)
+        if rc != 0 and parsed["answer"]:
+            # Отказ провайдера Hermes печатает как ответ (проба 23.12: «Billing or credits
+            # exhausted: HTTP 429…», код 1) — первая строка идёт в канал ошибок.
+            stderr += "\n" + parsed["answer"].splitlines()[0]
+    else:
+        try:
+            parsed = PARSERS[exe](events, stderr)
+        except (AttributeError, TypeError, KeyError, ValueError, IndexError, RecursionError) as exc:
+            # An event of unexpected shape is a failed job with its cause, never a traceback that
+            # leaves no result.json (audit HWR-A02). stdout.txt keeps the raw output.
+            parsed = {
+                "answer": "",
+                "complete": False,
+                "reason": "protocol_error",
+                "protocol_error": f"{type(exc).__name__}: {exc}"[:200],
+            }
     if exe == "pi":
         # Признаки провайдера — errorMessage и diagnostics событий; текста ответа там нет по
         # построению, ответ не вычитается (см. _pi_provider_evidence).
@@ -4006,7 +4375,7 @@ def classify(exe: str, rc: int, stdout: str, stderr: str, kill_reason: str | Non
         reason = "rate_limited" if RATE_LIMIT_RE.search(channel) and not QUOTA_RE.search(channel) else "limit"
         if reason == "rate_limited" and RATE_LIMIT_CODE_1302_RE.search(channel):
             monthly["rate_limit_code"] = "1302"
-        if reason == "limit" and not monthly:
+        if reason == "limit" and not monthly and exe != "hermes":  # у hermes отдыхает папка ключа, не модель
             # 1308 и аналоги: момент сброса в канале ошибки (Cursor monthly — выше, отдельно).
             # Штамп без пояса — UTC+8 (пекинское время z.ai/BigModel).
             provider_reset = quota_reset_at(channel, hw_limits.now())
@@ -4806,7 +5175,17 @@ def _run_task(agent_id: str, prompt: str, **kwargs) -> dict:
     # где уже поработал первый исполнитель, — эталон оттуда брать нельзя.
     check_state: dict = {}
     exact_route = any(kwargs.get(key) is not None for key in ("review_author_families", "advisor_source_vendor"))
-    result = _run_task_once(agent_id, prompt, defer_premature=not exact_route, check_state=check_state, **kwargs)
+    _HERMES_REFUSED.set(None)
+    for tries_left in reversed(range(HERMES_REFUSED_TRIES)):
+        try:
+            result = _run_task_once(agent_id, prompt, defer_premature=not exact_route, check_state=check_state, **kwargs)
+            break
+        except HermesRefused as exc:
+            # Имя назвал вызывающий — отказ. Hermes был заменой — план строится заново, уже без него:
+            # предфильтр видит не всякую причину (деньги под замком, поток надзора).
+            _HERMES_REFUSED.set(str(exc))
+            if not tries_left or (roster_entry(agent_id).get("hw_run") or {}).get("cli") == "hermes":
+                raise
     if exact_route:
         return result
     monthly_retry = (result.get("reason") == "limit" and result.get("limit_retry_safe")
@@ -4968,13 +5347,25 @@ def _run_task(agent_id: str, prompt: str, **kwargs) -> dict:
             # Отложенную квитанцию повтора пишет следующий шаг цикла: новый 1302 — в attempt-N,
             # любой иной итог — итоговой парой (_finish_retry).
             deferred = retry_number < retries
-            current = _run_task_once(agent_id, retry_prompt, job=job, prior_attempts=attempts,
-                                     replacement_plan=replacement, prior_switches=result.get("model_switches"),
-                                     prior_continues=used_continues,
-                                     effort_escalated=effort_escalated, check_state=check_state,
-                                     defer_premature=deferred,
-                                     **{**kwargs, "timeout_s": remaining, "task_id": result.get("task_id"),
-                                        "owner": result.get("owner"), "selection": result.get("selection")})
+            for tries_left in reversed(range(HERMES_REFUSED_TRIES)):
+                try:
+                    current = _run_task_once(agent_id, retry_prompt, job=job, prior_attempts=attempts,
+                                             replacement_plan=replacement, prior_switches=result.get("model_switches"),
+                                             prior_continues=used_continues,
+                                             effort_escalated=effort_escalated, check_state=check_state,
+                                             defer_premature=deferred,
+                                             **{**kwargs, "timeout_s": remaining, "task_id": result.get("task_id"),
+                                                "owner": result.get("owner"), "selection": result.get("selection")})
+                    break
+                except HermesRefused as exc:
+                    if not tries_left or not monthly_retry:
+                        raise
+                    _HERMES_REFUSED.set(str(exc))
+                    replacement = _fallback_plan(original, result["task_type"], result["mode"], reason,
+                                                 review=review, records=retry_records, now=retry_now)
+                    with job_lock(job):  # процесс не стартовал: пустые файлы вывода мешают следующему
+                        for name in ("stdout.txt", "stderr.txt"):
+                            (job / name).unlink(missing_ok=True)
             if not (deferred and current.get("reason") == "rate_limited"
                     and current.get("rate_limit_code") == "1302"):
                 return _finish_retry(job, current, attempts, deferred=deferred)
@@ -5192,22 +5583,22 @@ def job_lock(job: Path, *, deadline: float | None = None, check_interrupt=None):
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
-def _zombie(pid: int) -> bool:
-    try:
-        stat = Path(f"/proc/{pid}/stat").read_text()
-    except OSError:
-        return False
-    return stat.rpartition(")")[2].split()[:1] == ["Z"]
-
-
 def pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return not _zombie(pid)
+    for _ in range(2):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text()
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # исчез между двумя шагами — спросить ядро ещё раз, а не считать живым
+        except OSError:
+            return True
+        return stat.rpartition(")")[2].split()[:1] != ["Z"]
+    return True
 
 
 def group_alive(pgid: int) -> bool:
@@ -5415,12 +5806,14 @@ def _supervise(
     workdir: Path | None = None,
     early_output: bool = True,
     expect_start: int | None = None,
+    spend_check=None,
 ) -> tuple[str | None, int | None]:
     """Watch a running agent. A wall clock kills only when a ceiling was passed explicitly
     ("timeout"); by default the agent is stopped only when it stopped moving: no change in job
     output, job folder or workdir tree for stall_timeout_s seconds ("stalled"). The liveness
     Samples run in one daemon thread; the loop still polls for cancellation and timeout.
     Unknown time is excluded from idle for at most one stall threshold at a stretch.
+    spend_check() returns a reason to stop a paid job (hermes, issue #1124) or None.
     Returns (kill reason or None, idle seconds when killed as stalled)."""
     global _PROBE_THREAD
     start = time.monotonic()
@@ -5471,6 +5864,10 @@ def _supervise(
             if timeout_s is not None and elapsed > timeout_s:
                 _kill_group(proc, expect_start)
                 return "timeout", None
+            overspent = spend_check() if spend_check is not None else None
+            if overspent:
+                _kill_group(proc, expect_start)
+                return overspent, None
             now = time.monotonic()
             if now >= board_pulse:
                 _board_event(job)
@@ -5779,6 +6176,12 @@ def _run_task_once(
     # (--plan-only) и в запуске: итоговый план (после --model, подмены и смены), тот же предикат,
     # что у подсказки и подмены.
     _check_route(plan, task_type, task_mode, work_kind)
+    if exe == "hermes" and not plan_only:
+        # нет ключа — агент недоступен с понятной причиной, замена идёт дальше (issue #1124);
+        # отказ до песочницы, папки задания и брони
+        reason = hermes_key_reason()
+        if reason is not None:
+            raise HermesRefused(reason)
     prepare_s: dict[str, float] | None = None
     if write or plan_only:
         tools = ()
@@ -5969,6 +6372,10 @@ def _run_task_once(
                     with _confinement_refusal_recorded(plan, task_type, work_kind, school=school, kit=kit):
                         wrap = bwrap_prefix(tools, exe, cwd, job, child_env, timings=prepare_s)
                     prepare_s["total"] = round(time.monotonic() - prepare_started, 3)
+                if exe == "hermes":
+                    # свой чистый HERMES_HOME задания и пустой HERMES_MANAGED_DIR (issue #1124):
+                    # ~/.hermes и /etc/hermes не читаются и не пишутся; env попадает и в command.json
+                    child_env.update(_hermes_job_env(job, timeout_s, launch["hermes_limits"]))
                 quota_log = list(dict.fromkeys(plan.get('limit_skips', []) +
                                               [w for w in warnings if w.startswith('limits:')]))
                 if quota_log:
@@ -6170,17 +6577,46 @@ def _run_task_once(
                                                 "agent": agent_id, "school": school}, failed.get("selection"))
                         append_job_event(job, failed)
                         return failed
+                    spend_watch, reserved = None, False
                     try:
                         if final_path is not None and not new_job:
                             # Retries reuse the job path; only the new child may supply its answer.
                             with _open_directory_without_links(final_path.parent) as dir_fd:
                                 with contextlib.suppress(FileNotFoundError):
                                     os.unlink(final_path.name, dir_fd=dir_fd)
+                        if exe == "hermes":
+                            # Деньги до запуска под замком (issue #1124): потрачено + брони идущих
+                            # + бронь этого ≤ потолка месяца, иначе отказ; осиротевшие брони
+                            # (задание исчезло или раннер погиб) списываются полностью
+                            # Надзор создаётся до запуска: его сбой не должен оставить живой Hermes.
+                            if _CLI_TERMINATED:
+                                raise HwRunError("hw-run останавливают: платный запуск не начат")
+                            try:
+                                spend_guard = _HermesSpendGuard(job, plan["resolved_model_id"], launch["hermes_limits"])
+                                spend_watch = _SpendWatch(spend_guard)
+                            except (spend_cap.SpendError, RuntimeError) as exc:
+                                raise HermesRefused(f"надзор за расходом не запущен: {exc}") from None
+                            try:
+                                spend_cap.admission(plan["resolved_model_id"], job_id,
+                                                     conf=spend_guard.conf, stale=_hermes_stale_job)
+                                reserved = True
+                            except spend_cap.SpendError as exc:
+                                spend_watch.finish()
+                                raise HermesRefused(str(exc)) from None
                         proc = subprocess.Popen(
-                            [*wrap, *argv], stdin=subprocess.PIPE if rpc else subprocess.DEVNULL, stdout=out, stderr=err,
+                            [*wrap, *(_bound_to_parent(argv) if exe == "hermes" else argv)], stdin=subprocess.PIPE if rpc else subprocess.DEVNULL, stdout=out, stderr=err,
                             cwd=cwd, env=launch_environment, start_new_session=True,
                         )
+                        if exe == "hermes":
+                            spend_watch.watch(proc)
                     except OSError as exc:
+                        if spend_watch is not None:
+                            if spend_watch.proc is None and reserved:  # процесса не было — не было и расхода
+                                with contextlib.suppress(Exception):
+                                    spend_cap.release(job_id)
+                            elif spend_watch.proc is not None:
+                                _kill_group(spend_watch.proc, spend_watch.pid_start)
+                            spend_watch.finish()
                         return _launch_failed(
                             job, job_id=job_id, agent_id=agent_id, effort=effort,
                             started=started, exc=exc, school=school, work_kind=work_kind,
@@ -6276,15 +6712,19 @@ def _run_task_once(
                                               continues_used=prior_continues)
                     driver.start()
                 try:
-                    early = argv[0] not in NO_EARLY_OUTPUT
+                    early = exe not in NO_EARLY_OUTPUT
                     kill_reason, idle_s = _supervise(
                         proc, job, timeout_s, start_timeout_s,
                         stall_timeout_s=stall_timeout_s, workdir=cwd, early_output=early, expect_start=pid_start,
+                        spend_check=spend_watch if exe == "hermes" else None,
                     )
                 except BaseException as exc:  # never leave a live agent behind a dead supervisor
                     _kill_group(proc, pid_start)
                     crash = exc
                     kill_reason = "internal_error" if isinstance(exc, Exception) else "interrupted"
+                if exe == "hermes":
+                    spend_reason = spend_watch.finish()  # всегда: после него базу читает только итог
+                    kill_reason = kill_reason or spend_reason
                 # Снимок SHA после ребёнка — параллельно финализации (возврат 2): git
                 # отвечает, пока идут classify/проверки, а не после них.
                 head_end_shot = _HeadShot(cwd)
@@ -6370,8 +6810,30 @@ def _run_task_once(
                 notes.append(failure)
         if final_path is not None:
             sample_out = _codex_stdout_with_fallback(sample_out, final_path)
-        verdict = classify(argv[0], proc.returncode, sample_out, sample_err,
+        # hermes едет под префиксом hw-secrets (ключ): программа разбора — сам exe
+        verdict = classify(exe, proc.returncode, sample_out, sample_err,
                            kill_reason or ("incomplete" if incomplete_output else None), provider=final_plan["provider"])
+        if exe == "hermes":
+            if sample_err.rstrip().rpartition("\n")[2].startswith("hw-secrets: "):
+                # последним сказал hw-secrets: ключа он не дал, Hermes не запускался — папка ни при чём
+                verdict = {**verdict, "reason": "key_unavailable"}
+            _hermes_key_rest(argv, verdict["reason"], job_id)
+            if verdict["reason"] == "auth":
+                # Отвергнут один ключ, а не агент: "auth" в журнале исключил бы Hermes из замен
+                # (auth_excluded) и при рабочем втором ключе. Паузу держит папка ключа.
+                verdict = {**verdict, "reason": "key_rejected"}
+            # Модель, сессия и деньги — из state.db попытки. На пределе ходов Hermes завершается с
+            # кодом 0 и прощальным текстом: это незаконченная работа, а не успех.
+            usage = spend_guard.observe()
+            peak = spend_guard.peak
+            if spend_guard.tampered or (usage is None and peak):
+                usage = None  # показания уменьшились или пропали: вся бронь, но не меньше виденного
+            if verdict["status"] == "ok" and usage and usage["calls"] >= spend_guard.conf["limits"]["max_turns"]:
+                verdict = {**verdict, "status": "failed", "reason": "turn_limit"}
+            verdict = {**verdict, "reported_model": usage and usage["model"], "session_id": usage and usage["session_id"],
+                       "hermes_spend": _hermes_settle(job_id, plan, usage, conf=spend_guard.conf,
+                                                      clean=kill_reason is None and proc.returncode == 0,
+                                                      floor=peak and peak["usd"])}
         # REVIEW_LAST_MESSAGE: a reviewer sometimes writes its full answer twice
         # (job-20261211T000912-761fdf). A review keeps the last message only when every earlier
         # one is itself a full answer with the same head word and SHA
@@ -7502,6 +7964,17 @@ def _verify_runtime(
         if exact_review and proofs["model_match"]:
             proofs["native_review"] = {"source": "agy_conversation", "session_id": session,
                                        "models": [next(iter(row)) for row in rows]}
+    elif exe == "hermes":
+        # Единственное доказательство — state.db: модель главного цикла, которую Hermes послал в API.
+        # Это запись самой программы, не ответ сервера. Уровень усилия база не хранит.
+        reported = verdict.get("reported_model")
+        proofs["observed_model"] = reported if isinstance(reported, str) else None
+        proofs["observed_models"] = [reported] if isinstance(reported, str) and reported else []
+        if not isinstance(reported, str) or not reported:
+            return fail("model_unverified")
+        proofs["model_match"] = reported == plan["resolved_model_id"]
+        if not proofs["model_match"]:
+            return fail("model_mismatch")
     if is_review and exe != "codex":
         proofs["read_only_verified"] = bool(wrap)
     finalize_proofs(matched_fallback=plan["resolved_model_id"] if proofs.get("model_match") else None)
@@ -7514,6 +7987,8 @@ def _launch_failed(
     school: str = DEFAULT_SCHOOL, work_kind: str | None = None, kit: str = DEFAULT_KIT,
     kit_reason: str | None = None, auto_continues: int = 0, selection: dict | None = None,
 ) -> dict:
+    # Бронь hermes здесь не возвращается: сбой мог случиться и после старта. Её вернул тот, кто видел,
+    # что процесс не создан; остальные спишет целиком следующий запуск (_hermes_stale_job).
     elapsed = round(time.time() - started, 2)
     # Сообщение HwRunError уже печатает stdout отказа; квитанция задания хранит ту же причину,
     # прошедшую общую чистку секретов и обрезанную до последних 300 знаков. Для прочих
@@ -8946,11 +9421,16 @@ def _run_command(args: argparse.Namespace, *, check_interrupt=None) -> int:
                 data = live_limits.snapshot(cache=False)  # public inspection is read-only
                 if args.json:
                     out = {'snapshot': data, 'limits': hw_limits.active()}
+                    try:  # расход платного API hermes (issue #1124): месяц, потолок, заданий
+                        out['hermes_spend'] = spend_cap.summary()
+                    except spend_cap.SpendError as exc:
+                        out['hermes_spend'] = {'error': str(exc)}
                 else:
                     entries = _load_roster(Path(os.environ.get('HW_RUN_ROSTER', DEFAULT_ROSTER)))['models']
                     jobs = live_limits.running_jobs(jobs_root(), alive=pid_alive)
                     lines = live_limits.render(data, entries, jobs=jobs).splitlines()
                     lines += [f"block {key} until {value['reset_date']}" for key, value in hw_limits.active().items()]
+                    lines += spend_cap.display_lines()  # потрачено/осталось/задания, ! при 50 и 80 %
                     print(limits_text(lines))
                     out = None
         elif args.cmd == "models":

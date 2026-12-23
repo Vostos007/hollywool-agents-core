@@ -2,7 +2,7 @@
 # Ключ — точный id модели. Читает orchestration/model_registry.py (hw-run, dispatch, шимы
 # потребителей); менять — тем же скриптом: --add / --enable / --disable --reason / --check / --list.
 #   runtimes:        где модель запускается (codex, pi, opencode, opencode2, cursor-agent, agy,
-#                    claude, kimi-code, api);
+#                    claude, kimi-code, api, hermes);
 #   min_version:     необязательно, нижняя граница версии модели;
 #   status:          enabled (по умолчанию) | disabled; при disabled обязателен disabled_reason;
 #   auto_pick:       false — в авто-выбор не ставится, только явный запрос (по умолчанию true);
@@ -35,12 +35,13 @@ models:
   gemini-4-argon-high:
     runtimes: [agy]
   gpt-6-luna:
-    runtimes: [codex, pi, api]
+    runtimes: [codex, pi, api, hermes]   # hermes — платный API OpenAI (issue #1124), запуск с paid_route
     cost: paid
   gpt-6.1-terra:
-    runtimes: [pi, codex]
+    runtimes: [pi, codex, hermes]
     min_version: 6
     roles: [terra_worker]
+    paid_runtimes: [hermes]   # terra через hermes — платный маршрут API (issue #1124)
   gpt-5.6-terra:
     runtimes: [pi]
   opencode/deepseek-v4.1-flash-free:
@@ -248,7 +249,7 @@ models:
 hw_run_kits:
   full:
     # codex и claude — с 30.11.2026 (ADR 0004): полный комплект доступен и им; bare им не собран.
-    programs: [pi, cursor-agent, opencode2, agy, codex, claude]
+    programs: [pi, cursor-agent, opencode2, agy, codex, claude, hermes]
   bare:
     programs: [pi]
     # Результат поиска механизма сужения (#668) по каждой программе без bare: источник —
@@ -261,6 +262,7 @@ hw_run_kits:
       opencode2: "флагов сужения у run нет (opencode2 run --help); конфиг читает сервер программы: в implementation общая фоновая служба, в review приватный (--standalone); review идёт в песочнице (bwrap), секция mcp конфига в review вычищается целиком"
       codex: "флагов сужения контекста у exec нет (codex exec --help, 30.11.2026): AGENTS.md и ~/.codex/config.toml читаются; --ignore-user-config отключает только config.toml (аутентификация остаётся), --ephemeral не пишет сессию; эффект без запуска не проверен; в review HOME изолирован (bwrap), папка программы доступна через overlay"
       claude: "механизм сужения есть (claude --help, 30.11.2026): --bare — без auto-discovery CLAUDE.md, хуков, плагинов и auto-memory, --disable-slash-commands — без скиллов и команд; --bare меняет и аутентификацию (только ANTHROPIC_API_KEY), без живого запуска не проверено — комплект не собран; в review HOME изолирован (bwrap), папка программы доступна через overlay"
+      hermes: "сужать почти нечего (hermes chat --help, 23.12.2026): --ignore-rules убирает AGENTS.md и память; свой пустой HERMES_HOME задания уже без MCP, памяти и чужих скиллов, инструменты — terminal и file; AGENTS.md проекта нужен исполнителю"
     flags:
       pi: [--no-context-files, --no-skills, --no-mcp]
     skills:
@@ -526,10 +528,24 @@ families:
               high: high
               xhigh: xhigh
             default_effort: low
+      # 23.12.2026 (issue #1124): программа hermes — платный API OpenAI (luna latest по
+      # умолчанию, низкое усилие); уровень — --reasoning у `hermes chat -Q`.
+      hermes:
+        default_model: '{latest}'
+        models:
+          '{latest}':
+            efforts:
+              low: low
+              medium: medium
+              high: high
+              xhigh: xhigh
+              max: max
+            default_effort: low
     speeds:
     - fast
     paid_runtimes:
     - pi
+    - hermes
   terra:
     vendor: gpt
     latest: gpt-6.1-terra
@@ -579,8 +595,23 @@ families:
               high: high
               xhigh: xhigh
             default_effort: low
+      # 23.12.2026 (issue #1124): программа hermes — платный API OpenAI; gpt-5.6-terra
+      # заявлен только для pi — в рецепте hermes его нет.
+      hermes:
+        default_model: '{latest}'
+        models:
+          '{latest}':
+            efforts:
+              low: low
+              medium: medium
+              high: high
+              xhigh: xhigh
+              max: max
+            default_effort: low
     speeds:
     - fast
+    paid_runtimes:
+    - hermes   # terra через hermes — платный маршрут API (issue #1124)
   ds-flash-free:
     vendor: deepseek
     latest: opencode/deepseek-v4.1-flash-free

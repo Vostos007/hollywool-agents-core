@@ -47,7 +47,7 @@
 #   default_effort: запасной уровень без --effort для моделей без high в efforts (#664:
 #                  без явного --effort модель идёт на high, если он есть в efforts; ревью —
 #                  на medium, если он есть (замер 10.12.2026); implementation_default_effort
-#                  у моделей с high не действует).
+#                  у моделей с high не действует; у agy и hermes default_effort сильнее high).
 #                  Возврат Codex #664: max без явного --effort не выбирается ни одним путём
 #                  (умолчание, автоповтор, лестница, подмена по лимиту) — у моделей без high
 #                  умолчания действуют кроме max, иначе берётся наибольший уровень ниже max
@@ -696,6 +696,37 @@ models:
       quota: claude
       family: haiku
 
+  # Программа hermes (issue #1124, 23.12.2026): платный API OpenAI. hermes — первая замена
+  # glm-pi для code/large (luna по умолчанию, низкое усилие); hermes-terra — редкое
+  # переключение на terra строго по имени, в замены и подбор не входит. Оба — только
+  # воркеры, никогда проверяющие. Деньги — spend_cap под потолком месяца (блок hermes:
+  # ниже), ключ — hw-secrets по адресу из того же блока. launch: нет намеренно: запуск
+  # из панели шёл бы мимо потолка расхода.
+  - id: hermes
+    can: [worker]          # НИКОГДА не проверяющий
+    cost: paid             # платный API OpenAI: расход под потолком месяца из блока hermes:
+    note: "GPT-6 Luna через hermes chat -Q на платном API OpenAI (бонусы $300/мес); первая замена glm-pi для code/large; потолок, цены и адрес ключа — блок hermes: ниже"
+    hw_run:
+      cli: hermes
+      provider: openai-api
+      paid_route: openai-api   # узкий денежный допуск (issue #1124): реестр пускает платные записи только этому маршруту
+      paid_auto: true          # подбор и замена берут сами; у hermes-terra метки нет — только по имени
+      quota: none              # аккаунта нет в Orca: деньги держит потолок spend_cap
+      quota_pool: openai-api   # лимит подписки на ту же модель платный API не выключает
+      family: luna
+
+  - id: hermes-terra
+    can: [worker]          # НИКОГДА не проверяющий; только по имени, в замены и подбор не входит
+    cost: paid
+    note: "GPT-6.1-terra через hermes chat -Q на платном API OpenAI: редкое переключение с luna, когда luna не тянет (владелец 23.12); потолок общий с hermes"
+    hw_run:
+      cli: hermes
+      provider: openai-api
+      paid_route: openai-api
+      quota: none
+      quota_pool: openai-api
+      family: terra
+
 # Отрицательный тест обязателен: terra как проверяющий → отказ;
 # sol как рабочая лошадь → отказ.
 
@@ -717,6 +748,38 @@ hw_run_aliases:
   cursor-haiku: haiku-cursor
   grok: grok-cursor
   cursor-auto: auto-cursor
+
+# Программа hermes (issue #1124): один блок настройки платного API OpenAI. Адрес ключа —
+# отдельные папки Infisical только с ключом Hermes, по одному ключу в папке (hw-secrets run --source подставляет
+# ровно его: лишние секреты папки до Hermes не доходят). Потолок — $300 бонусов OpenAI
+# за календарный месяц UTC (владелец 23.12). job_cap_usd — предел одного задания: на нём
+# hw-run останавливает Hermes по расходу из state.db задания. Бронь = предел + запас на
+# два запроса мимо базы. Цены — $ за 1 млн токенов (официальные страницы OpenAI,
+# 23.12.2026); запрос больше 272 тыс. входа дороже — окно держим ниже. max_turns: у glm-pi
+# 97 % заданий укладывались в 224 хода. Расход того же бонуса вне hw-run журнал не видит.
+hermes:
+  secrets:
+    project: shared-services
+    env: dev
+    paths: [/hermes-worker, /hermes-worker-2]  # по порядку: кончилась квота первого — сутки идёт второй
+    key: OPENAI_API_KEY
+  spend:
+    cap_usd_per_month: 300
+    max_turns: 220
+    window_tokens: 262144
+    prices:
+      gpt-6-luna:
+        input: 0.10
+        cached_input: 0.01
+        cache_write: 0.125
+        output: 0.50
+        job_cap_usd: 1
+      gpt-6.1-terra:
+        input: 1.00
+        cached_input: 0.05
+        cache_write: 1.25
+        output: 5.00
+        job_cap_usd: 5
 
 scoring:
   min_samples: 5          # меньше указанного числа записей — «мало данных», оценка не выдаётся
@@ -740,8 +803,10 @@ scoring:
   fallback:               # агент[:модель], только для датированного блока квоты; без модели — умолчание агента
     # Воркеры claude — всегда последними и только здесь (ADR 0004): исчерпание замены и есть
     # «последний резерв», запуск дополнительно проходит долю ≤10% (hw_scores.check_claude_worker_share).
-    code: [hydrogen-agy, composer-cursor, terra-pi, sol-pi, haiku-claude, sonnet-claude]
-    large: [orch-argon-agy, terra-pi, sol-pi, composer-cursor, haiku-claude, sonnet-claude]
+    # hermes — первым для code/large (issue #1124): платный API OpenAI под потолком месяца;
+    # нет цены/ключа или потолок — кандидат пропускается с причиной, идёт следующий.
+    code: [hermes, hydrogen-agy, composer-cursor, terra-pi, sol-pi, haiku-claude, sonnet-claude]
+    large: [hermes, orch-argon-agy, terra-pi, sol-pi, composer-cursor, haiku-claude, sonnet-claude]
     check: [hydrogen-agy, grok-cursor, terra-pi]
     review: [grok-cursor, sol-pi, terra-pi]
   ladder:                 # порядок от дешёвой к сильной, только модели из hw_run.models roster

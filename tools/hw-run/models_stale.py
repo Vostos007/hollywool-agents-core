@@ -250,6 +250,8 @@ def stale_report(entries, catalogs, *, admitted_id=None) -> list[dict]:
         except (model_registry.RegistryError, ValueError, TypeError, KeyError):
             block = None  # рецепт не раскрывается: решает разрешение hw-run (отказ — строка, не сбой)
         source = block or raw
+        if source.get("cli") == "hermes":
+            continue  # каталога у программы нет: модели и цены названы в roster, сравнивать не с чем
         provider = source.get("provider")
         provider = provider if isinstance(provider, str) else ""
         cli = source.get("cli") if isinstance(source.get("cli"), str) else ""

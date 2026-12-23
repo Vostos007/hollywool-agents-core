@@ -67,7 +67,7 @@ def test_previous_sonnet_stays_selectable_by_name(canon, agent, effort, runtime)
 
 
 def test_codex_and_claude_are_ordinary_hw_run_programs():
-    assert hw_run.HW_RUN_CLIS == ("pi", "cursor-agent", "opencode2", "agy", "codex", "claude")
+    assert hw_run.HW_RUN_CLIS == ("pi", "cursor-agent", "opencode2", "agy", "codex", "claude", "hermes")
     assert not hasattr(hw_run, "OTHER_ROUTE_CLIS")
 
 

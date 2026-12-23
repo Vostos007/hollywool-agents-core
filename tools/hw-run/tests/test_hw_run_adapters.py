@@ -408,7 +408,7 @@ class TestLiveRoster:
                 for level in efforts or [None]:
                     model = registry.get(spec.get("id", key), {})
                     paid = model.get("cost") == "paid" or block["cli"] in model.get("paid_runtimes", [])
-                    if paid:
+                    if paid and not hw_run.paid_route_allowed(block):  # the one paid route: hermes (#1124)
                         with pytest.raises(hw_run.HwRunError, match="платн"):
                             hw_run.resolve_plan(entry["id"], key, level, fast_ok=True)
                     else:

@@ -128,15 +128,15 @@ def parse_roster(text: str) -> dict:
         index += 1
         if line == "models:":
             continue
-        if line in ("scoring:", "hw_run_aliases:"):
-            # Настройки оценки hw-run (tools/hw-run/hw_scores.py): отдельный верхнеуровневый
+        if line in ("scoring:", "hw_run_aliases:", "hermes:"):
+            # Настройки hw-run (tools/hw-run/hw_scores.py, spend_cap.py): отдельный верхнеуровневый
             # блок; форма проверяется самим hw-run при загрузке, здесь он пропускается.
             has_nested = False
             while index < len(lines) and _indent(lines[index][1]) > 0:
                 has_nested = True
                 index += 1
             if not has_nested:
-                raise RosterError(f"строка {n}: блок scoring без вложенных строк")
+                raise RosterError(f"строка {n}: блок {line[:-1]} без вложенных строк")
             continue
         if line.startswith("  - "):
             current = {}

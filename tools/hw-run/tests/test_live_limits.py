@@ -422,7 +422,8 @@ def test_limits_cli_bounded_and_safe(live, monkeypatch, capsys):
     out = capsys.readouterr().out
     # 21: 19 (Cursor's three rows 15.11 plus the second Antigravity scope row and its
     # estimate) + строка pi-маршрутов Gemini (google-ai-ultra, 16.12) с её оценкой.
-    assert len(out.splitlines()) <= 21 and 'codex' in out
+    # 22: строка расхода платного API hermes (#1124).
+    assert len(out.splitlines()) <= 22 and 'codex' in out
     assert 'private@' not in out and 'sk-do-not-echo' not in out
     assert hw_run.main(['limits', '--json']) == 0
     out = capsys.readouterr().out
