@@ -1286,6 +1286,8 @@ def main() -> int:
             runtime_expectations = workrun.RuntimeExpectations(
                 hook_path=current / "tools" / "hh" / "deny_hook.py",
                 claude_bin=work_claude_bin(routes),
+                runtime_root=runtime_cfg,
+                source_root=source_root,
             )
         handoff_root = work_handoff_root(routes, Path.home())
         work_runner = workrun.CommandRunner()

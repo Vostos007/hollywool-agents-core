@@ -12,11 +12,13 @@ import shutil
 import uuid
 from pathlib import Path
 
-# Hook imports routing → roles; routes.toml must sit next to routing.py.
+# Hook imports routing → roles; routes.toml must sit next to routing.py and
+# fallback_ids.toml next to roles.py (roles refuses to import without it).
 _RUNTIME_FILES = (
     "tools/hh/deny_hook.py",
     "tools/hh/routing.py",
     "tools/hh/roles.py",
+    "tools/hh/fallback_ids.toml",
     "tools/hh/routes.toml",
 )
 
@@ -115,7 +117,9 @@ def publish(runtime_root: Path, source_root: Path) -> Path:
             return active
 
     for candidate in sorted(releases_dir.glob(f"{version}*"), key=lambda p: p.stat().st_mtime, reverse=True):
-        if candidate.is_dir() and _release_complete(candidate):
+        # The name is only a hint: a changed tree must never be activated again.
+        if (candidate.is_dir() and _release_complete(candidate)
+                and runtime_version_id(candidate) == version):
             return _activate_release(runtime_root, candidate, releases_dir)
 
     release = releases_dir / f"{version}-{uuid.uuid4().hex[:8]}"

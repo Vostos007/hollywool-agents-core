@@ -3,6 +3,7 @@ import json
 import os
 import pwd
 import shutil
+import types
 import stat
 import subprocess
 import sys
@@ -397,8 +398,15 @@ def test_run_turn_settings_under_handoff_and_runtime_hook(tmp_path, monkeypatch)
         tmp_path, st=st, routes=routes, launcher=launcher,
         git=FakeBundleGit(), gh=__import__("tests.test_hh_workrun", fromlist=["FakeWorkGh"]).FakeWorkGh(),
     )
-    dispatcher._runtime_tree = work_runtime.resolve_current(runtime_root)
-    dispatcher._preflight_identity = ("hh-worker", 4242)
+    # The turn runs on the tree the preflight proved, whatever `current` says later.
+    proven = work_runtime.resolve_current(runtime_root)
+    foreign = runtime_root / "releases" / "foreign"
+    foreign.mkdir()
+    (runtime_root / "current").unlink()
+    (runtime_root / "current").symlink_to(foreign)
+    dispatcher._runtime_tree = None
+    dispatcher._preflight = types.SimpleNamespace(check=lambda user: None, proven_tree=proven)
+    assert dispatcher._check_isolation("hh-worker") is None
     handoff = str(git_root / "handoff" / "item-1")
     Path(handoff).mkdir(parents=True)
     item = st.work_item(INTAKE, "10.0")
@@ -416,7 +424,12 @@ def test_run_turn_settings_under_handoff_and_runtime_hook(tmp_path, monkeypatch)
     settings = json.loads(settings_path.read_text(encoding="utf-8"))
     assert settings["permissions"]["allow"] == orchestrator.allowed_tools("work")
     written_hook = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+    assert str(proven / "tools/hh/deny_hook.py") in written_hook
     assert f"--root {handoff}" in written_hook or f"--root '{handoff}'" in written_hook
+    launched = len(launcher.calls)
+    shutil.rmtree(proven)
+    assert dispatcher._run_turn(item, handoff) is False
+    assert len(launcher.calls) == launched  # no hook, no turn
     hook_cmd = orchestrator.settings_for_work_turn(
         hook_path=runtime_root / "current" / "tools" / "hh" / "deny_hook.py",
         handoff_root=handoff,
@@ -444,3 +457,69 @@ def test_failed_staff_thread_no_owner_mention_one_digest_row(tmp_path, monkeypat
     assert "<@" not in digest["summary"]
     dispatcher.run_once()
     assert len(st.watch_queue_items()) == 1  # a repeat adds no second row
+
+def test_published_runtime_alone_runs_the_hook(tmp_path):
+    # The worker sees only the published tree: every module and config the
+    # hook imports must be in it (fallback_ids.toml was missing after #1075).
+    tree = work_runtime.publish(tmp_path / "runtime", Path(__file__).resolve().parents[1])
+    argv = deny_hook.command_argv("work", python=sys.executable,
+                                  hook_path=tree / "tools/hh/deny_hook.py", root=_probe_root(tmp_path))
+    done = subprocess.run(argv, input=workrun.RUNTIME_HOOK_ALLOW_STDIN, capture_output=True, text=True,
+                          cwd=tmp_path, env={"PATH": "/usr/bin:/bin"}, check=False)
+    assert (done.returncode, done.stdout.strip()) == (0, "{}"), done.stderr
+
+
+def test_preflight_republishes_a_runtime_pruned_by_another_publisher(tmp_path, monkeypatch):
+    home = tmp_path / "hh-worker"
+    claude = home / ".local" / "bin" / "claude"
+    claude.parent.mkdir(parents=True)
+    claude.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_worker_user(monkeypatch, home=str(home))
+    source = Path(__file__).resolve().parents[1]
+    root = tmp_path / "runtime"
+    live = work_runtime.publish(root, source)
+    foreign = root / "releases" / "foreign"
+    foreign.mkdir()
+    (root / "current").unlink()
+    (root / "current").symlink_to(foreign)
+    shutil.rmtree(live)
+    runtime = workrun.RuntimeExpectations(
+        hook_path=live / "tools/hh/deny_hook.py", claude_bin=claude,
+        handoff_root=_probe_root(tmp_path), runtime_root=root, source_root=source)
+
+    class ExistingHookProbe(RuntimeMarkerProbe):
+        def run(self, argv, **kwargs):
+            self.hook = runtime.hook_path if runtime.hook_path.is_file() else tmp_path / "absent"
+            return super().run(argv, **kwargs)
+
+    pre = workrun.Preflight(
+        ExistingHookProbe(hook=live, claude=claude),
+        protected=workrun.protected_paths(state_db=tmp_path / "state.db", socket_dir=tmp_path / "run",
+                                          home=tmp_path / "listener"),
+        runtime=runtime)
+    assert pre.check("hh-worker") is None
+    assert runtime.hook_path.is_file()
+    assert (root / "current").resolve() == runtime.hook_path.parents[2] == pre.proven_tree
+    # A cached pass never vouches for a tree somebody has touched since; the
+    # turn keeps the proven tree even when `current` points elsewhere.
+    proven = pre.proven_tree
+    (root / "current").unlink()
+    (root / "current").symlink_to(foreign)
+    assert pre.check("hh-worker") is None and pre.proven_tree == proven
+    (proven / "tools/hh/deny_hook.py").write_text("print('{}')\n", encoding="utf-8")
+    # A re-check that dies half way (its refresh already republished) leaves no
+    # old pass behind: the next check proves the new tree itself.
+    works = pre._runner.run
+
+    def dies_after_republish(argv, **kwargs):
+        if runtime.intact():
+            raise OSError("probe")
+        return works(argv, **kwargs)
+
+    monkeypatch.setattr(pre._runner, "run", dies_after_republish)
+    with pytest.raises(OSError):
+        pre.check("hh-worker")
+    assert pre.proven_tree is None
+    monkeypatch.setattr(pre._runner, "run", works)
+    assert pre.check("hh-worker") is None
+    assert pre.proven_tree == runtime.hook_path.parents[2] != proven and runtime.intact()

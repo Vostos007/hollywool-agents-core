@@ -838,11 +838,42 @@ class RuntimeExpectations:
         claude_bin: Path | str | None = None,
         python: str = WORK_TURN_PYTHON,
         handoff_root: Path | str | None = None,
+        runtime_root: Path | None = None,
+        source_root: Path | None = None,
     ) -> None:
         self.hook_path = Path(hook_path)
+        self.runtime_root = runtime_root
+        self.source_root = source_root
         self.claude_bin = Path(claude_bin) if claude_bin is not None else None
         self.python = python
         self.handoff_root = Path(handoff_root) if handoff_root is not None else None
+
+    def refresh(self) -> str | None:
+        """Re-publish THIS release's hook tree when it vanished or was replaced.
+
+        21.12.2026: another publisher into the same root pruned the tree the
+        live listener had resolved at startup, and every work turn waited for
+        a restart. publish() is idempotent, so a healthy tree is only re-read.
+        """
+        if self.runtime_root is None or self.source_root is None:
+            return None
+        try:
+            tree = work_runtime.publish(self.runtime_root, self.source_root)
+        except OSError as exc:
+            log_exc(logger, "work runtime publish", exc)
+            return "runtime-publish"
+        self.hook_path = tree / "tools" / "hh" / "deny_hook.py"
+        return None
+
+    def intact(self) -> bool:
+        """The published tree still holds exactly this release's files."""
+        if self.runtime_root is None or self.source_root is None:
+            return True
+        try:
+            return (work_runtime.runtime_version_id(self.hook_path.parents[2])
+                    == work_runtime.runtime_version_id(self.source_root))
+        except OSError:
+            return False
 
 
 class Preflight:
@@ -872,6 +903,7 @@ class Preflight:
         self._git = git
         self._handoff_probe = Path(handoff_probe) if handoff_probe is not None else None
         self._cache: tuple[str, int, float, str | None] | None = None
+        self.proven_tree: Path | None = None  # the runtime tree of the last passed check
 
     def check(self, worker_user: str) -> str | None:
         if not isinstance(worker_user, str) or not worker_user:
@@ -890,9 +922,14 @@ class Preflight:
         now = time.monotonic()
         if self._cache is not None:
             user, checked_uid, at, cached = self._cache
-            if (user, checked_uid) == (worker_user, uid) and now - at < PROBE_CACHE_S:
+            if ((user, checked_uid) == (worker_user, uid) and now - at < PROBE_CACHE_S
+                    and (cached is not None or self._runtime is None or self._runtime.intact())):
                 return cached
+        # Both go before the probe: if it raises, no earlier pass may answer later.
+        self._cache = self.proven_tree = None
         detail = self._probe(worker_user, uid)
+        if detail is None and self._runtime is not None and self._runtime.runtime_root is not None:
+            self.proven_tree = self._runtime.hook_path.parents[2]
         self._cache = (worker_user, uid, now, detail)
         return detail
 
@@ -970,6 +1007,9 @@ class Preflight:
     def _runtime_probes(self, head: list[str], worker_user: str) -> str | None:
         runtime = self._runtime
         assert runtime is not None
+        detail = runtime.refresh()
+        if detail is not None:
+            return detail
         if self._marker(head, runtime.python) != b"rc=0":
             return "runtime-python-missing"
         if self._marker(head, runtime.hook_path) != b"rc=0":
@@ -1860,6 +1900,10 @@ class WorkDispatcher:
         if detail is None and (uid is None or uid != dedicated_uid(worker_user)):
             detail = "worker-uid"
         self._preflight_identity = (worker_user, uid) if detail is None and uid is not None else None
+        # The turn uses the very tree the preflight proved, never a fresh `current`.
+        tree = getattr(self._preflight, "proven_tree", None)
+        if detail is None and tree is not None:
+            self._runtime_tree = tree
         return detail
 
     def _clear_slot(self, worker_user: str) -> bool:
@@ -2432,6 +2476,8 @@ class WorkDispatcher:
             settings_dir.chmod(0o755)
             settings_path = settings_dir / "settings.json"
             hook_path = self._runtime_hook_path()
+            if not hook_path.is_file():
+                return False  # pruned since the preflight: no turn without its hook
             settings_path.write_text(
                 json.dumps(orchestrator.settings_for_work_turn(
                                hook_path=hook_path, handoff_root=handoff),
@@ -2705,9 +2751,9 @@ class WorkDispatcher:
         self._owner_digest(item, "failed", self._owner_failed_text(item))
 
     def _isolation_text(self) -> str:
-        return ("рабочие ходы приостановлены: изоляция исполнителя "
-                "не настроена (worker_user в routes.toml). Жалобы копятся в очереди, "
-                "ничего не запускается.")
+        return ("рабочие ходы приостановлены: проверка изоляции исполнителя не прошла "
+                f"(причина: {self._isolation_state or 'unknown'}). Жалобы ждут в очереди, "
+                "проверка повторяется сама.")
 
     def _notify_isolation(self, item: dict) -> None:
         """ONE inbox record per outage (owner complaint 13.12.2026): the

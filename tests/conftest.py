@@ -15,6 +15,7 @@ collection. Today's tests pass explicit paths to those, so nothing reaches
 the live system; this fixture guards function-level tests only.
 """
 import os
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -27,7 +28,8 @@ exit 99
 
 @pytest.fixture(autouse=True)
 def hh_state_isolation(request, tmp_path, monkeypatch):
-    if not request.module.__name__.startswith("test_hh"):
+    # By file name: the module name depends on pytest's import mode.
+    if not Path(request.module.__file__).name.startswith("test_hh"):
         yield
         return
     real_home = Path.home()
@@ -55,5 +57,20 @@ def hh_state_isolation(request, tmp_path, monkeypatch):
     fake = bindir / "gh"
     fake.write_text(FAKE_GH, encoding="utf-8")
     fake.chmod(0o755)
+    # 20-21.12.2026: test runs published their own hook trees into the shipped
+    # runtime root and pruned the live listener's one. Only
+    # roots under the system temp dir are writable from a test.
+    from tools.hh import work_runtime
+
+    real_publish = work_runtime.publish
+    temp_root = Path(tempfile.gettempdir()).resolve()
+
+    def guarded_publish(runtime_root, source_root):
+        root = Path(runtime_root).resolve()
+        if not (root.is_relative_to(temp_root) or root.is_relative_to(tmp_path.resolve())):
+            raise AssertionError(f"test tried to publish a work runtime into {root}")
+        return real_publish(runtime_root, source_root)
+
+    monkeypatch.setattr(work_runtime, "publish", guarded_publish)
     monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}")
     yield

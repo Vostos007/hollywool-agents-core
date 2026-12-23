@@ -6,7 +6,9 @@ import json
 import os
 from pathlib import Path
 
-from tools.hh import inbox, sayd
+import pytest
+
+from tools.hh import inbox, sayd, work_runtime
 
 
 def test_given_default_gh_wiring_when_inbox_delivers_then_real_gh_is_unreachable():
@@ -18,3 +20,9 @@ def test_given_default_gh_wiring_when_inbox_delivers_then_real_gh_is_unreachable
     assert "api repos/" in marker.read_text(encoding="utf-8")
     pending = [json.loads(line) for line in box.path.read_text(encoding="utf-8").splitlines() if line.strip()]
     assert len(pending) == 1  # the failed delivery stays pending, nothing dropped
+
+
+def test_given_runtime_root_outside_temp_when_test_publishes_then_refused():
+    # A path nobody uses: without the guard this fails on mkdir, harmlessly.
+    with pytest.raises(AssertionError, match="work runtime"):
+        work_runtime.publish(Path("/nonexistent-hh-test-runtime"), Path(__file__).resolve().parents[1])
