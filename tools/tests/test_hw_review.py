@@ -2481,3 +2481,9 @@ class TestM1Hint:
             time.sleep(0.1)
         else:
             pytest.fail("потомок пережил подсказку")
+
+
+def test_every_reviewer_is_told_that_author_claims_are_not_evidence():
+    """Сессия ревьюера всегда новая; предвзятость приходит только с брифом автора."""
+    line = "слова автора, а не\nдоказательство: проверяй код сам, как будто видишь его впервые."
+    assert line in hw_review.VERDICT_DEMAND and line in hw_review.CLAUDE_DEMAND
