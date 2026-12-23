@@ -2098,9 +2098,11 @@ class TestSeparateCheckout:
         world.git("worktree", "add", "-q", "--detach", str(left))
         busy = world.repo.parent / f".hw-review-{os.getpid()}-{world.head}-{'b' * 8}"  # живой запуск
         world.git("worktree", "add", "-q", "--detach", str(busy))
+        own = world.repo.parent / f".hw-review-{gone.pid}-draft"  # обычная копия с похожим именем
+        world.git("worktree", "add", "-q", "--detach", str(own))
         assert self._run(world)[1] == [] and left.exists() and busy.exists()
         err = capsys.readouterr().err
-        assert f"worktree remove {left}" in err and str(busy) not in err
+        assert f"worktree remove {left}" in err and str(busy) not in err and str(own) not in err
         world.git("worktree", "remove", str(left))
         assert self._run(world)[1] == [] and capsys.readouterr().err == ""
 

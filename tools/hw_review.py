@@ -35,6 +35,7 @@ import posixpath
 import pwd
 import re
 import select
+import shlex
 import shutil
 import signal
 import stat
@@ -2994,7 +2995,7 @@ def _leftover_checkouts(repo: Path, own: Path) -> list[Path]:
     left = []
     for line in _git(repo, "worktree", "list", "--porcelain").splitlines():
         path = Path(line.removeprefix("worktree "))
-        pid = re.match(re.escape(CHECKOUT_PREFIX) + r"(\d+)-", path.name)
+        pid = re.fullmatch(re.escape(CHECKOUT_PREFIX) + r"(\d+)-[0-9a-f]{40}-[0-9a-f]{8}", path.name)
         if not line.startswith("worktree ") or not pid or not path.exists():
             continue
         try:
@@ -3025,7 +3026,8 @@ def review_checkout(repo: Path, head: str):
         with contextlib.suppress(OSError, ReviewError):
             for left in _leftover_checkouts(repo, path):
                 print(f"осталась временная копия ревью, место на диске занято: {left}\n"
-                      f"  если работа в ней не нужна: git -C {repo} worktree remove {left}", file=sys.stderr)
+                      f"  если работа в ней не нужна: git -C {shlex.quote(str(repo))} worktree remove "
+                      f"{shlex.quote(str(left))}", file=sys.stderr)
 
 
 def run_isolated_review(repo: Path, brief: Path, **options) -> tuple[dict | None, list[str]]:

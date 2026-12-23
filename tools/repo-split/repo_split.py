@@ -92,8 +92,9 @@ def render(name: str, key_label: str, wait_label: str, gitleaks: str, max_closed
 
 
 def plain(path: str) -> bool:
-    """A relative path as export.sh takes it: plain names, no . or .. part."""
-    return bool(PREFIX_RE.fullmatch(path)) and not {".", ".."} & set(path.split("/"))
+    """A relative path as export.sh takes it: plain names, no ., .. or .git part (git refuses
+    to track .git in any letter case, so the export would fail later)."""
+    return bool(PREFIX_RE.fullmatch(path)) and not {".", "..", ".git"} & set(path.lower().split("/"))
 
 
 def covered(path: str, opened: list[str]) -> bool:

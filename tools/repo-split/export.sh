@@ -112,7 +112,7 @@ PUBLIC_SSH=${PUBLIC_SSH:-git@github.com:$PUBLIC_REPO.git}
 GITLEAKS_IMAGE=ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f # v8.30.1
 
 # Paths that must never appear in the public tree (relative to the prefix).
-DENY_PATHS='(^|/)\.env($|\.)|\.(jks|keystore|p8|p12|pem|key|tfvars|sql|dump|mobileprovision|sqlite3?|db)$|(^|/)(key\.properties|google-services\.json|GoogleService-Info\.plist|dbconn\.php|\.settings(_extra)?\.php|id_(rsa|ed25519|ecdsa))$|(^|/)inventory/'
+DENY_PATHS='(^|/)\.env($|\.)|\.(jks|keystore|p8|p12|pem|key|tfvars|sql|dump|mobileprovision|sqlite3?|db)$|(^|/)(key\.properties|google-services\.json|GoogleService-Info\.plist|dbconn\.php|repo-split\.(conf|deny|decisions|signals)|\.settings(_extra)?\.php|id_(rsa|ed25519|ecdsa))$|(^|/)inventory/'
 [ -z "$DENY_PATHS_EXTRA" ] || DENY_PATHS="$DENY_PATHS|$DENY_PATHS_EXTRA"
 # Private markers: never in public files, author fields or commit messages.
 DENY_TEXT="BEGIN [A-Z ]*PRIVATE KEY|$DENY_EXTRA"

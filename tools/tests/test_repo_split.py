@@ -114,6 +114,7 @@ def test_png_passes_and_private_side_is_not_exported(pair):
 @pytest.mark.parametrize("path,content,expect", [
     ("app/site/a.php", b"<?php\n", "forbidden paths would become public: site/a.php"),
     ("app/server.pem", b"k\n", "forbidden paths would become public: server.pem"),
+    ("app/old/repo-split.deny", b"x\n", "forbidden paths would become public: old/repo-split.deny"),
     ("app/site/ф.php", b"x\n", "forbidden paths would become public: site/"),
     ("app/blob.bin", b"a\0b " + MARKER_IP.encode() + b"\n", "private addresses or keys in"),
     ("app/x.dat", b"a\0b\n", "binary file of a type not allowed in public: x.dat"),
@@ -598,6 +599,7 @@ def install(repo: Path, scheme: str, prefix: str, *extra: str):
     (("--scheme", "snapshot", "--prefix", ".", "--include", "../x"), "bad --include"),
     (("--scheme", "snapshot", "--prefix", ".", "--include", "a:./b"), "bad --include"),
     (("--scheme", "snapshot", "--prefix", ".", "--include", "a:b:c"), "bad --include"),
+    (("--scheme", "snapshot", "--prefix", ".", "--include", "a:x/.GIT/b"), "bad --include"),
     (("--scheme", "snapshot", "--prefix", ".", "--include", "a\nPREFIX=b"), "bad --include"),
     (("--scheme", "snapshot", "--prefix", "..", "--include", "a"), "bad --prefix"),
     (("--scheme", "subtree", "--prefix", "."), "bad --prefix"),
