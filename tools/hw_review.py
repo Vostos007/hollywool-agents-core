@@ -2745,13 +2745,14 @@ def _m1_run(argv: list[str], cwd: Path, timeout: float, limit: int) -> tuple[byt
 
 
 def m1_hint(repo: Path, head: str, *, script: Path | None = None, timeout: float = 30.0,
-            limit: int = _M1_OUTPUT_LIMIT) -> None:
+            limit: int = _M1_OUTPUT_LIMIT, shown: Path | None = None) -> None:
     """Напомнить автору до ревью: hw-m1 нашёл новые чтения внешнего состояния (файлы,
     subprocess, git), где ошибку чтения легко принять за «нет данных». Печатает только
     в stderr и молчит при пустых reads; сбой построения — одна строка, не гейт.
     Скрипт — рядом с установленным hw_review.py, не из проверяемой ветки; запуск с -I
     (без PYTHON*-переменных, user site и cwd в sys.path: sitecustomize ветки не грузится).
-    Инструмента нет (до PR #1010) — молча вернуться, ни слова в stderr."""
+    Инструмента нет (до PR #1010) — молча вернуться, ни слова в stderr.
+    shown — копия автора для команды в подсказке: проверяемая временная копия будет удалена."""
     if script is None:
         script = Path(__file__).resolve().with_name("m1_check.py")
     try:
@@ -2780,13 +2781,14 @@ def m1_hint(repo: Path, head: str, *, script: Path | None = None, timeout: float
                    if type(hides) is int and hides > 0 else "")
         _m1_say(f"hw-m1: в изменении {len(reads)} новых чтений внешнего состояния. {warning}"
                 "Ошибка чтения не должна становиться «нет данных»: задекларируй поведение "
-                f"при отказе и тест — `hw-m1 verify --repo {_m1_printable(str(repo))} --decl <файл>` "
+                f"при отказе и тест — `hw-m1 verify --repo {shlex.quote(_m1_printable(str(shown or repo)))} --decl <файл>` "
                 "(подсказка, не гейт).")
 
 
 def run_review(repo: Path, brief: Path, *, runner, state_dir: Path, sessions_dir: Path | None = None,
                reviewer: str = CODEX_REVIEWER, day_override: str | None = None,
-               owner_request: str | None = None, **authorship) -> tuple[dict | None, list[str]]:
+               owner_request: str | None = None, author_repo: Path | None = None,
+               **authorship) -> tuple[dict | None, list[str]]:
     """Ревью одного чекаута. Дневной предел кругей и неверное --day-override поднимают
     DayGateRefusal (main() отвечает кодом 2, #866, п. 2); на время ревью в git-каталоге
     копии стоит hw-review.lock (#866, п. 3)."""
@@ -2806,7 +2808,7 @@ def run_review(repo: Path, brief: Path, *, runner, state_dir: Path, sessions_dir
     if signal_block := tests_weakening_signal(repo, head):
         text = text + signal_block
     try:
-        m1_hint(repo, head)  # подсказка автору до ревьюера; сбой подсказки ревью не роняет
+        m1_hint(repo, head, shown=author_repo)  # подсказка автору до ревьюера; сбой подсказки ревью не роняет
     except Exception as exc:
         _m1_fail(str(exc))
     exact_authors = []
@@ -3048,7 +3050,7 @@ def run_isolated_review(repo: Path, brief: Path, **options) -> tuple[dict | None
         return None, [problem]
     try:
         with review_checkout(repo, head) as checkout:
-            return run_review(checkout, brief, **options)
+            return run_review(checkout, brief, author_repo=repo, **options)
     finally:
         lock.close()
 

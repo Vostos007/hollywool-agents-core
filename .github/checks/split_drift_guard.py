@@ -30,6 +30,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 ALLOWED_CONF_KEYS = frozenset({
     "PUBLIC_REPO", "SCHEME", "PREFIX", "INCLUDE", "EXCLUDE", "ADOPT", "BRANCH",
+    "DENY_PATHS_EXTRA",  # читает только export.sh
 })
 LOW_ROOM = 5  # предупреждать заранее, пока потолок ещё не остановил чужой PR
 _SAFE_PATH_RE = re.compile(r"^[A-Za-z0-9._/\-]+$")

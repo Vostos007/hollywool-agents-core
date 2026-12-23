@@ -3,6 +3,7 @@ import hashlib
 import io
 import itertools
 import json
+import shlex
 import stat
 import os
 import subprocess
@@ -2016,6 +2017,14 @@ class TestSeparateCheckout:
         assert hw_review.receipt_evidence_problem(receipt, state_dir=world.state, repo=world.repo) is None
         assert (world.repo / "g").read_text() == "draft\n" and _head(world.repo) != world.head
 
+    def test_the_hint_names_the_author_checkout_not_the_temporary_one(self, world, monkeypatch, capsys):
+        """Временная копия после ревью удалена: команда с её путём не сработала бы."""
+        monkeypatch.setattr(hw_review, "_m1_run", lambda *a, **k: (b'{"reads": [{}]}', None))
+        receipt, reasons = self._run(world)
+        err = capsys.readouterr().err
+        assert reasons == [] and receipt["sha"] == world.head
+        assert f"--repo {shlex.quote(str(world.repo))} " in err and hw_review.CHECKOUT_PREFIX not in err
+
     def test_the_author_checkout_must_still_be_clean(self, world):
         (world.repo / "f").write_text("uncommitted\n")
         receipt, reasons = self._run(world)
@@ -2369,14 +2378,14 @@ class TestM1Hint:
         assert "подсказка не построена" in err and len(err.strip().splitlines()) == 1
 
     def test_a_broken_hint_does_not_touch_the_review(self, world, monkeypatch, capsys):
-        def boom(repo, head):
+        def boom(repo, head, **kwargs):
             raise RuntimeError("m1 exploded")
         monkeypatch.setattr(hw_review, "m1_hint", boom)
         receipt, reasons = world.run()
         assert reasons == [] and receipt is not None and len(world.calls) == 1
         assert world.prompt_text == world.brief.read_text(encoding="utf-8") \
             + hw_review.VERDICT_DEMAND.format(head=world.head)
-        assert "подсказка не построена" in capsys.readouterr().err
+        assert "подсказка не построена: m1 exploded" in capsys.readouterr().err
 
     THREE_READS = (
         "import json, sys\n"
@@ -2428,7 +2437,7 @@ class TestM1Hint:
     def test_working_hint_leaves_prompt_and_receipt_unchanged(self, world, monkeypatch, capsys, tmp_path):
         script = self.fake_script(tmp_path, self.THREE_READS)
         real = hw_review.m1_hint
-        monkeypatch.setattr(hw_review, "m1_hint", lambda repo, head: real(repo, head, script=script))
+        monkeypatch.setattr(hw_review, "m1_hint", lambda repo, head, **kw: real(repo, head, script=script, **kw))
         receipt, reasons = world.run()
         assert reasons == [] and receipt is not None and len(world.calls) == 1
         assert world.prompt_text == world.brief.read_text(encoding="utf-8") \
@@ -2476,7 +2485,7 @@ class TestM1Hint:
                 with open(f"/proc/{pid}/stat") as fh:
                     if fh.read().split(")")[-1].split()[0] == "Z":
                         break
-            except FileNotFoundError:
+            except (FileNotFoundError, ProcessLookupError):  # исчез до open или во время чтения
                 break
             time.sleep(0.1)
         else:

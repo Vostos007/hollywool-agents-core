@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import re
 import subprocess
 from pathlib import Path
 
@@ -79,6 +80,16 @@ def test_clean_repo_and_edits_to_already_open_file_pass_without_re_signing_blob(
     assert rc == 0, summary
     assert summary["private"] == 2  # .github/repo-split.{conf,decisions}
     assert summary["total"] == 20
+
+
+def test_every_key_export_reads_is_known_to_the_guard(tmp_path):
+    export = (Path(__file__).resolve().parents[1] / "tools/repo-split/export.sh").read_text(encoding="utf-8")
+    mod = _load_guard()
+    assert set(re.findall(r"\$\(conf ([A-Z_]+)\)", export)) <= mod.ALLOWED_CONF_KEYS
+    repo = _make_repo(tmp_path, _base_open_files(), conf=_base_conf() + "DENY_PATHS_EXTRA=^secret/\n",
+                      decisions=_base_decisions())
+    rc, summary = mod.check_repo(repo)
+    assert rc == 0, summary
 
 
 def test_unclassified_new_file_fails(tmp_path):
