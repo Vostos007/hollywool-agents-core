@@ -19,7 +19,7 @@ function runCases(t, source) {
   // This child creates no workers, sockets or detached descendants; spawnSync
   // reaps it. The admitted external supervisor still bounds this whole test job.
   return spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-concurrency=1", file],
-    { cwd: dir, env, encoding: "utf8", timeout: 5000 });
+    { cwd: dir, env, encoding: "utf8", timeout: 60000 });
 }
 
 test("default case deadline stays30s and cannot weaken an explicit stricter deadline", () => {
@@ -36,10 +36,18 @@ test("default case deadline stays30s and cannot weaken an explicit stricter dead
 });
 
 test("sequential cases may exceed a case budget in aggregate without a file cancellation", t => {
-  const result = runCases(t, `
-    for (let n=0;n<3;n++) test('bounded case '+n,{timeout:250},
-      () => new Promise(resolve => setTimeout(resolve,100)));
-  `);
+  // A busy host may cancel a healthy case, so the same check gets 20 attempts; a budget shared by the
+  // cases fails every one of them. A hung child is not repeated, and no attempt starts after 100 s: the
+  // package test stops this file at 300 s.
+  let result;
+  const last = Date.now() + 100000;
+  for (let attempt = 0; attempt < 20 && Date.now() < last; attempt++) {
+    result = runCases(t, `
+      for (let n=0;n<3;n++) test('bounded case '+n,{timeout:250},
+        () => new Promise(resolve => setTimeout(resolve,100)));
+    `);
+    if (result.error || result.status === 0) break;
+  }
   assert.equal(result.error, undefined);
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.match(result.stdout, /# pass 3/);

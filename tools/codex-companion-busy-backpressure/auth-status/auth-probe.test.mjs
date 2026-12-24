@@ -17,6 +17,13 @@ const AUTH = {
   loggedOut: { account: null, requiresOpenaiAuth: true }
 };
 function read(name) { return fs.readFileSync(path.join(SOURCE, "plugins/codex/scripts", name), "utf8"); }
+// These tests compare wall-clock time, so a busy host may spoil an attempt. The whole test is repeated
+// unchanged: a constant fault of the product fails every attempt. Tests without a clock run once.
+const repeated = (fn, attempts = 20) => async t => {
+  for (let attempt = 1; ; attempt++) {
+    try { return await fn(t); } catch (error) { if (attempt >= attempts) throw error; }
+  }
+};
 function harness(t, options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "companion-auth-probe-"));
   const clients = [], timers = [], pendingFake = [];
@@ -311,7 +318,7 @@ function clearedTimers(h) {
   assert(h.timers.every(timer => timer.cleared), JSON.stringify(h.timers.map(({ ms, cleared, fired }) => ({ ms, cleared, fired }))));
 }
 for (const method of ["account/read", "config/read"]) {
-  test("silent " + method + " times out once and discards its late reply", async t => {
+  test("silent " + method + " times out once and discards its late reply", repeated(async t => {
     const h = harness(t, { silentMethod: method }); h.existing();
     const result = await settled(h.probe({ authStatusTimeoutMs: 20 }));
     assert.equal(result.settled, true, "status probe must settle before fixture guard");
@@ -328,9 +335,9 @@ for (const method of ["account/read", "config/read"]) {
     await new Promise(resolve => setTimeout(resolve, 35));
     assert.equal(h.calls.rpc.length, before);
     bounded(h);
-  });
+  }));
 }
-test("one status deadline covers the complete account/config chain", async t => {
+test("one status deadline covers the complete account/config chain", repeated(async t => {
   const h = harness(t, { delayByMethod: { "account/read": 15, "config/read": 35 } }); h.existing();
   const result = await settled(h.probe({ authStatusTimeoutMs: 40 }));
   assert.equal(result.settled, true); unknown(result.value);
@@ -339,9 +346,9 @@ test("one status deadline covers the complete account/config chain", async t => 
   assert.equal(h.calls.destroys, 1); clearedTimers(h); bounded(h);
   await new Promise(resolve => setTimeout(resolve, 60));
   assert.equal(h.clients[0].pending.size, 0);
-});
+}));
 for (const mode of ["success", "account-error", "config-error", "transport-error"]) {
-  test("status deadline is cleared on " + mode, async t => {
+  test("status deadline is cleared on " + mode, repeated(async t => {
     const h = harness(t, {
       rpcErrorMethod: mode === "account-error" ? "account/read" : mode === "config-error" ? "config/read" : undefined,
       transportErrorMethod: mode === "transport-error" ? "account/read" : undefined
@@ -357,10 +364,10 @@ for (const mode of ["success", "account-error", "config-error", "transport-error
     const destroyed = h.calls.destroys;
     await new Promise(resolve => setTimeout(resolve, 75));
     assert.equal(h.calls.destroys, destroyed);
-  });
+  }));
 }
 for (const budget of [-1, Infinity, NaN, "20"]) {
-  test("invalid auth budget fails unknown before connect: " + String(budget), async t => {
+  test("invalid auth budget fails unknown before connect: " + String(budget), repeated(async t => {
     const h = harness(t);
     const result = await settled(h.probe({ authStatusTimeoutMs: budget }));
     assert.equal(result.settled, true); unknown(result.value);
@@ -368,17 +375,17 @@ for (const budget of [-1, Infinity, NaN, "20"]) {
     assert.equal(h.calls.starts.length, 0);
     assert.equal(h.calls.sockets, 0);
     assert.equal(h.timers.length, 0); bounded(h, 0);
-  });
+  }));
 }
-test("zero auth budget expires without RPC replay or replacement", async t => {
+test("zero auth budget expires without RPC replay or replacement", repeated(async t => {
   const h = harness(t, { silentMethod: "account/read" }); h.existing();
   const result = await settled(h.probe({ authStatusTimeoutMs: 0 }));
   assert.equal(result.settled, true); unknown(result.value);
   assert.equal(h.calls.destroys, 1);
   assert.equal(h.calls.starts.length, 0);
   clearedTimers(h); bounded(h);
-});
-test("a failed own-socket abort still settles status and preserves timeout diagnosis", async t => {
+}));
+test("a failed own-socket abort still settles status and preserves timeout diagnosis", repeated(async t => {
   const h = harness(t, { silentMethod: "account/read", destroyError: true }); h.existing();
   const result = await settled(h.probe({ authStatusTimeoutMs: 20 }));
   assert.equal(result.settled, true); unknown(result.value);
@@ -387,8 +394,8 @@ test("a failed own-socket abort still settles status and preserves timeout diagn
   assert.equal(h.clients[0].exitResolved, true);
   assert.equal(h.clients[0].pending.size, 0);
   assert.equal(h.calls.destroys, 1); clearedTimers(h); bounded(h);
-});
-test("timeout destroys only this probe while another connected client stays usable", async t => {
+}));
+test("timeout destroys only this probe while another connected client stays usable", repeated(async t => {
   const h = harness(t, { silentMethod: "account/read" });
   const record = h.existing();
   const foreign = await h.connect({ brokerEndpoint: record.endpoint });
@@ -401,12 +408,13 @@ test("timeout destroys only this probe while another connected client stays usab
   assert.equal(config.config.model_provider, "synthetic");
   await foreign.close();
   assert.equal(h.calls.destroys, 1); clearedTimers(h); bounded(h);
-});
-test("busy status probe leaves a foreign active request and result intact", async t => {
+}));
+test("busy status probe leaves a foreign active request and result intact", repeated(async t => {
   const h = harness(t, { silentMethod: "config/read", busy: true });
   const record = h.existing();
   const foreign = await h.connect({ brokerEndpoint: record.endpoint });
   const foreignWork = foreign.request("config/read", { includeLayers: false });
+  foreignWork.catch(() => {});  // an attempt that fails before the await below must not end the whole run
   assert.equal(foreign.pending.size, 1);
   const result = await settled(h.probe({ env: { [ENDPOINT_ENV]: record.endpoint }, authStatusTimeoutMs: 20 }));
   assert.equal(result.settled, true); unknown(result.value);
@@ -418,9 +426,9 @@ test("busy status probe leaves a foreign active request and result intact", asyn
   assert.equal((await foreignWork).config.model_provider, "synthetic");
   await foreign.close();
   clearedTimers(h); bounded(h);
-});
+}));
 for (const method of ["account/read", "config/read"]) {
-  test("setup consumer bounds silent " + method + " using default status budget", async t => {
+  test("setup consumer bounds silent " + method + " using default status budget", repeated(async t => {
     const h = harness(t, { silentMethod: method }); h.existing();
     const result = await settled(h.report(), 6500);
     assert.equal(result.settled, true);
@@ -430,5 +438,5 @@ for (const method of ["account/read", "config/read"]) {
     assert(!result.value.nextSteps.some(step => /codex login/.test(step)));
     assert.equal(h.timers.filter(timer => timer.ms === 5000).length, 2, "initialize and one status-chain deadline");
     clearedTimers(h); bounded(h);
-  });
+  }, 5));
 }

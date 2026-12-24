@@ -1,7 +1,7 @@
 {
   "base_published_head": "928d4cbcd5711a04396becfe258107848cc5d7ea",
   "patch_sha256": "6a2a4e3486bb87569d8de75cc1c39413d23805161256c034f8105d81cb211fb9",
-  "test_sha256": "274143a55e89d65c7ee1733885522c5b45aea25d1f72fbc3262a514a02bd9589",
+  "test_sha256": "79de71232bc3af9626b61901a6ac44df68ccc1fdeda7d710d93e717e6a5b1080",
   "files": {
     "plugins/codex/scripts/codex-companion.mjs": {
       "before": "5afe33b09f7441aaf69a4d6cc31381d5e856582d1b2e6b5f3f7178055d787ed9",

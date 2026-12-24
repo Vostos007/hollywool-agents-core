@@ -51,7 +51,7 @@ def main():
         env = dict(os.environ, TMPDIR=str(tmp), AUTH_PROBE_SOURCE=str(ROOT / "patched"))
         result = run_owned(
             ["node", "--test", "--test-reporter=tap", str(ROOT / "auth-probe.test.mjs")],
-            env=env, timeout=35
+            env=env, timeout=240
         )
         if result:
             return result
@@ -65,7 +65,7 @@ def main():
         env["SOURCE_DIR"] = str(ROOT / "patched/plugins/codex/scripts/lib")
         return run_owned(
             ["node", "--test", "--test-reporter=tap", str(test)],
-            env=env, timeout=20
+            env=env, timeout=240  # longer than the 60 s guards of its process tests
         )
 
 

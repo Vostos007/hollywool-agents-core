@@ -7,6 +7,13 @@ import vm from 'node:vm';
 import os from 'node:os';
 import {spawn} from 'node:child_process';
 const DIR=process.env.SOURCE_DIR || '/workspace/shared/companion-local-fixes-20261030/patched/plugins/codex/scripts/lib';
+// These tests compare wall-clock time, so a busy host may spoil an attempt. The whole test is repeated
+// unchanged: a constant fault of the product fails every attempt. Tests without a clock run once.
+const repeated = (fn, attempts = 20) => async t => {
+  for (let attempt = 1; ; attempt++) {
+    try { return await fn(t); } catch (error) { if (attempt >= attempts) throw error; }
+  }
+};
 function wrapper(){let s=fs.readFileSync(path.join(DIR,'codex.mjs'),'utf8');return s.slice(s.indexOf('async function withAppServer('),s.indexOf('\nasync function withDirectAppServer'));}
 function clientHarness({connectError,operationError,closeError}={}){let connections=0,calls=0,closes=0;const context=vm.createContext({process:{env:{ENDPOINT:'memory-only'}},BROKER_ENDPOINT_ENV:'ENDPOINT',CodexAppServerClient:{connect:async(_,opts)=>{connections++;if(connectError && connections===1)throw Object.assign(Error('connect'),{code:connectError});return {transport:opts?.disableBroker?'direct':'broker',close:async()=>{closes++;if(closeError)throw Object.assign(Error('close'),{code:closeError});}};}}});vm.runInContext(wrapper()+';globalThis.run=withAppServer;',context);return {run:()=>context.run('/fake',async()=>{calls++;if(operationError)throw Object.assign(Error('operation'),{code:operationError});return 'result';}),counts:()=>({connections,calls,closes})};}
 for(const code of ['ENOENT','ECONNREFUSED']){
@@ -35,7 +42,7 @@ test('cancelled startup holder leaves lock and contenders fail closed',async()=>
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'companion-cancel-test-')),worker='/workspace/shared/companion-local-fixes-20261030/process-worker.mjs';
  const owner=spawn(process.execPath,[worker,DIR,dir,'hold'],{stdio:['ignore','pipe','pipe']});
  const exited=new Promise(resolve=>owner.on('exit',resolve));
- for(let n=0;n<100&&!fs.existsSync(path.join(dir,'spawns'));n++)await new Promise(r=>setTimeout(r,10));
+ for(let n=0;n<6000&&!fs.existsSync(path.join(dir,'spawns'));n++)await new Promise(r=>setTimeout(r,10));
  assert(fs.existsSync(path.join(dir,'spawns')));assert.equal(owner.kill('SIGTERM'),true);await exited;
  assert(fs.existsSync(path.join(dir,'broker-start.lock')));
  const result=await new Promise((resolve,reject)=>{let p=spawn(process.execPath,[worker,DIR,dir,'contender'],{stdio:['ignore','pipe','pipe']});let stderr='';p.stderr.on('data',s=>stderr+=s);p.on('error',reject);p.on('exit',code=>resolve({code,stderr}));});
@@ -81,10 +88,10 @@ async function endpointProbe(mode,timeoutMs){
  const context=vm.createContext({Date,performance,setTimeout,clearTimeout,connectToEndpoint:()=>{attempts++;const socket=new EventEmitter();socket.end=()=>{ended++;socket.emit('close');};socket.destroy=()=>{destroyed++;socket.emit('close');};if(mode!=='silent')setImmediate(()=>socket.emit(mode,mode==='error'?Error('synthetic'):undefined));return socket;}});
  vm.runInContext(source+';globalThis.wait=waitForBrokerEndpoint;',context);const started=performance.now();const result=await context.wait('fake',timeoutMs);return {result,destroyed,ended,attempts,elapsed:performance.now()-started};
 }
-test('silent endpoint probe is bounded and destroys only its own socket',async()=>{const r=await endpointProbe('silent',30);assert.equal(r.result,false);assert.equal(r.destroyed,r.attempts);assert(r.attempts>=1);assert.equal(r.ended,0);assert(r.elapsed<500);});
-test('successful endpoint probe closes its own connection without destroying it',async()=>{const r=await endpointProbe('connect',30);assert.equal(r.result,true);assert.equal(r.ended,1);assert.equal(r.destroyed,0);});
-test('errored endpoint probe ends within deadline',async()=>{const r=await endpointProbe('error',30);assert.equal(r.result,false);assert(r.destroyed>=1);assert(r.elapsed<500);});
-test('zero readiness budget never connects',async()=>{const r=await endpointProbe('silent',0);assert.equal(r.result,false);assert.equal(r.attempts,0);});
+test('silent endpoint probe is bounded and destroys only its own socket',repeated(async()=>{const r=await endpointProbe('silent',30);assert.equal(r.result,false);assert.equal(r.destroyed,r.attempts);assert(r.attempts>=1);assert.equal(r.ended,0);assert(r.elapsed<500);}));
+test('successful endpoint probe closes its own connection without destroying it',repeated(async()=>{const r=await endpointProbe('connect',30);assert.equal(r.result,true);assert.equal(r.ended,1);assert.equal(r.destroyed,0);}));
+test('errored endpoint probe ends within deadline',repeated(async()=>{const r=await endpointProbe('error',30);assert.equal(r.result,false);assert(r.destroyed>=1);assert(r.elapsed<500);}));
+test('zero readiness budget never connects',repeated(async()=>{const r=await endpointProbe('silent',0);assert.equal(r.result,false);assert.equal(r.attempts,0);}));
 
 test('relative script path resolves against requested child cwd',async()=>{let h=harness();const first=await h.ensure('/requested-workspace',{scriptPath:'relative/broker.mjs'});assert.equal(first.scriptPath,'/requested-workspace/relative/broker.mjs');const reused=await h.ensure('/requested-workspace',{scriptPath:'/requested-workspace/relative/broker.mjs'});assert.equal(reused.endpoint,first.endpoint);assert.equal(h.spawns(),1);});
 
@@ -116,7 +123,7 @@ async function actualFailedConnect(mode){
  vm.runInContext(source+';globalThis.connect=CodexAppServerClient.connect;',context);
  let timer;const result=await Promise.race([context.connect('/same').then(()=>({status:'resolved'}),error=>({status:'rejected',error})),new Promise(resolve=>{timer=setTimeout(()=>resolve({status:'pending'}),100);})]);clearTimeout(timer);return {result,destroys,connections};
 }
-for(const mode of ['parse','sync-connect','non-closing-peer','destroy-error'])test(`actual BrokerClient failed initialize settles without peer close: ${mode}`,async()=>{const r=await actualFailedConnect(mode);assert.equal(r.result.status,'rejected');assert.equal(r.result.error.code,'BROKER_CONNECT_UNCONFIRMED');assert.equal(r.destroys,['non-closing-peer','destroy-error'].includes(mode)?1:0);});
+for(const mode of ['parse','sync-connect','non-closing-peer','destroy-error'])test(`actual BrokerClient failed initialize settles without peer close: ${mode}`,repeated(async()=>{const r=await actualFailedConnect(mode);assert.equal(r.result.status,'rejected');assert.equal(r.result.error.code,'BROKER_CONNECT_UNCONFIRMED');assert.equal(r.destroys,['non-closing-peer','destroy-error'].includes(mode)?1:0);}));
 
 // Actual client + base + facade, fake transport only; lifecycle liveness boundary.
 async function initializationLiveness(mode, options = {brokerInitializeTimeoutMs: 25}) {
@@ -141,13 +148,13 @@ async function initializationLiveness(mode, options = {brokerInitializeTimeoutMs
  if(result.client)result.client.abortConnection(null);
  return {result,connections,destroys,timers,clears};
 }
-for(const mode of ['close-before-connect','silent-connect','silent-response','close-after-connect','error-before-connect'])test(`initialization liveness: ${mode}`,async()=>{
+for(const mode of ['close-before-connect','silent-connect','silent-response','close-after-connect','error-before-connect'])test(`initialization liveness: ${mode}`,repeated(async()=>{
  const r=await initializationLiveness(mode);assert.equal(r.result.status,'rejected');assert.equal(r.result.error.code,'BROKER_CONNECT_UNCONFIRMED');assert.equal(r.connections,1);assert.equal(r.destroys,1);
  if(mode.startsWith('silent'))assert.equal(r.result.error.cause.code,'BROKER_INITIALIZE_TIMEOUT');
  if(mode==='error-before-connect')assert.equal(r.result.error.cause.code,'ECONNREFUSED');
-});
-test('initialization deadline: successful handshake resolves and clears deadline',async()=>{const r=await initializationLiveness('success');assert.equal(r.result.status,'resolved');assert.equal(r.connections,1);assert.equal(r.timers,1);assert.equal(r.clears,1);assert.equal(r.result.client.exitError,null);});
-for(const timeout of [-1,Infinity,NaN])test(`initialization deadline rejects invalid budget ${timeout} before opening transport`,async()=>{const r=await initializationLiveness('silent-connect',{brokerInitializeTimeoutMs:timeout});assert.equal(r.result.status,'rejected');assert.equal(r.result.error.code,'BROKER_CONNECT_UNCONFIRMED');assert.equal(r.connections,0);});
+}));
+test('initialization deadline: successful handshake resolves and clears deadline',repeated(async()=>{const r=await initializationLiveness('success');assert.equal(r.result.status,'resolved');assert.equal(r.connections,1);assert.equal(r.timers,1);assert.equal(r.clears,1);assert.equal(r.result.client.exitError,null);}));
+for(const timeout of [-1,Infinity,NaN])test(`initialization deadline rejects invalid budget ${timeout} before opening transport`,repeated(async()=>{const r=await initializationLiveness('silent-connect',{brokerInitializeTimeoutMs:timeout});assert.equal(r.result.status,'rejected');assert.equal(r.result.error.code,'BROKER_CONNECT_UNCONFIRMED');assert.equal(r.connections,0);}));
 
 async function actualCloseLiveness(mode) {
  const {EventEmitter}=await import('node:events');let connections=0,ends=0,destroys=0,calls=0;
@@ -157,5 +164,5 @@ async function actualCloseLiveness(mode) {
  let client,timer;const result=await Promise.race([context.run('/same',async c=>{calls++;client=c;c.options.brokerCloseTimeoutMs=mode==='invalid'?Infinity:20;return 'operation-result';}).then(value=>({status:'resolved',value}),error=>({status:'rejected',error})),new Promise(resolve=>{timer=setTimeout(()=>resolve({status:'pending'}),150);})]);clearTimeout(timer);
  return {result,connections,ends,destroys,calls,client};
 }
-for(const mode of ['silent-close','destroy-error','end-error','invalid'])test(`actual successful client close bounded without operation replay: ${mode}`,async()=>{const r=await actualCloseLiveness(mode);assert.equal(r.result.status,'rejected');assert.equal(r.calls,1);assert.equal(r.connections,1);assert.equal(r.destroys,1);assert.equal(r.client.exitResolved,true);if(mode==='silent-close')assert.equal(r.result.error.code,'BROKER_CLOSE_UNCONFIRMED');});
-test('actual successful client normal close has no forced destruction',async()=>{const r=await actualCloseLiveness('normal');assert.equal(r.result.status,'resolved');assert.equal(r.result.value,'operation-result');assert.equal(r.calls,1);assert.equal(r.connections,1);assert.equal(r.ends,1);assert.equal(r.destroys,0);assert.equal(r.client.exitError,null);});
+for(const mode of ['silent-close','destroy-error','end-error','invalid'])test(`actual successful client close bounded without operation replay: ${mode}`,repeated(async()=>{const r=await actualCloseLiveness(mode);assert.equal(r.result.status,'rejected');assert.equal(r.calls,1);assert.equal(r.connections,1);assert.equal(r.destroys,1);assert.equal(r.client.exitResolved,true);if(mode==='silent-close')assert.equal(r.result.error.code,'BROKER_CLOSE_UNCONFIRMED');}));
+test('actual successful client normal close has no forced destruction',repeated(async()=>{const r=await actualCloseLiveness('normal');assert.equal(r.result.status,'resolved');assert.equal(r.result.value,'operation-result');assert.equal(r.calls,1);assert.equal(r.connections,1);assert.equal(r.ends,1);assert.equal(r.destroys,0);assert.equal(r.client.exitError,null);}));

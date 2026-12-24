@@ -287,6 +287,8 @@ def hermes_env(plain_env, tmp_path, monkeypatch):
     log.mkdir()
     (log / "mode").write_text("", encoding="utf-8")
     monkeypatch.setenv("HW_HERMES_LOG", str(log))
+    # Отказ Hermes живёт до конца процесса hw-run, а тесты идут в одном: сосед видел чужой отказ
+    hw_run._HERMES_REFUSED.set(None)
     _write_fake(plain_env, "hw-secrets", FAKE_HW_SECRETS, log)
     _write_fake(plain_env, "hermes", FAKE_HERMES, log)
     _pi_ok(plain_env)
@@ -294,7 +296,8 @@ def hermes_env(plain_env, tmp_path, monkeypatch):
                         lambda **_kw: {"available": False, "accounts": []})
     (tmp_path / "home" / ".hermes" / "sentinel").parent.mkdir(parents=True, exist_ok=True)
     (tmp_path / "home" / ".hermes" / "sentinel").write_text("не трогай", encoding="utf-8")
-    return plain_env
+    yield plain_env
+    hw_run._HERMES_REFUSED.set(None)
 
 
 def _store(home: Path, rows) -> None:
