@@ -57,21 +57,6 @@
   расписанию (cron ни разу не срабатывал, таймер запуска ставится только
   для hollywool-agents), и это НЕ зелёное: его тесты ночью не проверены;
   ошибка gh/JSON — unknown.
-- ci-night-shift: ~/.local/state/hw-morning/night.json (домашний каталог из
-  passwd, как nightly_dispatch._home). Весь сбор источника идёт под
-  call_timeout(): чтение файла — в отдельном потоке с join(timeout), не
-  дождались — unknown «нет времени»; НЕТ ФАЙЛА — unknown «нет файла», а не
-  missing «прогон отсутствует»: о самом прогоне сказать нечего. Ночь файла —
-  по полю started_at (ISO
-  UTC момента начала смены; пишет night_shift_run до run_shift), а не по
-  mtime; started_at принимается только датой-временем со временем и явным
-  смещением (Z или +hh:mm) — иначе unknown. ок — started_at в окне, верхние
-  repo (непустая строка) и sha (40 hex) на месте, ровно один шаг step ==
-  STEP_FULL (константа night_shift.py) с теми же repo и sha, и result
-  is True; result не True — red (в строку — сам result); ошибки чтения,
-  включая UnicodeDecodeError и OSError, — unknown этого источника, строка
-  всё равно доставляется; нет started_at (старый файл) — unknown «старый
-  формат»; started_at вне окна — missing; непонятная структура — unknown.
 - hw-run-night.service: `systemctl --user show -p ActiveState -p Result
   -p ExecMainStartTimestamp -p ExecMainExitTimestamp -p ExecMainCode
   -p ExecMainStatus` (systemctl show печатает ExecMainCode числом,
@@ -90,12 +75,11 @@
   ExecMainStatus == 0 и выход позже старта.
 
 Любой источник собирается под ОДНОЙ обёрткой: любое исключение (Exception,
-включая RecursionError, UnicodeDecodeError, ValueError) — unknown этого
+включая RecursionError, ValueError) — unknown этого
 источника с коротким типом ошибки, остальные источники собираются, строка
 доставляется; разрозненных except по источникам нет.
 
-Граница доверия: night.json пишет только наш night_shift_run через
-json.dump, ответы GitHub считаются внутренне согласованными; повтор ключей
+Граница доверия: ответы GitHub считаются внутренне согласованными; повтор ключей
 в JSON и подобная порча — вне цели.
 
 Строка: «Ночь <key>: всё зелёное» или «Ночь <key>: НЕ зелёное — <имя>:
@@ -111,8 +95,7 @@ json.dump, ответы GitHub считаются внутренне согла�
 
 Бюджет времени: один абсолютный срок программы 240 с (TimeoutStartSec
 юнита — 5 мин); одна функция call_timeout() = min(30, deadline - 60 - now)
-— её получает КАЖДЫЙ вызов сбора, включая каждую страницу gh, systemctl и
-чтение night.json (отдельным потоком с join(timeout));
+— её получает КАЖДЫЙ вызов сбора, включая каждую страницу gh и systemctl;
 если она <= 0 — вызов не делается, источник unknown «нет времени»: на
 доставку остаётся не меньше 60 с, строка всё равно собирается и
 доставляется. Доставка получает исходный deadline (time.monotonic):
@@ -128,7 +111,7 @@ flock (~/.local/state/hw-run/duties/sink.lock) — сторож дел и эта
 1 — сток отказал; 2 — неожиданная ошибка самой программы.
 
 Живое время — только в CLI. stdlib + модули репозитория. Денег, заказов и
-секретов не касается: чтение GitHub Actions, файла ночи и свойств юнита
+секретов не касается: чтение GitHub Actions и свойств юнита
 плюс одна строка в сток.
 """
 from __future__ import annotations
@@ -137,12 +120,9 @@ import argparse
 import base64
 import importlib.util
 import json
-import os
-import pwd
 import re
 import subprocess
 import sys
-import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -153,7 +133,6 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "tools" / "hw-run") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "tools" / "hw-run"))
 
-from night_shift import STEP_FULL  # noqa: E402
 import hw_duties  # noqa: E402
 
 TZ = ZoneInfo("Europe/Paris")
@@ -193,7 +172,6 @@ SPLIT_QUERY = """query($after: String) { viewer { login repositories(
 # «не подключён ночной запуск» — НЕ зелёное (решение 11.12)
 RU_REPO = "Vostos007/hollywool-ru"
 
-CI_NIGHT_NAME = "ci-night-shift"
 HW_RUN_NIGHT_NAME = "hw-run-night"
 HW_RUN_NIGHT_UNIT = "hw-run-night.service"
 
@@ -208,7 +186,6 @@ STATUS_UNKNOWN = "unknown"
 
 WORD_RUNNING = "ещё идёт"
 WORD_MISSING = "прогон отсутствует"
-WORD_NO_FILE = "нет файла"
 WORD_NO_NIGHT_DATA = "нет данных о ночном запуске"
 WORD_SKIPPED = "пропущен"
 WORD_RED = "провален"
@@ -596,94 +573,6 @@ def _public_copy_component(repo: str, copy: str, runner: BudgetRunner) -> dict:
     return result
 
 
-# --- ci-night-shift: night.json ---------------------------------------------------------------------
-
-
-def _home() -> Path:
-    return Path(pwd.getpwuid(os.getuid()).pw_dir)
-
-
-def _parse_started_at(raw):
-    """started_at (ISO) — принимается только датой-временем со временем и
-    явным смещением (Z или +hh:mm): без пояса мгновение неопределимо,
-    UTC молча не подставляется (None)."""
-    if not isinstance(raw, str):
-        return None
-    try:
-        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo is not None else None
-
-
-def _ci_night_shift_component(start, end, runner: BudgetRunner) -> dict:
-    """Весь сбор под call_timeout(): чтение — в отдельном потоке с
-    join(timeout), не дождались — unknown «нет времени»; нет файла —
-    unknown «нет файла» (о самом прогоне сказать нечего, это не missing);
-    прочие ошибки чтения (OSError, не-UTF-8) и не-JSON бросают исключение —
-    их ловит общая обёртка сбора источника: unknown с типом ошибки."""
-    timeout = runner.call_timeout()
-    if timeout <= 0:
-        return _component(CI_NIGHT_NAME, STATUS_UNKNOWN, WORD_NO_TIME)
-    outcome = {}
-
-    def _read():
-        try:
-            # и поиск дома (getpwuid может зависнуть на NSS) — в потоке под сроком
-            path = _home() / ".local" / "state" / "hw-morning" / "night.json"
-            outcome["text"] = path.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            outcome["missing"] = True
-        except Exception as exc:  # KeyError, OSError, не-UTF-8 — наружу
-            outcome["exc"] = exc
-
-    reader = threading.Thread(target=_read, daemon=True)
-    reader.start()
-    reader.join(timeout)
-    if reader.is_alive():
-        return _component(CI_NIGHT_NAME, STATUS_UNKNOWN, WORD_NO_TIME)
-    if outcome.get("missing"):
-        return _component(CI_NIGHT_NAME, STATUS_UNKNOWN, WORD_NO_FILE)
-    if "exc" in outcome:
-        raise outcome["exc"]
-    if runner.call_timeout() <= 0:  # разбор тоже под сроком сбора
-        return _component(CI_NIGHT_NAME, STATUS_UNKNOWN, WORD_NO_TIME)
-    data = json.loads(outcome["text"])
-    if not isinstance(data, dict):
-        return _component(CI_NIGHT_NAME, STATUS_UNKNOWN, "не словарь")
-    started_raw = data.get("started_at")
-    if started_raw is None:
-        return _component(CI_NIGHT_NAME, STATUS_UNKNOWN, "старый формат")
-    started = _parse_started_at(started_raw)
-    if started is None:
-        return _component(CI_NIGHT_NAME, STATUS_UNKNOWN, "started_at не разобран")
-    if not start <= started < end:
-        return _component(CI_NIGHT_NAME, STATUS_MISSING)
-    repo = data.get("repo")
-    sha = data.get("sha")
-    if not isinstance(repo, str) or not repo:
-        return _component(CI_NIGHT_NAME, STATUS_UNKNOWN, "нет верхнего repo")
-    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
-        return _component(CI_NIGHT_NAME, STATUS_UNKNOWN, "sha не 40 hex")
-    steps = data.get("steps")
-    if not isinstance(steps, list):
-        return _component(CI_NIGHT_NAME, STATUS_UNKNOWN, "нет списка шагов")
-    fulls = [s for s in steps
-             if isinstance(s, dict) and s.get("step") == STEP_FULL]
-    if len(fulls) != 1:
-        return _component(CI_NIGHT_NAME, STATUS_UNKNOWN,
-                          f"шагов full: {len(fulls)}")
-    full = fulls[0]
-    if full.get("repo") != repo or full.get("sha") != sha:
-        return _component(CI_NIGHT_NAME, STATUS_UNKNOWN,
-                          "шаг full не из этой смены")
-    result = full.get("result")
-    if result is True:
-        return _component(CI_NIGHT_NAME, STATUS_OK)
-    return _component(CI_NIGHT_NAME, STATUS_RED,
-                      _clip(result) if result else "итог шага full не истинен")
-
-
 # --- hw-run-night.service ---------------------------------------------------------------------------
 
 
@@ -811,7 +700,7 @@ def verdict(now: datetime, runner: BudgetRunner | None = None) -> dict:
         """Единственная обёртка сбора источника (правило 2 круга 4): без
         времени (call_timeout() <= 0) — unknown «нет времени», вызов не
         делается; любое исключение (Exception, включая RecursionError,
-        UnicodeDecodeError, ValueError) — unknown с коротким типом ошибки;
+        ValueError) — unknown с коротким типом ошибки;
         остальные источники собираются, строка доставляется."""
         if runner.call_timeout() <= 0:
             return _component(name, STATUS_UNKNOWN, WORD_NO_TIME)
@@ -840,9 +729,6 @@ def verdict(now: datetime, runner: BudgetRunner | None = None) -> dict:
             repo.split("/")[-1],
             lambda repo=repo, required=required:
                 _github_component(repo, required, start, end, runner)))
-    components.append(collect(CI_NIGHT_NAME,
-                              lambda: _ci_night_shift_component(start, end,
-                                                                runner)))
     components.append(collect(HW_RUN_NIGHT_NAME,
                               lambda: _hw_run_night_component(start, end,
                                                               runner)))
@@ -884,9 +770,8 @@ def _deliver(message: str, registry_path=None,
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         prog="night_verdict",
-        description="Утренняя строка итога ночи: читает GitHub, итог ночной "
-                    "смены и hw-run-night, доставляет одну строку в сток "
-                    "реестра дел.")
+        description="Утренняя строка итога ночи: читает GitHub и hw-run-night, "
+                    "доставляет одну строку в сток реестра дел.")
     parser.add_argument("--print", action="store_true",
                         help="только напечатать строку, без доставки "
                              "(ручная проверка)")

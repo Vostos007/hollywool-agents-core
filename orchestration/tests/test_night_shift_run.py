@@ -7,11 +7,10 @@
 """
 import json
 import os
-import shutil
 import subprocess
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -20,7 +19,6 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "orchestration"))
 
 import night_shift_run  # noqa: E402
-import night_verdict as nv  # noqa: E402
 
 MORNING_REPORT = REPO / "tools" / "morning_report.py"
 MORNING_NOW = 1795000000.0
@@ -280,24 +278,6 @@ def test_out_records_started_at_utc_before_shift(tmp_path, monkeypatch):
     started = datetime.fromisoformat(data["started_at"])
     assert started.utcoffset() == timedelta(0)
     assert started.timestamp() <= full_at["at"]
-
-
-def test_written_shift_file_feeds_night_verdict(tmp_path, monkeypatch):
-    """Файл смены с started_at читается утренней строкой ровно так: ночь
-    берётся по started_at, зелёный шаг full с repo/sha смены — ок."""
-    wt = _repo(tmp_path)
-    _patch_full(monkeypatch, result=True)
-    rc, out = _shift(tmp_path, wt)
-    assert rc == 0
-    home = tmp_path / "home"
-    (home / ".local" / "state" / "hw-morning").mkdir(parents=True)
-    shutil.copy(out, home / ".local" / "state" / "hw-morning" / "night.json")
-    monkeypatch.setattr(nv, "_home", lambda: home)
-    now = datetime.now(timezone.utc)
-    comp = nv._ci_night_shift_component(now - timedelta(hours=1),
-                                        now + timedelta(hours=1),
-                                        nv.BudgetRunner())
-    assert comp["status"] == nv.STATUS_OK
 
 
 def test_checkout_not_on_ref_refused(tmp_path, monkeypatch, capsys):

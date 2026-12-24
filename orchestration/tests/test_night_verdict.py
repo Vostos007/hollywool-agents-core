@@ -1,8 +1,8 @@
 """night_verdict: утренняя строка итога ночи (задача #806, круг 2 — ревью Astra).
 
 Только внешнее поведение: подменная _run (gh и systemctl не вызываются),
-подменное время now, свой домашний каталог для night.json, подменной orca
-(файл-заглушка на PATH) для доставки и замок стока в tmp.
+подменное время now, подменной orca (файл-заглушка на PATH) для доставки
+и замок стока в tmp.
 """
 import base64
 import json
@@ -10,7 +10,6 @@ import os
 import re
 import subprocess
 import sys
-import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,7 +27,6 @@ UTC = timezone.utc
 AGENTS = "Vostos007/hollywool-agents"
 SHOPWARE = "Vostos007/shopware"
 RU = "Vostos007/hollywool-ru"
-SHA = "a" * 40
 
 NOW = datetime(2026, 12, 11, 7, 9, tzinfo=PARIS)   # 07:09 — ночь «сегодня»
 KEY = "2026-12-11"
@@ -41,12 +39,6 @@ IN_WINDOW_AT = "2026-12-11T00:01:30Z"               # 01:30 Paris — внутр
 LATER_IN_WINDOW_AT = "2026-12-11T02:00:00Z"
 AFTER_WINDOW_AT = "2026-12-11T09:12:43Z"            # 10:12 Paris — утро
 BEFORE_WINDOW_AT = "2026-12-10T21:30:00Z"           # 22:30 Paris — до окна
-
-# started_at ночи в night.json: в окне и просроченный
-STARTED_IN_WINDOW = "2026-12-11T03:30:00+00:00"
-STARTED_STALE = "2026-12-09T12:00:00+00:00"
-MTIME_FRESH = datetime(2026, 12, 11, 4, 50, tzinfo=UTC)
-MTIME_STALE = datetime(2026, 12, 9, 12, 0, tzinfo=UTC)
 
 
 def systemctl_show(active="inactive", result="success",
@@ -79,14 +71,6 @@ SYSTEMCTL_NO_EXEC_PROPS = (
     "ActiveState=inactive\nResult=success\n"
     "ExecMainStartTimestamp=Fri 2026-12-11 00:30:00 CET\n"
     "ExecMainExitTimestamp=Fri 2026-12-11 06:12:00 CET\n")
-
-
-@pytest.fixture(autouse=True)
-def _tmp_home(tmp_path, monkeypatch):
-    home = tmp_path / "home"
-    home.mkdir(mode=0o700)
-    monkeypatch.setattr(nv, "_home", lambda: home)
-    return home
 
 
 # настоящая настройка, до подмены ниже
@@ -188,19 +172,6 @@ def make_runner(monkeypatch, *, runs=None, jobs=None, systemctl=SYSTEMCTL_GREEN,
 
     monkeypatch.setattr(nv, "_run", fake_run)
     return SimpleNamespace(calls=calls)
-
-
-def write_night(home: Path, result=True, started_at=STARTED_IN_WINDOW,
-                repo=SHOPWARE, sha=SHA, extra_steps=()) -> Path:
-    path = home / ".local" / "state" / "hw-morning" / "night.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = {"repo": repo, "sha": sha, "started_at": started_at, "observe": True,
-            "steps": [{"step": "backup", "repo": repo, "sha": sha, "result": True},
-                      {"step": "full", "repo": repo, "sha": sha, "result": result},
-                      *extra_steps]}
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n",
-                    encoding="utf-8")
-    return path
 
 
 def component(data, name):
@@ -525,164 +496,70 @@ def test_run_on_second_runs_page_is_found(monkeypatch):
                and "workflows/nightly.yml/runs?" in c[2])
 
 
-# --- ci-night-shift: night.json ---------------------------------------------------------------------
+# --- источник ci-night-shift удалён из строки (24.12) ------------------------------------------------
 
 
-def test_night_json_green_full_step_is_green(monkeypatch, _tmp_home):
+def test_no_ci_night_shift_component_shopware_line_stays(monkeypatch):
+    """Источник ci-night-shift удалён из утренней строки (решение 24.12):
+    компонента с таким именем нет — и в зелёную, и в НЕ зелёную ночь, — а
+    строка магазина shopware остаётся на прежнем месте."""
     make_runner(monkeypatch)
-    write_night(_tmp_home, True)
     data = nv.verdict(NOW)
-    assert component(data, "ci-night-shift")["status"] == nv.STATUS_OK
+    names = [c["name"] for c in data["components"]]
+    assert "ci-night-shift" not in names
+    assert component(data, "shopware")["status"] == nv.STATUS_OK
     assert "ci-night-shift" not in data["line"]
-
-
-def test_night_json_failed_result_is_red(monkeypatch, _tmp_home):
-    make_runner(monkeypatch)
-    write_night(_tmp_home, "набор упал: 2 теста")
+    # НЕ зелёная ночь: строка магазина остаётся, удалённый источник не возвращается
+    runs = green_runs()
+    jobs = green_jobs()
+    jobs[102] = [gh_job("route / route", "failure"),
+                 gh_job("nightly-full", "success")]
+    make_runner(monkeypatch, runs=runs, jobs=jobs)
     data = nv.verdict(NOW)
-    comp = component(data, "ci-night-shift")
-    assert comp["status"] == nv.STATUS_RED
-    assert "набор упал: 2 теста" in data["line"] and "НЕ зелёное" in data["line"]
-
-
-def test_night_json_result_false_is_red(monkeypatch, _tmp_home):
-    make_runner(monkeypatch)
-    write_night(_tmp_home, False)
-    data = nv.verdict(NOW)
-    comp = component(data, "ci-night-shift")
-    assert comp["status"] == nv.STATUS_RED
-    assert "ci-night-shift" in data["line"]
-
-
-def test_night_json_started_at_stale_is_missing(monkeypatch, _tmp_home):
-    make_runner(monkeypatch)
-    write_night(_tmp_home, True, started_at=STARTED_STALE)
-    data = nv.verdict(NOW)
-    assert component(data, "ci-night-shift")["status"] == nv.STATUS_MISSING
-
-
-def test_night_json_night_is_taken_from_started_at_not_mtime(
-        monkeypatch, _tmp_home):
-    """Ночь файла — по started_at, mtime не участвует: просроченный по mtime
-    файл со свежим started_at зелёный; свежий mtime с просроченным started_at
-    не зелёный."""
-    make_runner(monkeypatch)
-    path = write_night(_tmp_home, True)
-    stamp = MTIME_STALE.timestamp()
-    os.utime(path, (stamp, stamp))
-    assert component(nv.verdict(NOW),
-                     "ci-night-shift")["status"] == nv.STATUS_OK
-    path = write_night(_tmp_home, True, started_at=STARTED_STALE)
-    stamp = MTIME_FRESH.timestamp()
-    os.utime(path, (stamp, stamp))
-    assert component(nv.verdict(NOW),
-                     "ci-night-shift")["status"] == nv.STATUS_MISSING
-
-
-def test_night_json_without_started_at_is_unknown_old_format(
-        monkeypatch, _tmp_home):
-    """Старый файл без started_at — честное «неизвестно: старый формат»,
-    не зелёный и не missing."""
-    make_runner(monkeypatch)
-    path = write_night(_tmp_home, True)
-    data = json.loads(path.read_text(encoding="utf-8"))
-    del data["started_at"]
-    path.write_text(json.dumps(data), encoding="utf-8")
-    verdict = nv.verdict(NOW)
-    comp = component(verdict, "ci-night-shift")
-    assert comp["status"] == nv.STATUS_UNKNOWN
-    assert comp["detail"] == "старый формат"
-    assert "старый формат" in verdict["line"]
-
-
-def test_night_json_absent_is_unknown_no_file(monkeypatch, _tmp_home):
-    """Круг 5: нет файла night.json — unknown «нет файла», а не missing
-    «прогон отсутствует»: о самом прогоне сказать нечего."""
-    make_runner(monkeypatch)
-    data = nv.verdict(NOW)
-    comp = component(data, "ci-night-shift")
-    assert comp["status"] == nv.STATUS_UNKNOWN
-    assert comp["detail"] == nv.WORD_NO_FILE
-    assert "нет файла" in data["line"]
-
-
-def test_night_json_broken_is_unknown(monkeypatch, _tmp_home):
-    make_runner(monkeypatch)
-    path = _tmp_home / ".local" / "state" / "hw-morning" / "night.json"
-    path.parent.mkdir(parents=True)
-    path.write_text("{не json", encoding="utf-8")
-    data = nv.verdict(NOW)
-    assert component(data, "ci-night-shift")["status"] == nv.STATUS_UNKNOWN
-
-
-def test_night_json_two_full_steps_is_unknown(monkeypatch, _tmp_home):
-    """Ровно один шаг full: двух шагов файл не обещает ничего честного."""
-    make_runner(monkeypatch)
-    write_night(_tmp_home, True,
-                extra_steps=[{"step": "full", "repo": SHOPWARE, "sha": SHA,
-                              "result": True}])
-    data = nv.verdict(NOW)
-    comp = component(data, "ci-night-shift")
-    assert comp["status"] == nv.STATUS_UNKNOWN
-    assert "шагов full: 2" in comp["detail"]
-
-
-def test_night_json_full_step_from_other_shift_is_unknown(monkeypatch, _tmp_home):
-    """Шаг full с чужими repo/sha (не равными верхним полям файла) — не зелёное."""
-    make_runner(monkeypatch)
-    path = write_night(_tmp_home, True)
-    data = json.loads(path.read_text(encoding="utf-8"))
-    data["steps"][1]["repo"] = "other-repo"
-    path.write_text(json.dumps(data), encoding="utf-8")
-    verdict = nv.verdict(NOW)
-    comp = component(verdict, "ci-night-shift")
-    assert comp["status"] == nv.STATUS_UNKNOWN
-    assert "не из этой смены" in comp["detail"]
+    assert [c["name"] for c in data["components"]] == names
+    assert "shopware: провален: failure " \
+        f"(https://github.com/{SHOPWARE}/actions/runs/102)" in data["line"]
+    assert "ci-night-shift" not in data["line"]
 
 
 # --- hw-run-night.service ---------------------------------------------------------------------------
 
 
-def test_hw_run_night_green_is_ok(monkeypatch, _tmp_home):
+def test_hw_run_night_green_is_ok(monkeypatch):
     make_runner(monkeypatch)
-    write_night(_tmp_home)
     data = nv.verdict(NOW)
     assert component(data, "hw-run-night")["status"] == nv.STATUS_OK
 
 
-def test_hw_run_night_running_is_running(monkeypatch, _tmp_home):
+def test_hw_run_night_running_is_running(monkeypatch):
     """Юнит идёт (active) — running, второй такт таймера отчитает итог."""
     make_runner(monkeypatch, systemctl=SYSTEMCTL_RUNNING)
-    write_night(_tmp_home)
     data = nv.verdict(NOW)
     comp = component(data, "hw-run-night")
     assert comp["status"] == nv.STATUS_RUNNING
     assert "ещё идёт" in data["line"]
 
 
-def test_hw_run_night_exit_code_is_red(monkeypatch, _tmp_home):
+def test_hw_run_night_exit_code_is_red(monkeypatch):
     make_runner(monkeypatch, systemctl=SYSTEMCTL_EXIT_CODE)
-    write_night(_tmp_home)
     data = nv.verdict(NOW)
     comp = component(data, "hw-run-night")
     assert comp["status"] == nv.STATUS_RED
     assert "Result=exit-code" in data["line"]
 
 
-def test_hw_run_night_failed_result_is_red(monkeypatch, _tmp_home):
+def test_hw_run_night_failed_result_is_red(monkeypatch):
     make_runner(monkeypatch, systemctl=SYSTEMCTL_FAILED)
-    write_night(_tmp_home)
     data = nv.verdict(NOW)
     comp = component(data, "hw-run-night")
     assert comp["status"] == nv.STATUS_RED
     assert "Result=failed" in data["line"]
 
 
-def test_hw_run_night_daytime_restart_is_missing(monkeypatch, _tmp_home):
+def test_hw_run_night_daytime_restart_is_missing(monkeypatch):
     """Дневной перезапуск (старт вне окна) — «нет данных о ночном запуске»:
     честное не-зелёное без выдумки журнала."""
     make_runner(monkeypatch, systemctl=SYSTEMCTL_DAYTIME)
-    write_night(_tmp_home)
     data = nv.verdict(NOW)
     comp = component(data, "hw-run-night")
     assert comp["status"] == nv.STATUS_MISSING
@@ -690,31 +567,28 @@ def test_hw_run_night_daytime_restart_is_missing(monkeypatch, _tmp_home):
     assert "нет данных о ночном запуске" in data["line"]
 
 
-def test_hw_run_night_never_started_is_missing(monkeypatch, _tmp_home):
+def test_hw_run_night_never_started_is_missing(monkeypatch):
     make_runner(monkeypatch, systemctl=SYSTEMCTL_NO_START)
-    write_night(_tmp_home)
     data = nv.verdict(NOW)
     comp = component(data, "hw-run-night")
     assert comp["status"] == nv.STATUS_MISSING
     assert "нет данных о ночном запуске" in data["line"]
 
 
-def test_hw_run_night_exit_before_start_is_unknown(monkeypatch, _tmp_home):
+def test_hw_run_night_exit_before_start_is_unknown(monkeypatch):
     """Выход раньше старта — показания юнита противоречивы, не зелёное и не
     красное: неизвестно."""
     weird = systemctl_show(started="Fri 2026-12-11 06:12:00 CET",
                            exited="Fri 2026-12-11 00:30:00 CET")
     make_runner(monkeypatch, systemctl=weird)
-    write_night(_tmp_home)
     data = nv.verdict(NOW)
     comp = component(data, "hw-run-night")
     assert comp["status"] == nv.STATUS_UNKNOWN
     assert "неизвестно" in data["line"]
 
 
-def test_hw_run_night_systemctl_error_is_unknown(monkeypatch, _tmp_home):
+def test_hw_run_night_systemctl_error_is_unknown(monkeypatch):
     make_runner(monkeypatch, systemctl_rc=1)
-    write_night(_tmp_home)
     data = nv.verdict(NOW)
     assert component(data, "hw-run-night")["status"] == nv.STATUS_UNKNOWN
 
@@ -722,9 +596,8 @@ def test_hw_run_night_systemctl_error_is_unknown(monkeypatch, _tmp_home):
 # --- строка, доставка и коды выхода -----------------------------------------------------------------
 
 
-def test_all_green_line_is_delivered_rc0(monkeypatch, _tmp_home, capsys):
+def test_all_green_line_is_delivered_rc0(monkeypatch, capsys):
     make_runner(monkeypatch)
-    write_night(_tmp_home)
     monkeypatch.setattr(nv, "_now", lambda: NOW)
     sent = []
     monkeypatch.setattr(nv.hw_duties, "load_registry",
@@ -737,7 +610,7 @@ def test_all_green_line_is_delivered_rc0(monkeypatch, _tmp_home, capsys):
     assert sent and sent[0] == ["orca-sink", line]
 
 
-def test_not_green_line_is_still_delivered_rc0(monkeypatch, _tmp_home, capsys):
+def test_not_green_line_is_still_delivered_rc0(monkeypatch, capsys):
     """Тревога — сама строка: не зелёная ночь не делает код ненулевым."""
     runs = green_runs()
     jobs = green_jobs()
@@ -745,7 +618,6 @@ def test_not_green_line_is_still_delivered_rc0(monkeypatch, _tmp_home, capsys):
                  gh_job("full-suite (1/2)", "skipped"),
                  gh_job("full-suite (2/2)", "skipped")]
     make_runner(monkeypatch, runs=runs, jobs=jobs)
-    write_night(_tmp_home)
     monkeypatch.setattr(nv, "_now", lambda: NOW)
     monkeypatch.setattr(nv.hw_duties, "load_registry",
                         lambda path=None: {"sink": {"cmd": ["orca-sink"]}})
@@ -755,9 +627,8 @@ def test_not_green_line_is_still_delivered_rc0(monkeypatch, _tmp_home, capsys):
     assert "пропущен" in capsys.readouterr().out
 
 
-def test_sink_refusal_gives_rc1(monkeypatch, _tmp_home):
+def test_sink_refusal_gives_rc1(monkeypatch):
     make_runner(monkeypatch)
-    write_night(_tmp_home)
     monkeypatch.setattr(nv, "_now", lambda: NOW)
     monkeypatch.setattr(nv.hw_duties, "load_registry",
                         lambda path=None: {"sink": {"cmd": ["orca-sink"]}})
@@ -766,9 +637,8 @@ def test_sink_refusal_gives_rc1(monkeypatch, _tmp_home):
     assert nv.main([]) == 1
 
 
-def test_print_flag_skips_delivery(monkeypatch, _tmp_home, capsys):
+def test_print_flag_skips_delivery(monkeypatch, capsys):
     make_runner(monkeypatch)
-    write_night(_tmp_home)
     monkeypatch.setattr(nv, "_now", lambda: NOW)
 
     def _boom(path=None):
@@ -783,10 +653,9 @@ def test_print_flag_skips_delivery(monkeypatch, _tmp_home, capsys):
     assert sent == []
 
 
-def test_print_makes_no_orca_calls(monkeypatch, _tmp_home, tmp_path, capsys):
+def test_print_makes_no_orca_calls(monkeypatch, tmp_path, capsys):
     """--print — ноль вызовов orca: печать строки без доставки."""
     make_runner(monkeypatch)
-    write_night(_tmp_home)
     monkeypatch.setattr(nv, "_now", lambda: NOW)
     orca_sink(monkeypatch, tmp_path)
     assert nv.main(["--print"]) == 0
@@ -794,10 +663,9 @@ def test_print_makes_no_orca_calls(monkeypatch, _tmp_home, tmp_path, capsys):
     assert orca_calls(tmp_path) == []
 
 
-def test_main_sink_show_refused_rc1_and_no_set(monkeypatch, _tmp_home, tmp_path):
+def test_main_sink_show_refused_rc1_and_no_set(monkeypatch, tmp_path):
     """show отказал — код 1, set не вызывался вовсе: чужой текст не затирается."""
     make_runner(monkeypatch)
-    write_night(_tmp_home)
     monkeypatch.setattr(nv, "_now", lambda: NOW)
     orca_sink(monkeypatch, tmp_path, show_rc=1)
     assert nv.main([]) == 1
@@ -806,9 +674,8 @@ def test_main_sink_show_refused_rc1_and_no_set(monkeypatch, _tmp_home, tmp_path)
     assert not any(c[:2] == ["worktree", "set"] for c in calls)
 
 
-def test_main_sink_set_refused_rc1(monkeypatch, _tmp_home, tmp_path):
+def test_main_sink_set_refused_rc1(monkeypatch, tmp_path):
     make_runner(monkeypatch)
-    write_night(_tmp_home)
     monkeypatch.setattr(nv, "_now", lambda: NOW)
     orca_sink(monkeypatch, tmp_path, set_rc=1)
     assert nv.main([]) == 1
@@ -816,11 +683,10 @@ def test_main_sink_set_refused_rc1(monkeypatch, _tmp_home, tmp_path):
 
 
 def test_main_one_failed_source_line_delivered_rc0(
-        monkeypatch, _tmp_home, tmp_path, capsys):
+        monkeypatch, tmp_path, capsys):
     """Один источник упал (gh) — остальные прочитаны, строка с «неизвестно»
     доставлена, код 0: тревога — сама строка."""
     make_runner(monkeypatch, gh_rc=1)
-    write_night(_tmp_home)
     monkeypatch.setattr(nv, "_now", lambda: NOW)
     orca_sink(monkeypatch, tmp_path)
     assert nv.main([]) == 0
@@ -831,11 +697,10 @@ def test_main_one_failed_source_line_delivered_rc0(
     assert "НЕ зелёное" in capsys.readouterr().out
 
 
-def test_main_delivers_under_sink_lock_in_tmp(monkeypatch, _tmp_home, tmp_path):
+def test_main_delivers_under_sink_lock_in_tmp(monkeypatch, tmp_path):
     """Доставка идёт через замок sink.lock (orca-путь hw_duties): файл замка
     появляется в tmp, не в домашнем каталоге."""
     make_runner(monkeypatch)
-    write_night(_tmp_home)
     monkeypatch.setattr(nv, "_now", lambda: NOW)
     orca_sink(monkeypatch, tmp_path)
     assert nv.main([]) == 0
@@ -960,74 +825,37 @@ def test_two_runs_with_same_max_created_at_is_unknown(monkeypatch):
     assert comp["status"] == nv.STATUS_UNKNOWN
 
 
-@pytest.mark.parametrize("repo, sha", [
-    ("", SHA), (None, SHA), (123, SHA),
-    (SHOPWARE, "abc"), (SHOPWARE, None), (SHOPWARE, "a" * 41),
-    (SHOPWARE, "Z" * 40),
-])
-def test_night_json_bad_top_repo_or_sha_is_unknown(
-        monkeypatch, _tmp_home, repo, sha):
-    """Пункт 4: верхние repo (непустая строка) и sha (40 hex) обязательны:
-    пустой repo или не-hex sha — unknown, равенство полей шага их не спасает."""
+@pytest.mark.parametrize("exc", [OSError("нет такого процесса"), ValueError("мусор")])
+def test_source_exception_is_unknown_line_still_delivered(
+        monkeypatch, tmp_path, capsys, exc):
+    """Пункт 6: исключение источника (здесь OSError/ValueError из
+    systemctl-вызова) — unknown источника, а не отказ программы: строка
+    собирается и доставляется, код 0."""
     make_runner(monkeypatch)
-    write_night(_tmp_home, True, repo=repo, sha=sha)
-    data = nv.verdict(NOW)
-    comp = component(data, "ci-night-shift")
-    assert comp["status"] == nv.STATUS_UNKNOWN
-    assert "НЕ зелёное" in data["line"]
+    inner = nv._run
 
+    def raising_run(argv, timeout=None):
+        argv = tuple(str(a) for a in argv)
+        if argv[:2] == ("systemctl", "--user"):
+            raise exc
+        return inner(argv, timeout)
 
-@pytest.mark.parametrize("started", ["2026-12-11", "2026-12-11T03:30:00"])
-def test_night_json_started_at_without_time_or_offset_is_unknown(
-        monkeypatch, _tmp_home, started):
-    """Пункт 5: started_at принимается только датой-временем со временем и
-    явным смещением: дата без времени или время без пояса — unknown, UTC не
-    подставляется молча."""
-    make_runner(monkeypatch)
-    write_night(_tmp_home, True, started_at=started)
-    data = nv.verdict(NOW)
-    comp = component(data, "ci-night-shift")
-    assert comp["status"] == nv.STATUS_UNKNOWN
-
-
-def test_night_json_invalid_utf8_is_unknown_line_still_delivered(
-        monkeypatch, _tmp_home, tmp_path, capsys):
-    """Пункт 6: файл ночи не в UTF-8 (UnicodeDecodeError чтения) — unknown
-    источника, а не отказ программы: строка собирается и доставляется, код 0."""
-    make_runner(monkeypatch)
-    path = _tmp_home / ".local" / "state" / "hw-morning" / "night.json"
-    path.parent.mkdir(parents=True)
-    path.write_bytes(b"\xff\xfe{bad")
+    monkeypatch.setattr(nv, "_run", raising_run)
     monkeypatch.setattr(nv, "_now", lambda: NOW)
     orca_sink(monkeypatch, tmp_path)
     assert nv.main([]) == 0
     out = capsys.readouterr().out
-    assert "НЕ зелёное" in out and "ci-night-shift" in out and "неизвестно" in out
+    assert "НЕ зелёное" in out and "hw-run-night" in out and "неизвестно" in out
     sets = [c for c in orca_calls(tmp_path) if c[:2] == ["worktree", "set"]]
-    assert sets and "ci-night-shift" in sets[0][sets[0].index("--comment") + 1]
+    assert sets
+    comment = sets[0][sets[0].index("--comment") + 1]
+    assert "hw-run-night" in comment and type(exc).__name__ in comment
 
 
-def test_night_json_unreadable_file_is_unknown_line_still_delivered(
-        monkeypatch, _tmp_home, tmp_path, capsys):
-    """Пункт 6 (подтверждение): OSError чтения (каталог вместо файла) —
-    unknown источника, строка доставляется, код 0."""
-    make_runner(monkeypatch)
-    path = _tmp_home / ".local" / "state" / "hw-morning" / "night.json"
-    path.parent.mkdir(parents=True)
-    path.mkdir()
-    monkeypatch.setattr(nv, "_now", lambda: NOW)
-    orca_sink(monkeypatch, tmp_path)
-    assert nv.main([]) == 0
-    out = capsys.readouterr().out
-    assert "ci-night-shift" in out and "неизвестно" in out
-    assert any(c[:2] == ["worktree", "set"] for c in orca_calls(tmp_path))
-
-
-def test_hw_run_night_queries_exec_code_and_status(monkeypatch, _tmp_home):
+def test_hw_run_night_queries_exec_code_and_status(monkeypatch):
     """Пункт 7: systemctl show спрашивает ещё ExecMainCode и ExecMainStatus —
     без них снимок после reset-failed выглядел бы зелёным."""
     runner = make_runner(monkeypatch)
-    write_night(_tmp_home)
     nv.verdict(NOW)
     systemctl_calls = [c for c in runner.calls if c[:2] == ("systemctl", "--user")]
     assert systemctl_calls
@@ -1035,12 +863,11 @@ def test_hw_run_night_queries_exec_code_and_status(monkeypatch, _tmp_home):
     assert "ExecMainStatus" in systemctl_calls[0]
 
 
-def test_hw_run_night_reset_failed_snapshot_is_red(monkeypatch, _tmp_home):
+def test_hw_run_night_reset_failed_snapshot_is_red(monkeypatch):
     """Пункт 7: снимок после reset-failed — Result=success, но
     ExecMainStatus=1: красное, не зелёное (главный ложный-зелёный юнита)."""
     make_runner(monkeypatch,
                 systemctl=systemctl_show(result="success", main_status="1"))
-    write_night(_tmp_home)
     data = nv.verdict(NOW)
     comp = component(data, "hw-run-night")
     assert comp["status"] == nv.STATUS_RED
@@ -1048,45 +875,40 @@ def test_hw_run_night_reset_failed_snapshot_is_red(monkeypatch, _tmp_home):
     assert "ExecMainStatus=1" in data["line"]
 
 
-def test_hw_run_night_killed_by_signal_is_red(monkeypatch, _tmp_home):
+def test_hw_run_night_killed_by_signal_is_red(monkeypatch):
     """Пункт 7: процесс убит сигналом — ExecMainCode=2 (CLD_KILLED) и код
     сигнала: красное даже при Result=success."""
     make_runner(monkeypatch,
                 systemctl=systemctl_show(main_code="2", main_status="15"))
-    write_night(_tmp_home)
     data = nv.verdict(NOW)
     comp = component(data, "hw-run-night")
     assert comp["status"] == nv.STATUS_RED
     assert comp["detail"] == "ExecMainCode=2"
 
 
-def test_hw_run_night_exec_main_code_word_form_is_green(monkeypatch, _tmp_home):
+def test_hw_run_night_exec_main_code_word_form_is_green(monkeypatch):
     """Пункт 7: systemctl show печатает ExecMainCode числом (живой вывод
     хоста: ExecMainCode=1); слово CLD_EXITED тоже принимается."""
     make_runner(monkeypatch, systemctl=systemctl_show(main_code="CLD_EXITED"))
-    write_night(_tmp_home)
     data = nv.verdict(NOW)
     assert component(data, "hw-run-night")["status"] == nv.STATUS_OK
 
 
-def test_hw_run_night_no_exec_props_is_unknown(monkeypatch, _tmp_home):
+def test_hw_run_night_no_exec_props_is_unknown(monkeypatch):
     """Пункт 7: нет свойств ExecMainCode/ExecMainStatus — unknown, не зелёное."""
     make_runner(monkeypatch, systemctl=SYSTEMCTL_NO_EXEC_PROPS)
-    write_night(_tmp_home)
     data = nv.verdict(NOW)
     comp = component(data, "hw-run-night")
     assert comp["status"] == nv.STATUS_UNKNOWN
 
 
-def test_hw_run_night_active_with_daytime_start_is_missing(
-        monkeypatch, _tmp_home):
+def test_hw_run_night_active_with_daytime_start_is_missing(monkeypatch):
     """Пункт 8: порядок — сначала время старта и окно. Юнит активен, но
     стартовал днём — missing «нет данных», а не «ещё идёт»."""
     make_runner(monkeypatch,
                 systemctl=systemctl_show(active="active",
                                          started="Thu 2026-12-10 09:00:00 CET",
                                          exited=""))
-    write_night(_tmp_home)
     data = nv.verdict(NOW)
     comp = component(data, "hw-run-night")
     assert comp["status"] == nv.STATUS_MISSING
@@ -1114,12 +936,11 @@ def test_deliver_passes_program_deadline_to_sink(monkeypatch):
 
 
 def test_slow_pages_leave_60s_before_delivery_and_deliver(
-        monkeypatch, _tmp_home, tmp_path):
+        monkeypatch, tmp_path):
     """Правило 4: медленные страницы (монотонное время течёт только внутри
     подменного gh, каждый вызов съедает весь выданный таймаут) — перед
     доставкой остаётся не меньше 60 с минус погрешность, оставшиеся
     источники unknown «нет времени», строка всё равно доставлена."""
-    write_night(_tmp_home)
     clock = {"now": 1000.0}
     monkeypatch.setattr(nv.time, "monotonic", lambda: clock["now"])
     runs, jobs = green_runs(), green_jobs()
@@ -1153,9 +974,7 @@ def test_slow_pages_leave_60s_before_delivery_and_deliver(
     assert statuses["hollywool-agents"] == nv.STATUS_OK      # успели собраться
     assert statuses["shopware"] == nv.STATUS_OK
     assert statuses["hollywool-ru"] == nv.STATUS_OK
-    assert statuses["ci-night-shift"] == nv.STATUS_UNKNOWN   # нет времени
-    assert statuses["hw-run-night"] == nv.STATUS_UNKNOWN
-    assert component(data, "ci-night-shift")["detail"] == nv.WORD_NO_TIME
+    assert statuses["hw-run-night"] == nv.STATUS_UNKNOWN   # нет времени
     assert component(data, "hw-run-night")["detail"] == nv.WORD_NO_TIME
     # перед доставкой остаётся не меньше 60 с минус погрешность: каждый
     # вызов получил не больше deadline - 60 - now
@@ -1228,20 +1047,26 @@ def test_job_record_without_name_does_not_block_green(monkeypatch):
 
 
 def test_recursion_error_in_source_is_unknown_line_delivered(
-        monkeypatch, _tmp_home, tmp_path, capsys):
+        monkeypatch, tmp_path, capsys):
     """Правило 2: одна обёртка сбора источника — любое исключение (здесь
-    RecursionError разбора глубоко вложенного night.json) — unknown
-    источника с коротким типом ошибки; остальные источники собираются,
-    строка доставляется, код 0."""
+    RecursionError из systemctl-вызова) — unknown источника с коротким
+    типом ошибки; остальные источники собираются, строка доставляется,
+    код 0."""
     make_runner(monkeypatch)
-    path = _tmp_home / ".local" / "state" / "hw-morning" / "night.json"
-    path.parent.mkdir(parents=True)
-    path.write_text("[" * 200000 + "]" * 200000, encoding="utf-8")
+    inner = nv._run
+
+    def raising_run(argv, timeout=None):
+        argv = tuple(str(a) for a in argv)
+        if argv[:2] == ("systemctl", "--user"):
+            raise RecursionError
+        return inner(argv, timeout)
+
+    monkeypatch.setattr(nv, "_run", raising_run)
     monkeypatch.setattr(nv, "_now", lambda: NOW)
     orca_sink(monkeypatch, tmp_path)
     assert nv.main([]) == 0
     out = capsys.readouterr().out
-    assert "НЕ зелёное" in out and "ci-night-shift" in out
+    assert "НЕ зелёное" in out and "hw-run-night" in out
     assert "неизвестно: RecursionError" in out
     assert "hollywool-agents" not in out      # остальные источники зелёные
     sets = [c for c in orca_calls(tmp_path) if c[:2] == ["worktree", "set"]]
@@ -1255,12 +1080,21 @@ def test_clean_line_replaces_control_chars_and_caps_length():
     assert nv._clean_line("x" * 2000) == "x" * (nv.LINE_MAX_CHARS - len(nv.CLIP_MARK)) + nv.CLIP_MARK
 
 
-def test_line_with_control_chars_in_result_is_one_line_and_delivered(
-        monkeypatch, _tmp_home, tmp_path, capsys):
-    """Правило 3: result с переводом строки и \u0000 — одна строка
-    (управляющие символы пробелом), доставка состоялась."""
+def test_line_with_control_chars_in_source_detail_is_one_line_and_delivered(
+        monkeypatch, tmp_path, capsys):
+    """Правило 3: диагностика источника с переводом строки и \u0000 (здесь
+    stderr отказавшего systemctl) — одна строка (управляющие символы
+    пробелом), доставка состоялась."""
     make_runner(monkeypatch)
-    write_night(_tmp_home, "упал\nна\u0000шаге")
+    inner = nv._run
+
+    def failing_systemctl(argv, timeout=None):
+        argv = tuple(str(a) for a in argv)
+        if argv[:2] == ("systemctl", "--user"):
+            return 1, "", "упал\nна\u0000шаге"
+        return inner(argv, timeout)
+
+    monkeypatch.setattr(nv, "_run", failing_systemctl)
     monkeypatch.setattr(nv, "_now", lambda: NOW)
     orca_sink(monkeypatch, tmp_path)
     assert nv.main([]) == 0
@@ -1276,17 +1110,16 @@ def test_line_with_control_chars_in_result_is_one_line_and_delivered(
 
 
 def test_trust_boundary_is_stated_in_doc_and_readme():
-    """Правило 5: граница доверия заявлена — night.json пишет только наш
-    night_shift_run через json.dump, ответы GitHub считаются внутренне
-    согласованными; повтор ключей в JSON и подобная порча — вне цели."""
+    """Правило 5: граница доверия заявлена — ответы GitHub считаются
+    внутренне согласованными; повтор ключей в JSON и подобная порча —
+    вне цели (night.json источник больше не читает)."""
     texts = [nv.__doc__,
              (REPO / "tools" / "README.md").read_text(encoding="utf-8")]
     for text in texts:
         flat = " ".join(text.split())   # переносы строк не должны ломать фразы
-        assert "night.json пишет только наш night_shift_run через json.dump" \
-            in flat
         assert "внутренне согласованными" in flat
         assert "вне цели" in flat
+    assert "night.json" not in nv.__doc__   # источник удалён вместе с текстом
 
 
 def test_watchdog_pending_has_no_delete_only_after_delivery_promise():
@@ -1298,15 +1131,13 @@ def test_watchdog_pending_has_no_delete_only_after_delivery_promise():
     assert "только успешной записью" not in readme
 
 
-def test_ru_without_run_is_not_connected_and_not_green(
-        monkeypatch, _tmp_home):
+def test_ru_without_run_is_not_connected_and_not_green(monkeypatch):
     """У hollywool-ru нет запуска в окне — «не подключён ночной запуск»
     вместо «прогон отсутствует», и это НЕ зелёное: его тесты ночью не
     проверены (решение 11.12)."""
     runs = green_runs()
     del runs[RU]
     make_runner(monkeypatch, runs=runs)
-    write_night(_tmp_home)
     data = nv.verdict(NOW)
     comp = component(data, "hollywool-ru")
     assert comp["status"] == nv.STATUS_MISSING
@@ -1315,8 +1146,7 @@ def test_ru_without_run_is_not_connected_and_not_green(
         f"Ночь {KEY}: НЕ зелёное — hollywool-ru: {nv.WORD_NOT_CONNECTED}")
 
 
-def test_ru_not_connected_listed_with_other_red(
-        monkeypatch, _tmp_home):
+def test_ru_not_connected_listed_with_other_red(monkeypatch):
     """«Не подключён» — такая же причина НЕ зелёного, как чужое красное:
     строка перечисляет обе."""
     runs = green_runs()
@@ -1325,7 +1155,6 @@ def test_ru_not_connected_listed_with_other_red(
     jobs[102] = [gh_job("route / route", "failure"),
                  gh_job("nightly-full", "success")]
     make_runner(monkeypatch, runs=runs, jobs=jobs)
-    write_night(_tmp_home)
     data = nv.verdict(NOW)
     assert data["line"] == (
         f"Ночь {KEY}: НЕ зелёное — shopware: провален: failure "
@@ -1333,10 +1162,9 @@ def test_ru_not_connected_listed_with_other_red(
         f"hollywool-ru: {nv.WORD_NOT_CONNECTED}")
 
 
-def test_ru_green_run_is_plain_green_without_suffix(monkeypatch, _tmp_home):
+def test_ru_green_run_is_plain_green_without_suffix(monkeypatch):
     """Подключённый прогон hollywool-ru читается как обычно — зелёный."""
     make_runner(monkeypatch)
-    write_night(_tmp_home)
     data = nv.verdict(NOW)
     assert component(data, "hollywool-ru")["status"] == nv.STATUS_OK
     assert data["line"] == f"Ночь {KEY}: всё зелёное"
@@ -1345,28 +1173,28 @@ def test_ru_green_run_is_plain_green_without_suffix(monkeypatch, _tmp_home):
 # --- круг 5 (ревью #809): точечные правки -------------------------------------------------------------
 
 
-def test_night_json_slow_read_times_out_in_thread(monkeypatch, _tmp_home):
-    """Круг 5: весь сбор ci-night-shift под call_timeout() — чтение night.json
-    в отдельном потоке с join(timeout); не дождались — unknown «нет времени»,
-    зависшее чтение не съедает бюджет программы навсегда."""
-    class SlowCard:
-        def __truediv__(self, part):
-            return self
+def test_hw_run_night_without_time_skips_the_call(monkeypatch):
+    """Круг 5: весь сбор источника под call_timeout() — нет времени —
+    вызов сбора не делается вовсе (обёртка collect), источник unknown
+    «нет времени», зависший вызов не съедает бюджет программы навсегда."""
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(nv.time, "monotonic", lambda: clock["now"])
+    made = []
 
-        def read_text(self, encoding=None):
-            time.sleep(3.0)   # зависший/медленный диск
-            return "{}"
+    def fake_run(argv, timeout=None):
+        made.append(tuple(str(a) for a in argv))
+        return 0, SYSTEMCTL_GREEN, ""
 
-    make_runner(monkeypatch)               # gh и systemctl мгновенны: бюджет не тратится
-    monkeypatch.setattr(nv, "_home", lambda: SlowCard())
-    runner = nv.BudgetRunner(budget_s=61.0)    # call_timeout() ≈ 1 с
+    monkeypatch.setattr(nv, "_run", fake_run)
+    runner = nv.BudgetRunner(budget_s=60.0)   # call_timeout() <= 0 сразу
     data = nv.verdict(NOW, runner=runner)
-    comp = component(data, "ci-night-shift")
+    comp = component(data, "hw-run-night")
     assert comp["status"] == nv.STATUS_UNKNOWN
     assert comp["detail"] == nv.WORD_NO_TIME
+    assert not any(c[:2] == ("systemctl", "--user") for c in made)
 
 
-def test_line_long_gh_detail_does_not_eat_next_sources(monkeypatch, _tmp_home):
+def test_line_long_gh_detail_does_not_eat_next_sources(monkeypatch):
     """Круг 5: каждый компонент в строке ограничен (detail — через _clip до
     200, ссылка — до 200) — общая обрезка 1500 больше не съедает следующие
     источники: длинная диагностика gh + красный hw-run-night — в строке оба
@@ -1391,13 +1219,12 @@ def test_line_long_gh_detail_does_not_eat_next_sources(monkeypatch, _tmp_home):
     assert "отказ звена " * 16 not in line
 
 
-def test_line_clips_long_url(monkeypatch, _tmp_home):
+def test_line_clips_long_url(monkeypatch):
     """Круг 5: ссылка компонента в строке обрезается до 200 знаков."""
     runs = green_runs()
     runs[AGENTS] = [gh_run(AGENTS, 101, IN_WINDOW_AT, conclusion="failure")]
     runs[AGENTS][0]["html_url"] = "https://github.com/x/actions/runs/1?" + "u" * 900
     make_runner(monkeypatch, runs=runs)
-    write_night(_tmp_home)
     data = nv.verdict(NOW)
     line = data["line"]
     assert "https://github.com/x/actions/runs/1?" in line
@@ -1405,7 +1232,7 @@ def test_line_clips_long_url(monkeypatch, _tmp_home):
     assert len(line) <= nv.LINE_MAX_CHARS
 
 
-def test_hw_run_night_reset_failed_same_second_is_red(monkeypatch, _tmp_home):
+def test_hw_run_night_reset_failed_same_second_is_red(monkeypatch):
     """Круг 5: после проверки ночного старта и ветки running — сначала явные
     признаки отказа (ExecMainStatus != 0 или ExecMainCode не exited), только
     потом сравнение меток выхода как условие зелёного: reset-failed, старт и
@@ -1414,7 +1241,6 @@ def test_hw_run_night_reset_failed_same_second_is_red(monkeypatch, _tmp_home):
                                  exited="Fri 2026-12-11 00:30:00 CET",
                                  result="success", main_status="1")
     make_runner(monkeypatch, systemctl=same_second)
-    write_night(_tmp_home)
     data = nv.verdict(NOW)
     comp = component(data, "hw-run-night")
     assert comp["status"] == nv.STATUS_RED
@@ -1432,21 +1258,7 @@ def test_doc_has_no_obsolete_ru_green_phrase():
         assert "итогу не мешает" not in text
 
 
-# --- круг 6: обрезка всегда видна, поиск дома под сроком ----------------------------------------------
-
-
-def test_home_lookup_hang_is_no_time_not_unit_timeout(monkeypatch):
-    """Круг 6: зависший поиск дома (getpwuid на NSS) идёт в потоке под
-    call_timeout: источник — unknown «нет времени», сбор не висит."""
-    import threading
-    gate = threading.Event()
-    monkeypatch.setattr(nv, "_home", lambda: gate.wait(5) and Path("/nonexistent"))
-    runner = SimpleNamespace(call_timeout=lambda: 0.2)
-    started = time.monotonic()
-    comp = nv._ci_night_shift_component(None, None, runner)
-    gate.set()
-    assert time.monotonic() - started < 2
-    assert comp["status"] == nv.STATUS_UNKNOWN and comp["detail"] == nv.WORD_NO_TIME
+# --- круг 6: обрезка всегда видна --------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("extra", [-1, 0, 1, 2, 50])
@@ -1613,9 +1425,8 @@ def test_public_copy_takes_a_manual_export(monkeypatch):
 
 
 @pytest.mark.parametrize("green", [True, False])
-def test_whole_line_with_the_live_settings(monkeypatch, _tmp_home, green):
+def test_whole_line_with_the_live_settings(monkeypatch, green):
     """Настоящие PUBLIC_COPIES и REQUIRED_JOBS от чтения GitHub до итоговой строки."""
-    write_night(_tmp_home)
     copy = install_copy(monkeypatch, **({} if green else {"copy_files": {}}))
     make_runner(monkeypatch)
     nightly = nv._run
@@ -1677,9 +1488,8 @@ def test_broken_conf_is_not_lost_when_the_next_page_fails(monkeypatch):
     assert "o/a: " in error and "gh: отказ" in error
 
 
-def test_found_pair_is_checked_and_named_apart_from_nightly(monkeypatch, _tmp_home):
+def test_found_pair_is_checked_and_named_apart_from_nightly(monkeypatch):
     """Разделённый репо проверяется без записи в коде; строка ночного прогона остаётся."""
-    write_night(_tmp_home)
     make_runner(monkeypatch)
     monkeypatch.setattr(nv, "_split_pairs", lambda runner: ({SHOPWARE: "o/shop-core"}, None))
     seen = []
@@ -1691,8 +1501,7 @@ def test_found_pair_is_checked_and_named_apart_from_nightly(monkeypatch, _tmp_ho
     assert "shopware (открытая копия): провален: выгрузка: failure" in data["line"]
 
 
-def test_failed_search_is_not_green_and_known_pair_is_still_checked(monkeypatch, _tmp_home):
-    write_night(_tmp_home)
+def test_failed_search_is_not_green_and_known_pair_is_still_checked(monkeypatch):
     make_runner(monkeypatch)
     monkeypatch.setattr(nv, "PUBLIC_COPIES", LIVE_COPIES)
     monkeypatch.setattr(nv, "_split_pairs", lambda runner: ({}, "gh: отказ"))
@@ -1724,8 +1533,7 @@ def test_truncated_conf_is_said(monkeypatch):
     assert "o/a: " in error
 
 
-def test_search_goes_last_and_known_pair_is_checked_once(monkeypatch, _tmp_home):
-    write_night(_tmp_home)
+def test_search_goes_last_and_known_pair_is_checked_once(monkeypatch):
     make_runner(monkeypatch)
     monkeypatch.setattr(nv, "PUBLIC_COPIES", LIVE_COPIES)
     monkeypatch.setattr(nv, "REQUIRED_JOBS", LIVE_JOBS)
@@ -1738,8 +1546,7 @@ def test_search_goes_last_and_known_pair_is_checked_once(monkeypatch, _tmp_home)
     assert "hollywool-agents" not in names[names.index(nv.SPLIT_SEARCH_NAME):]
 
 
-def test_changed_copy_of_a_known_repo_is_checked_too(monkeypatch, _tmp_home):
-    write_night(_tmp_home)
+def test_changed_copy_of_a_known_repo_is_checked_too(monkeypatch):
     make_runner(monkeypatch)
     monkeypatch.setattr(nv, "PUBLIC_COPIES", LIVE_COPIES)
     monkeypatch.setattr(nv, "_split_pairs", lambda runner: ({AGENTS: "example/core"}, None))
