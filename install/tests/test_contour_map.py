@@ -227,6 +227,7 @@ def test_sigterm_between_temp_link_and_replace_leaves_no_temp_and_old_guard(tmp_
     env.update(
         AGENTS_HOME=str(root), HOME=str(home), ADOPT_LINKS="1",
         BOOTSTRAP_TEST_HOLD=str(ready), BOOTSTRAP_ALLOW_TEST_HOLD="1",
+        TMPDIR=str(tmp_path),  # окно открывается только внутри TMPDIR, а --basetemp бывает вне его (#652)
     )
     proc = subprocess.Popen(
         ["/bin/bash", str(BOOTSTRAP), "--root", str(root), "--home", str(home)],

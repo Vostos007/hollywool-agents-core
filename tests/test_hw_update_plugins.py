@@ -901,3 +901,28 @@ def test_foreign_temp_link_with_same_name_is_kept(updater, tmp_path, monkeypatch
         instance._restore_stable_link(link, "/fiction/old", str(release))
     assert os.readlink(foreign_rollback) == "/fiction/foreign-rollback"
     assert os.readlink(link) == str(release)
+
+
+def test_release_left_by_a_rollback_does_not_block_the_next_run(updater, tmp_path, monkeypatch):
+    """#946: откат вернул ссылку, а каталог выпуска остался. Следующий запуск ставит выпуск рядом и
+    прежний каталог не трогает: из него ещё может работать процесс."""
+    module, _ = updater
+    head = "a" * 40
+    old = make_release_at(tmp_path, "hw-run-release-previous")
+    (old / "RELEASE_SHA").write_text("b" * 40 + "\n")
+    monkeypatch.setattr(module.time, "strftime", lambda *args: "20261224")  # полночь между вызовами не мешает
+    left = old.parent / f"hw-run-release-{head[:8]}-20261224"
+    left.mkdir()
+    (left / "keep").write_text("x")
+    motor = Path(os.environ["HW_RUN_LINK"])
+    motor.parent.mkdir(exist_ok=True)
+    motor.unlink(missing_ok=True)
+    motor.symlink_to(old / "bin" / "hw-run")
+    monkeypatch.setattr(module, "git", lambda *args: head)
+    made = []
+    instance = module.Updater(tmp_path, skips=("plugins",))
+    monkeypatch.setattr(instance, "extract_release", lambda sha, path: made.append(path))
+    monkeypatch.setattr(instance, "switch_link", lambda *args: None)
+    instance.step_hw_run()
+    assert made[0].parent == left.parent and made[0].name.startswith(left.name + "-")
+    assert (left / "keep").read_text() == "x"

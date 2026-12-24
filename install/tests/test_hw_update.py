@@ -364,10 +364,10 @@ def test_existing_release_is_never_deleted(rig, monkeypatch, capsys):
     existing = rig.make_release(head, date=time.strftime('%Y%m%d'))
     sentinel = existing / "sentinel"
     sentinel.write_text("keep")
-    assert run_update(rig, monkeypatch) == 1
-    assert "FAIL hw-run" in capsys.readouterr().out
+    assert run_update(rig, monkeypatch) == 0, capsys.readouterr().out  # новый выпуск встаёт рядом (#946)
     assert sentinel.read_text() == "keep"
-    assert os.readlink(rig.link()) == str(old / "bin" / "hw-run")
+    installed = Path(os.readlink(rig.link())).parents[1]
+    assert installed.name.startswith(existing.name + "-") and not (installed / "sentinel").exists()
 
 
 def test_hw_run_skips_when_head_matches_release(rig, monkeypatch, capsys):

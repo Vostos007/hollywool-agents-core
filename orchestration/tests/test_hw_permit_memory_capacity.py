@@ -41,6 +41,8 @@ def hw(tmp_path, monkeypatch):
     spec.loader.exec_module(mod)
     monkeypatch.setattr(mod, "_meminfo_fields", lambda: {"MemAvailable": 80_000_000})
     monkeypatch.setattr(mod, "_cpu_pressure_psi", lambda: 0.0)
+    monkeypatch.setattr(mod, "_load1", lambda: 0.0)  # not the real host: a loaded one denied tests
+    monkeypatch.setattr(mod, "_host_mem_full_psi", lambda: 0.0)
     monkeypatch.setattr(mod, "_slot_held_by_ancestor", lambda kind: None)
     return mod
 

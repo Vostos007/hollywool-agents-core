@@ -41,6 +41,34 @@ def test_reclaimable_memory(hw, monkeypatch, priority, kind, stats, head, ok):
     assert result["memory_unknown"] is None
 
 
+def active(mib, file=707, anon=193):
+    return f"active_file {mib*M}\nfile {file*M}\nanon {anon*M}\n"
+
+
+@pytest.mark.parametrize("extra,dirty,head,ok", [
+    (active(500), 0, 1343, True),     # #757: чистый активный кэш вытесняется так же
+    (active(500), 300, 1043, True),
+    (active(500), 707, 636, False),   # всё грязное: освобождать нечего
+    (active(694), 0, 843, True),      # больше, чем file: активному нет веры
+    (active(500, anon=194), 0, 843, True),  # anon + file больше занятого
+    (active(0, file=0, anon=900), 0, 636, False),    # неактивный кэш больше всего файлового
+    (active(500, file=206), 0, 636, False),
+    (active(0, file=207, anon=694), 0, 636, False),  # вместе с anon больше занятого
+    ("file broken\n", 0, 636, False),
+    (f"active_file {500*M}\n", 0, 843, True),  # сверить не с чем
+    ("active_file broken\n", 0, 636, False),
+    (active(500) + f"active_file {1*M}\n", 0, 636, False),  # повтор ключа: статистике нет веры
+    (f"inactive_file {300*M}\n", 0, 636, False),
+])
+def test_clean_active_page_cache_is_reclaimable(hw, monkeypatch, extra, dirty, head, ok):
+    monkeypatch.setenv("HW_PERMIT_PRIORITY", "ci")
+    path = group(service(hw), 1536*M, 2048*M, 900*M)
+    (path / "memory.stat").write_text(stat(dirty=dirty) + extra)
+    result = hw.resources("tests")
+    assert (result["parent_head_mb"], result["mem_ok"]) == (head, ok)
+    assert hw.resources("lane")["parent_head_mb"] == 636  # только для тестов CI
+
+
 def test_slab_alone_does_not_admit(hw, monkeypatch):
     monkeypatch.setenv("HW_PERMIT_PRIORITY", "ci")
     path = group(service(hw), 1536*M, 2048*M, 1100*M)

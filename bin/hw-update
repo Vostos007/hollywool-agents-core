@@ -388,7 +388,7 @@ class Updater:
                            "export HW_RUN_RELEASES=<путь к hw-run-release-*>")
         parent_path = Path(os.path.abspath(parent))
         new_release = parent_path / f"hw-run-release-{head[:8]}-{time.strftime('%Y%m%d')}"
-        if current_release == new_release and (new_release.exists() or new_release.is_symlink()):
+        if new_release.exists() or new_release.is_symlink():  # текущий или остался от отката (#946): не трогаем
             new_release = parent_path / f"{new_release.name}-{time.time_ns()}"
         links = [] if "plugins" in self.skips else self._native_links(self._native_profiles(), sha=head)
         if not self.apply:

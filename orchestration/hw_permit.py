@@ -379,14 +379,29 @@ def _memory_capacity(kind: str | None = None) -> tuple[int | None, str | None, l
             current = values["current"]
             if kind == "tests" and _my_priority() == "ci":
                 try:
-                    fields = dict(line.split() for line in _read_small(group / "memory.stat").splitlines())
-                    reclaimable = [fields[name] for name in
-                                   ("inactive_file", "file_dirty", "file_writeback")]
-                    if all(re.fullmatch(r"[0-9]{1,20}", value) for value in reclaimable):
-                        inactive, dirty, writeback = map(int, reclaimable)
-                        if inactive <= current and dirty <= current and writeback <= current and dirty + writeback <= current:
-                            # Slab is excluded because a live reference may hold it.
-                            current -= max(0, inactive - dirty - writeback)
+                    rows = [line.split() for line in _read_small(group / "memory.stat").splitlines()]
+                    fields = dict(rows)
+                    if len(fields) != len(rows):
+                        raise ValueError("memory.stat repeats a key")
+                    names = ("inactive_file", "file_dirty", "file_writeback", "active_file", "file", "anon")
+                    # The first three are required; without the rest only the inactive cache counts.
+                    values = [fields[name] if name in names[:3] else fields.get(name) for name in names]
+                    if not all(value is None or re.fullmatch(r"[0-9]{1,20}", value) for value in values):
+                        raise ValueError("memory.stat is not numeric")
+                    inactive, dirty, writeback, active, file, anon = (
+                        None if value is None else int(value) for value in values)
+                    if inactive <= current and dirty + writeback <= current:
+                        # Slab is excluded because a live reference may hold it. Clean active page
+                        # cache is evicted like the inactive one (#757): an idle runner held 1.35 GB
+                        # of it and refused its own tests. A cache counts only while the group's own
+                        # totals can hold it.
+                        cache = 0
+                        if (file is None or inactive <= file) and (anon or 0) + inactive <= current:
+                            cache = inactive
+                        if (None not in (active, file, anon) and inactive + active <= file
+                                and anon + file <= current):
+                            cache = inactive + active
+                        current -= max(0, cache - dirty - writeback)
                 except (OSError, UnicodeError, ValueError, KeyError):
                     pass  # Missing or invalid statistics do not relax admission.
             capacity.append(MemoryGroup(group, min(limits), current))
