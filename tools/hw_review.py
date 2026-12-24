@@ -973,7 +973,8 @@ def check_journal_bytes(data: bytes, thread_id: str, repo: Path, *, cwd: Path | 
 # Anything else — a hook lifecycle event, compaction, forwarded subagent text, a result of another
 # subtype, a type a newer CLI adds — refuses by name until a read-only probe adds it here.
 CLAUDE_EVENTS = frozenset({("system", "init"), ("system", "thinking_tokens"), ("assistant", None),
-                           ("user", None), ("result", "success"), ("rate_limit_event", None)})
+                           ("user", None), ("result", "success"), ("rate_limit_event", None),
+                           ("system", "permission_denied")})  # checked by _denied_calls, not inert
 # Content blocks of an assistant message that carry no action: text is the answer, thinking and
 # redacted_thinking are data (redacted_thinking was not seen in the probes; it is inert).
 CLAUDE_INERT_BLOCKS = frozenset({"text", "thinking", "redacted_thinking"})
@@ -987,7 +988,90 @@ def _text_of(message: dict) -> str:
                    if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str))
 
 
+# Keys of a permission_denied event of the main agent, as a live run of Claude Code 2.1.358 printed it.
+CLAUDE_DENIAL_KEYS = frozenset({"type", "subtype", "tool_name", "tool_use_id", "decision_reason_type",
+                                "decision_reason", "message", "uuid", "session_id", "written_at"})
+
+
+CLAUDE_STAMP_RE = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", re.ASCII)
+
+
+def _canonical(value: object) -> str:
+    """JSON text for comparison: Python holds True equal to 1, JSON does not."""
+    return json.dumps(value, sort_keys=True, ensure_ascii=True)
+
+
+def _denied_calls(events: list[tuple[int, dict]], result: dict) -> tuple[dict[str, str], list[str]]:
+    """Read-only calls the CLI itself refused (#992): ({id: kind of reason}, reasons). A refused read ran nothing, so it is a
+    fact of the review and not a broken stream, but only when every witness names the same call: the
+    event in its exact live shape, the only tool_use with that id (name, input) and
+    result.permission_denials. Every call has one result after it, as in all 409 streams kept on 2026-12-24."""
+    calls: dict[str, tuple] = {}
+    denied: dict[str, str] = {}
+    texts: dict[str, str] = {}
+    answered: set = set()
+    reasons = []
+    for number, event in events:  # in stream order: call, then its denial, then its only result
+        message = event.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        inputs = {str(block.get("id")): block.get("input") for block in content if isinstance(block, dict)
+                  and block.get("type") == "tool_use"} if isinstance(content, list) else {}
+        # The same arguments a second time, in all 3973 live calls that carry them (2026-12-24).
+        if event.get("type") == "assistant" and _canonical(event.get("wire_tool_inputs", inputs)) != _canonical(inputs):
+            reasons.append(f"stream line {number}: wire_tool_inputs differ from the tool_use input")
+        for block in content if isinstance(content, list) else []:
+            if not isinstance(block, dict):
+                continue
+            if event.get("type") == "assistant" and block.get("type") == "tool_use":
+                call = block.get("id")
+                if not isinstance(call, str) or call in calls or not isinstance(block.get("input"), dict):
+                    reasons.append(f"stream line {number}: tool_use has no id of its own or no input")
+                else:
+                    calls[call] = (block.get("name"), block["input"])
+            elif event.get("type") == "user" and block.get("type") == "tool_result":
+                call = block.get("tool_use_id")
+                if call not in calls or call in answered:
+                    reasons.append(f"stream line {number}: tool result of no open call")
+                answered.add(call)
+                if call in denied and (block.get("is_error") is not True or block.get("content") != texts[call]
+                                       or event.get("tool_use_result") != f"Error: {block['content']}"):
+                    reasons.append(f"stream line {number}: a refused call returned a result")
+        if (event.get("type"), event.get("subtype")) != ("system", "permission_denied"):
+            continue
+        call, name = event.get("tool_use_id"), event.get("tool_name")
+        if (event.keys() != CLAUDE_DENIAL_KEYS or not all(isinstance(value, str) for value in event.values())
+                or not UUID_RE.fullmatch(event["uuid"]) or not _claude_stamp(event["written_at"])
+                or call in denied or call in answered or name not in CLAUDE_TOOLS
+                or call not in calls or calls[call][0] != name):
+            reasons.append(f"stream line {number}: permission_denied names no open read-only call of the reviewer")
+        else:
+            denied[call], texts[call] = event["decision_reason_type"], event["message"]
+    if calls.keys() != answered:
+        reasons.append("a tool call has no single tool result")
+    listed = result.get("permission_denials")
+    expected = [{"tool_name": calls[call][0], "tool_use_id": call, "tool_input": calls[call][1]} for call in denied]
+    if not isinstance(listed, list) or sorted(map(_canonical, listed)) != sorted(map(_canonical, expected)):
+        reasons.append("result.permission_denials does not match the permission_denied events")
+    return denied, reasons
+
+
 def check_stream(data: bytes, session_id: str, repo: Path) -> tuple[list[str], dict]:
+    """`_check_stream`, where a value of an unexpected JSON type is a refusal and not a crash."""
+    try:
+        return _check_stream(data, session_id, repo)
+    except (TypeError, ValueError, KeyError, AttributeError, RecursionError) as exc:
+        return [f"stream has a value of an unexpected shape ({type(exc).__name__})"], {}
+
+
+def _claude_stamp(value: str) -> bool:
+    """The time as Claude Code writes it, and a real date."""
+    try:
+        return bool(CLAUDE_STAMP_RE.fullmatch(value) and datetime.fromisoformat(value[:-1]))
+    except ValueError:
+        return False
+
+
+def _check_stream(data: bytes, session_id: str, repo: Path) -> tuple[list[str], dict]:
     """(reasons, facts) of one stdout stream of the Claude CLI against the launch we made. Every
     witness fails closed; a reason names the event line, the witness and the kind of violation,
     never a line of the answer. Facts come back only when there is no reason: a refused stream
@@ -1047,9 +1131,10 @@ def check_stream(data: bytes, session_id: str, repo: Path) -> tuple[list[str], d
     # event without a parseable UTC stamp cannot be placed and refuses the same way.
     last = None  # (moment, line, stamp) of the latest timestamped event so far
     for number, event in events:
-        if event.get("type") not in ("assistant", "user"):
+        denial = kind(event) == ("system", "permission_denied")
+        if event.get("type") not in ("assistant", "user") and not denial:
             continue
-        stamp = event.get("timestamp")
+        stamp = event.get("written_at" if denial else "timestamp")
         moment = None
         if isinstance(stamp, str):
             with contextlib.suppress(ValueError):
@@ -1114,6 +1199,8 @@ def check_stream(data: bytes, session_id: str, repo: Path) -> tuple[list[str], d
         reasons.append("init.claude_code_version is not a version string")
 
     # Invoked tools and permission decisions, aloneness.
+    denied, denied_reasons = _denied_calls(events, result)
+    reasons += denied_reasons
     used: set[str] = set()
     for number, event in events:
         if event.get("type") == "assistant":
@@ -1137,16 +1224,23 @@ def check_stream(data: bytes, session_id: str, repo: Path) -> tuple[list[str], d
                             if isinstance(block, dict) and block.get("type") == "tool_result"]
             if not results_here:
                 reasons.append(f"stream line {number}: user event without a tool result")
+            # One entry per result and nothing else, as in all 4865 live results kept on 2026-12-24.
             meta = event.get("tool_result_meta")
-            decisions = {}
-            if isinstance(meta, list):
-                for entry in meta:
-                    if isinstance(entry, dict):
-                        decision = entry.get("permission_decision")
-                        decisions[entry.get("id")] = decision.get("decision") if isinstance(decision, dict) else None
-            for tool_use_id in results_here:
-                if decisions.get(tool_use_id) != "accept":
-                    reasons.append(f"stream line {number}: permission decision {decisions.get(tool_use_id)} is not accept")
+            entries = [entry for entry in meta if isinstance(entry, dict)] if isinstance(meta, list) else []
+            if [entry.get("id") for entry in entries] != results_here or len(entries) != len(meta or []):
+                reasons.append(f"stream line {number}: no single permission decision per tool result")
+            for entry in entries:
+                call = entry.get("id")
+                decision = entry.get("permission_decision")
+                decision = decision if isinstance(decision, dict) else {}
+                expected = "reject" if call in denied else "accept"
+                if decision.get("decision") != expected:
+                    reasons.append(f"stream line {number}: permission decision {decision.get('decision')} is not {expected}")
+                if entry.get("non_execution_kind") != ("permission-rule" if call in denied else None):
+                    reasons.append(f"stream line {number}: the result does not say why its call did or did not run")
+                if call in denied and (decision.keys() != {"decision", "source", "reason_type"}
+                                       or decision["reason_type"] != denied[call] or decision["source"] != "config"):
+                    reasons.append(f"stream line {number}: permission decision differs from the permission_denied event")
         if event.get("type") in ("assistant", "user") and event.get("parent_tool_use_id") is not None:
             reasons.append(f"stream line {number}: message of a subagent (parent_tool_use_id is set)")
     stats = result.get("subagent_stats")
@@ -1156,9 +1250,6 @@ def check_stream(data: bytes, session_id: str, repo: Path) -> tuple[list[str], d
     # Final verdict of this invocation: the result text is the last assistant message.
     if result.get("is_error") is not False:
         reasons.append("result.is_error is not false")
-    denials = result.get("permission_denials")
-    if not isinstance(denials, list) or denials:
-        reasons.append("result.permission_denials is not an empty list")
     turns = result.get("num_turns")
     if isinstance(turns, bool) or not isinstance(turns, int) or turns < 1:
         reasons.append("result.num_turns is not a positive integer")
@@ -1185,6 +1276,7 @@ def check_stream(data: bytes, session_id: str, repo: Path) -> tuple[list[str], d
         "permission_mode": CLAUDE_PERMISSION_MODE,
         "claude_code_version": version,
         "num_turns": turns,
+        **({"denied_calls": len(denied)} if denied else {}),
         "stream_sha256": hashlib.sha256(data).hexdigest(),
         "answer": shown,  # the result text for the shared answer parser; not part of the receipt
     }
@@ -1358,17 +1450,18 @@ def _claude_real_runner(argv, cwd, stdin, env):
     binary = shutil.which(argv[0])
     if not binary:
         raise ReviewError(f"{argv[0]} not found on PATH")
-    try:
-        proc = subprocess.run([binary, *argv[1:]], cwd=cwd, input=stdin.encode("utf-8"), capture_output=True,
-                              env=env, timeout=CLAUDE_TIMEOUT_S)
-    except subprocess.TimeoutExpired:
-        return 124, "", f"timeout after {CLAUDE_TIMEOUT_S}s"
-    # No universal-newline translation: the stream the parser reads and hashes is the exact stdout.
-    try:
-        out = proc.stdout.decode("utf-8")
-    except UnicodeDecodeError:
-        return proc.returncode, "", "stdout is not UTF-8"
-    return proc.returncode, out, proc.stderr.decode("utf-8", "replace")
+    # The stream goes to a file, not a pipe: a pipe loses what was written but not yet read at a timeout.
+    with tempfile.TemporaryFile() as out:
+        try:
+            proc = subprocess.run([binary, *argv[1:]], cwd=cwd, input=stdin.encode("utf-8"), stdout=out,
+                                  stderr=subprocess.PIPE, env=env, timeout=CLAUDE_TIMEOUT_S)
+            code, err = proc.returncode, proc.stderr.decode("utf-8", "replace")
+        except subprocess.TimeoutExpired:
+            code, err = 124, f"timeout after {CLAUDE_TIMEOUT_S}s"
+        out.seek(0)
+        # No universal-newline translation: the stream the parser reads and hashes is the exact stdout.
+        # Bytes that are not UTF-8 survive as surrogates: check_stream refuses them, the kept stream has them.
+        return code, out.read().decode("utf-8", "surrogateescape"), err
 
 
 def run_claude_review(repo: Path, *, runner, state_dir: Path, head: str, text: str,
@@ -1385,58 +1478,65 @@ def run_claude_review(repo: Path, *, runner, state_dir: Path, head: str, text: s
                       "review a smaller change"]
     session_id = str(uuid.uuid4())
     head_file = head_identity(repo)
+    failed_dir = Path(state_dir) / repo_name(repo) / "failed"  # the name is read now: after the run git may not answer
     with tempfile.TemporaryDirectory(prefix="hw-review-snapshot-") as snapshot_dir:
         snapshot_path = Path(snapshot_dir).resolve()
         create_snapshot(repo, head, snapshot_path)
         code, out, _ = runner(claude_argv(session_id), snapshot_path, claude_prompt(text, diff, head), claude_env())
-        reasons = _postconditions(repo, head, code, out, launcher="claude")
-        if head_identity(repo) != head_file:
-            reasons.append("HEAD переключали во время ревью и вернули (файл HEAD переписан): ревьюер читал "
-                           "другой чекаут, чем diff и SHA, данные ему")
-        if reasons:
-            return None, reasons
-        stream_reasons, facts = check_stream(out.encode("utf-8"), session_id, snapshot_path)
-        if stream_reasons:
-            return None, stream_reasons
-        answer = facts["answer"]
-        verdict, verdict_text, sha = parse_answer(answer)
-        if verdict is None or sha != head:
-            return None, [answer_problem(answer, head, sha)]
-        reviewer = {**facts, "author_families": context["author_families"], "diff_base": base,
-                    "diff_sha256": hashlib.sha256(diff.encode("utf-8")).hexdigest()}
-        receipt = {
-            "schema": SCHEMA,
-            "sha": head,
-            "verdict": verdict,
-            "verdict_text": verdict_text,
-            "answer": answer,
-            "reviewer": reviewer,
-            "review_context": context,
-            "repo_common_dir": git_common_dir(repo), "reviewed_cwd": str(repo),
-            "brief_sha256": brief_sha256,
-            "reviewed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        }
-        if day_override is not None:
-            receipt["day_override"] = day_override
-        problem = _stream_facts_problem(facts, reviewer, answer)
-        if not problem:
-            problem = receipt_problem(receipt)  # the validator hw-merge applies must accept what we wrote
-        if problem:
-            return None, [f"receipt not written: {problem}"]
-        receipt_file = receipt_path(state_dir, repo, head)
-        stream_file = evidence_path(receipt_file, facts["stream_sha256"])
+        def refused(why: list[str]) -> tuple[None, list[str]]:
+            return None, [*why, *_keep_refused_stream(failed_dir, head, out)]
+
         try:
-            # Evidence before the receipt: a receipt that names stream_sha256 never exists
-            # without the bytes it names. The file is named by its content, so it never replaces
-            # the evidence of another review of this commit; a failed publication leaves an
-            # unreferenced file and nothing to restore (#880).
-            write_evidence(stream_file, out.encode("utf-8"))
-            if hashlib.sha256(stream_file.read_bytes()).hexdigest() != facts["stream_sha256"]:
-                raise OSError("published evidence does not hash to stream_sha256")
-            _publish_receipt(repo, receipt_file, receipt)
-        except OSError as exc:
-            return None, [f"receipt not written: evidence publication failed: {exc}"]
-        return receipt, []
+            reasons = _postconditions(repo, head, code, out, launcher="claude")
+            if head_identity(repo) != head_file:
+                reasons.append("HEAD переключали во время ревью и вернули (файл HEAD переписан): ревьюер читал "
+                               "другой чекаут, чем diff и SHA, данные ему")
+            if reasons:
+                return refused(reasons)
+            stream_reasons, facts = check_stream(out.encode("utf-8", "surrogateescape"), session_id, snapshot_path)
+            if stream_reasons:
+                return refused(stream_reasons)
+            answer = facts["answer"]
+            verdict, verdict_text, sha = parse_answer(answer)
+            if verdict is None or sha != head:
+                return refused([answer_problem(answer, head, sha)])
+            reviewer = {**facts, "author_families": context["author_families"], "diff_base": base,
+                        "diff_sha256": hashlib.sha256(diff.encode("utf-8")).hexdigest()}
+            receipt = {
+                "schema": SCHEMA,
+                "sha": head,
+                "verdict": verdict,
+                "verdict_text": verdict_text,
+                "answer": answer,
+                "reviewer": reviewer,
+                "review_context": context,
+                "repo_common_dir": git_common_dir(repo), "reviewed_cwd": str(repo),
+                "brief_sha256": brief_sha256,
+                "reviewed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            }
+            if day_override is not None:
+                receipt["day_override"] = day_override
+            problem = _stream_facts_problem(facts, reviewer, answer)
+            if not problem:
+                problem = receipt_problem(receipt)  # the validator hw-merge applies must accept what we wrote
+            if problem:
+                return refused([f"receipt not written: {problem}"])
+            receipt_file = receipt_path(state_dir, repo, head)
+            stream_file = evidence_path(receipt_file, facts["stream_sha256"])
+            try:
+                # Evidence before the receipt: a receipt that names stream_sha256 never exists
+                # without the bytes it names. The file is named by its content, so it never replaces
+                # the evidence of another review of this commit; a failed publication leaves an
+                # unreferenced file and nothing to restore (#880).
+                write_evidence(stream_file, out.encode("utf-8"))
+                if hashlib.sha256(stream_file.read_bytes()).hexdigest() != facts["stream_sha256"]:
+                    raise OSError("published evidence does not hash to stream_sha256")
+                _publish_receipt(repo, receipt_file, receipt)
+            except OSError as exc:
+                return refused([f"receipt not written: evidence publication failed: {exc}"])
+            return receipt, []
+        except Exception as exc:  # whatever broke after the run, there is no receipt and the stream is kept
+            return refused([f"после ревью: {type(exc).__name__}: {exc}"])
 
 
 def _return_finding_in_body(body: list[str]) -> bool:
@@ -1602,6 +1702,18 @@ def _publish_receipt(repo: Path, path: Path, receipt: dict) -> Path:
         raise
 
 
+def _keep_refused_stream(failed_dir: Path, sha: str, out: str) -> list[str]:
+    """The reviewer stream of a refused receipt, for diagnosis (#916). It lies in `failed/`, where no
+    receipt or evidence path points, so it can never prove a review. Returns the line for the refusal."""
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    path = failed_dir / f"{sha}-{stamp}.stream.jsonl"
+    try:
+        write_evidence(path, out.encode("utf-8", "surrogateescape"))
+    except (OSError, ReviewError) as exc:
+        return [f"поток ревьюера не сохранён: {exc}"]
+    return [f"поток ревьюера сохранён для разбора: {path}"]
+
+
 def write_evidence(path: Path, data: bytes) -> Path:
     """Publish the source evidence before the receipt that names its hash."""
     return _atomic_write(path, data)
@@ -1722,13 +1834,13 @@ def receipt_problem(receipt: dict) -> str | None:
 
 # Facts `check_stream` derives from a stream; a receipt must repeat them unchanged.
 _STREAM_FACT_FIELDS = ("kind", "family", "model", "requested_model", "session_id", "cwd", "tools",
-                       "tools_used", "permission_mode", "claude_code_version", "num_turns", "stream_sha256")
+                       "tools_used", "permission_mode", "claude_code_version", "num_turns", "denied_calls", "stream_sha256")
 
 
 def _stream_facts_problem(facts: dict, reviewer: dict, answer: object) -> str | None:
     """Why the facts re-derived from the stream bytes do not match the receipt, or None."""
     for field in _STREAM_FACT_FIELDS:
-        if facts.get(field) != reviewer.get(field):
+        if _canonical(facts.get(field)) != _canonical(reviewer.get(field)):
             return f"reviewer.{field}: does not match the stream evidence"
     if not isinstance(answer, str) or facts.get("answer") != answer:
         return "answer: does not match the result text of the stream evidence"
@@ -2116,6 +2228,9 @@ def _reviewer_problem(reviewer: object) -> str | None:
     turns = reviewer.get("num_turns")
     if isinstance(turns, bool) or not isinstance(turns, int) or turns < 1:
         return bad("num_turns", "not a positive integer")
+    denied = reviewer.get("denied_calls", 1)
+    if type(denied) is not int or denied < 1:
+        return bad("denied_calls", "not a positive integer")
     for field in ("stream_sha256", "diff_sha256"):
         value = reviewer.get(field)
         if not isinstance(value, str) or not HEX64_RE.fullmatch(value):

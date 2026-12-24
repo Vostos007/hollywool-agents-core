@@ -8,6 +8,7 @@ import os
 import stat
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -346,6 +347,34 @@ def tool_results(items):
     return [e for e in items if e.get("type") == "user"]
 
 
+def only_failed(world):
+    """No receipt and no evidence: the state holds only streams kept for diagnosis (#916)."""
+    return {path.parent.name for path in world.state.rglob("*") if path.is_file()} == {"failed"}
+
+
+def deny_read(items, **event):
+    """The CLI refused the only Read: the events as Claude Code 2.1.358 printed them in a live run."""
+    text = "/etc/hostname is outside <CWD>; --restricted confines the file tools to the working directory."
+    denied = {"type": "system", "subtype": "permission_denied", "tool_name": "Read",
+              "tool_use_id": "toolu_synthetic_0001", "decision_reason_type": "other",
+              "decision_reason": "--restricted: path outside the working directory", "message": text,
+              "uuid": "00000000-0000-0000-0000-000000000009", "session_id": "<SESSION>",
+              "written_at": "2026-01-01T00:00:01.500Z", **event}
+    tool_use_items(items)[0]["input"] = {"file_path": "/etc/hostname"}
+    for item in items:
+        if "wire_tool_inputs" in item:
+            item["wire_tool_inputs"] = {"toolu_synthetic_0001": {"file_path": "/etc/hostname"}}
+    items.insert(2, {key: value for key, value in denied.items() if value is not MISSING})
+    answer = tool_results(items)[0]
+    answer["message"]["content"][0].update(content=text, is_error=True)
+    answer["tool_use_result"] = f"Error: {text}"
+    answer["tool_result_meta"] = [{"id": "toolu_synthetic_0001", "non_execution_kind": "permission-rule",
+                                   "permission_decision": {"decision": "reject", "source": "config", "reason_type": "other"}}]
+    result_of(items)["permission_denials"] = [{"tool_name": "Read", "tool_use_id": "toolu_synthetic_0001",
+                                               "tool_input": {"file_path": "/etc/hostname"}}]
+    return items
+
+
 # (mutation of the genuine fixture, word the refusal must contain)
 WITNESS_CASES = [
     (lambda items: events_last_assistant_session(items, "11111111-1111-4111-8111-111111111111"), "session"),
@@ -393,6 +422,22 @@ WITNESS_CASES = [
 ]
 
 
+@pytest.mark.parametrize("script, code", [("printf 'a\\377'; exec sleep 30", 124), ("printf 'a\\377'", 0)],
+                         ids=["timeout", "not UTF-8"])
+def test_the_real_runner_keeps_every_byte_of_a_broken_stream(world, tmp_path, monkeypatch, script, code):
+    cli = tmp_path / "claude"
+    cli.write_text(f"#!/bin/sh\n{script}\n")
+    cli.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setattr(hw_review, "CLAUDE_TIMEOUT_S", 3 if code == 124 else 60)
+    got, out, _ = hw_review._claude_real_runner(["claude"], tmp_path, "", dict(os.environ))
+    assert (got, out.encode("utf-8", "surrogateescape")) == (code, b"a\xff")
+    assert hw_review.check_stream(b"a\xff", SESSION, tmp_path) == (["stream is not UTF-8"], {})
+    lines = hw_review._keep_refused_stream(tmp_path / "kept", "0" * 40, out)
+    kept, = (tmp_path / "kept").rglob("*.jsonl")
+    assert kept.read_bytes() == b"a\xff" and str(kept) in lines[0]
+
+
 class TestStreamWitnesses:
     """check_stream over the genuine fixture: one refusal reason per violated witness, naming
     the witness and the kind of violation, never a line of the answer."""
@@ -419,6 +464,108 @@ class TestStreamWitnesses:
         reasons, info = self.checked(world, items=with_tool_exchange())
         assert reasons == []
         assert info["tools_used"] == ["Read"] and info["tools"] == ["Glob", "Grep", "Read"]
+
+    @pytest.mark.parametrize("stamp", ["2025-01-01T00:00:00.000Z", "2027-01-01T00:00:00.000Z"])
+    def test_a_denial_dated_outside_its_call_is_refused(self, world, stamp):
+        reasons, _ = self.checked(world, items=deny_read(events(), written_at=stamp))
+        assert any("out of order" in reason for reason in reasons), reasons
+
+    @pytest.mark.parametrize("wire", [{"file_path": "/x"}, {"file_path": "/etc/hostname", "limit": True}], ids=str)
+    def test_a_call_whose_two_records_differ_is_refused(self, world, wire):
+        items = deny_read(events())
+        tool_use_items(items)[0]["input"] = {"file_path": "/etc/hostname", "limit": 1}
+        next(e for e in items if "wire_tool_inputs" in e)["wire_tool_inputs"] = {"toolu_synthetic_0001": wire}
+        assert any("wire_tool_inputs" in reason for reason in self.checked(world, items=items)[0])
+
+    def test_a_record_of_a_call_outside_its_message_is_refused(self, world):
+        items = deny_read(events())
+        last_assistant(items)["wire_tool_inputs"] = {"toolu_synthetic_0001": {"file_path": "/different"}}
+        assert any("wire_tool_inputs" in reason for reason in self.checked(world, items=items)[0])
+
+    def test_a_run_without_output_leaves_an_empty_stream(self, world):
+        world.stdout_override = ""
+        assert world.run()[0] is None
+        assert [path.stat().st_size for path in world.state.rglob("*.jsonl")] == [0]
+
+    def test_an_executed_call_with_a_refusal_kind_is_refused(self, world):
+        items = with_tool_exchange()
+        tool_results(items)[0]["tool_result_meta"][0]["non_execution_kind"] = "permission-rule"
+        assert any("did or did not run" in reason for reason in self.checked(world, items=items)[0])
+
+    def test_a_denied_read_only_call_is_a_fact(self, world):
+        reasons, info = self.checked(world, items=deny_read(events()))
+        assert reasons == [] and info["denied_calls"] == 1
+        assert "denied_calls" not in self.checked(world)[1]
+        assert hw_review._stream_facts_problem(info, dict(info), info["answer"]) is None
+        assert "denied_calls" in hw_review._stream_facts_problem(info, {**info, "denied_calls": True}, info["answer"])
+
+    @pytest.mark.parametrize("event", [
+        {"tool_name": "Bash"}, {"tool_name": MISSING}, {"tool_use_id": "toolu_other"}, {"tool_use_id": MISSING},
+        {"tool_use_id": ["x"]}, {"agent_id": "a1"}, {"tool_name": "Grep"}, {"parent_tool_use_id": "other"},
+        {"decision_reason": MISSING}, {"uuid": ""}, {"written_at": "yesterday"}, {"written_at": "2026-99-99T99:99:99.000Z"}, {"message": MISSING}, {"uuid": MISSING}, {"written_at": 1}], ids=str)
+    def test_a_denial_of_anything_else_is_refused(self, world, event):
+        reasons, _ = self.checked(world, items=deny_read(events(), **event))
+        assert any("permission_denied" in reason for reason in reasons), reasons
+
+    @pytest.mark.parametrize("spoil", [
+        lambda items: tool_use_items(items) and items.insert(1, json.loads(json.dumps(
+            next(e for e in items if e.get("type") == "assistant" and any(
+                b.get("type") == "tool_use" for b in e["message"]["content"]))))),
+        lambda items: tool_results(items)[0]["tool_result_meta"].insert(
+            0, {"id": "toolu_synthetic_0001", "permission_decision": {"decision": "accept"}}),
+        lambda items: (tool_use_items(items)[0]["input"].__setitem__("limit", 1),
+                       result_of(items)["permission_denials"][0]["tool_input"].__setitem__("limit", True)),
+        lambda items: tool_results(items)[0]["message"]["content"][0].__setitem__("tool_use_id", []),
+        lambda items: tool_results(items)[0]["tool_result_meta"][0].__setitem__("id", {}),
+        lambda items: items[1].__setitem__("subtype", []),
+        lambda items: tool_results(items)[0]["tool_result_meta"][0]["permission_decision"].__setitem__("reason_type", "hook"),
+        lambda items: tool_results(items)[0]["tool_result_meta"][0]["permission_decision"].pop("source"),
+        lambda items: tool_results(items)[0]["tool_result_meta"].append(
+            {**tool_results(items)[0]["tool_result_meta"][0], "id": "toolu_foreign"}),
+        lambda items: tool_results(items)[0]["tool_result_meta"].append("text"),
+        lambda items: items[2].__setitem__("message", "/etc/passwd is outside <CWD>"),
+        lambda items: tool_results(items)[0]["tool_result_meta"][0].__setitem__("non_execution_kind", "cancelled"),
+        lambda items: tool_results(items)[0]["tool_result_meta"][0].pop("non_execution_kind"),
+        lambda items: tool_results(items)[0].__setitem__("tool_use_result", {"type": "text", "file": {"content": "x"}}),
+        lambda items: items.insert(4, json.loads(json.dumps(tool_results(items)[0]).replace("synthetic_0001", "foreign")
+                                                 .replace("reject", "accept"))),
+        lambda items: items.insert(1, items.pop(2)),
+        lambda items: items.insert(items.index(tool_results(items)[0]), items.pop(2)),
+        lambda items: (tool_use_items(items)[0].pop("input"),
+                       result_of(items)["permission_denials"][0].__setitem__("tool_input", None)),
+    ], ids=["same id twice", "two decisions", "true is not 1", "list as id", "object as id", "list as subtype",
+            "another reason", "no source", "foreign decision", "text as decision", "another message", "cancelled", "no kind",
+            "content of the file", "result of no call", "denial before the call", "denial after the result", "no input"])
+    def test_a_contradicting_or_misshapen_denial_is_refused_without_a_crash(self, world, spoil):
+        items = deny_read(events())
+        spoil(items)
+        reasons, facts = self.checked(world, items=items)
+        assert reasons and facts == {}
+
+    @pytest.mark.parametrize("listed", [[], None, [{"tool_name": "Read"}], ["toolu_synthetic_0001"],
+                                        [{"tool_name": "Bash", "tool_use_id": "toolu_synthetic_0001",
+                                          "tool_input": {"file_path": "/etc/hostname"}}],
+                                        [{"tool_name": "Read", "tool_use_id": "toolu_synthetic_0001",
+                                          "tool_input": {"file_path": "/elsewhere"}}],
+                                        [{"tool_name": "Read", "tool_use_id": "toolu_synthetic_0001",
+                                          "tool_input": {"file_path": "/etc/hostname"}}] * 2], ids=str)
+    def test_a_denial_the_result_does_not_repeat_is_refused(self, world, listed):
+        items = deny_read(events())
+        result_of(items)["permission_denials"] = listed
+        assert any("permission_denials" in reason for reason in self.checked(world, items=items)[0])
+
+    @pytest.mark.parametrize("spoil, word", [
+        (lambda e: e["tool_result_meta"][0]["permission_decision"].__setitem__("decision", "accept"), "is not reject"),
+        (lambda e: e["tool_result_meta"][0]["permission_decision"].__setitem__("decision", "unknown"), "is not reject"),
+        (lambda e: e["tool_result_meta"][0]["permission_decision"].__setitem__("source", "hook"), "differs from"),
+        (lambda e: e.pop("tool_result_meta"), "no single permission decision"),
+        (lambda e: e["message"]["content"][0].pop("is_error"), "returned a result"),
+        (lambda e: e["message"]["content"][0].__setitem__("tool_use_id", "toolu_other"), "no single tool result"),
+    ], ids=["accepted", "unknown", "from-a-hook", "no-meta", "succeeded", "no-result"])
+    def test_a_refused_call_with_another_outcome_is_refused(self, world, spoil, word):
+        items = deny_read(events())
+        spoil(tool_results(items)[0])
+        assert any(word in reason for reason in self.checked(world, items=items)[0])
 
     def test_a_run_without_tools_passes_with_empty_tools_used(self, world):
         items = [e for e in events() if e.get("type") != "user" and not (e.get("type") == "assistant" and any(
@@ -633,7 +780,7 @@ class TestLaunch:
             world.git("commit", "-qam", "during")
         world.before = move
         receipt, reasons = world.run()
-        assert receipt is None and any("HEAD" in r for r in reasons) and not world.state.exists()
+        assert receipt is None and any("HEAD" in r for r in reasons) and only_failed(world)
 
     def test_a_checkout_switched_away_and_back_during_the_review_gives_no_receipt(self, world):
         """review712: another process switches the clean checkout to origin/main while the reviewer
@@ -647,8 +794,8 @@ class TestLaunch:
             world.git("checkout", "-q", "feat")
         world.before = round_trip
         receipt, reasons = world.run()
-        assert receipt is None and len(reasons) == 1 and "HEAD" in reasons[0]
-        assert world.git("rev-parse", "HEAD").strip() == world.head and not world.state.exists()
+        assert receipt is None and len(reasons) == 2 and "HEAD" in reasons[0]
+        assert world.git("rev-parse", "HEAD").strip() == world.head and only_failed(world)
 
     def test_the_diff_shown_is_of_the_captured_head_even_if_the_checkout_moved_before_it(self, world, monkeypatch):
         """review712: HEAD is captured by preconditions, then another process switches the clean
@@ -669,7 +816,7 @@ class TestLaunch:
         receipt, reasons = world.run()
         stdin = world.calls[0][2]
         assert moved and "+++ b/g" in stdin and "----- BEGIN DIFF origin/main...HEAD -----" in stdin
-        assert receipt is None and any("HEAD" in r for r in reasons) and not world.state.exists()
+        assert receipt is None and any("HEAD" in r for r in reasons) and only_failed(world)
 
     def test_a_moved_origin_main_after_its_capture_changes_neither_the_diff_nor_its_base(self, world, monkeypatch):
         """review712: `git fetch` moves origin/main between the command that names the base and the
@@ -700,8 +847,8 @@ class TestLaunch:
         secret = "https://alice:demo@example.invalid"
         world.result_only_transform = lambda event: {**event, "result": f"ВЕРДИКТ: ПРИНЯТО\nSHA: {'b' * 40}\n{secret}"}
         receipt, reasons = world.run()
-        assert receipt is None and len(reasons) == 1 and "result text" in reasons[0]
-        assert "alice:demo" not in reasons[0]
+        assert receipt is None and len(reasons) == 2 and "result text" in reasons[0]
+        assert "alice:demo" not in " ".join(reasons)
 
     def test_answer_sha_that_is_not_the_head_is_refused_by_the_shared_parser(self, world):
         def other(event):
@@ -722,16 +869,52 @@ class TestLaunch:
         receipt, reasons = world.run()
         assert receipt is None and any("кодом 1" in r for r in reasons)
         assert all("something broke" not in r for r in reasons)
+        assert [path.parent.name for path in world.state.rglob("*.jsonl")] == ["failed"]  # поток не теряется (#916)
 
     def test_broken_stream_gives_no_receipt(self, world):
         world.stdout_override = "not json\n"
         receipt, reasons = world.run()
-        assert receipt is None and any("line 1" in r for r in reasons) and not world.state.exists()
+        assert receipt is None and any("line 1" in r for r in reasons)
+        # #916: the refused stream stays for diagnosis, private, and is neither a receipt nor its evidence
+        kept = [path for path in world.state.rglob("*") if path.is_file()]
+        assert [path.parent.name for path in kept] == ["failed"] and str(kept[0]) in reasons[-1]
+        assert kept[0].read_text(encoding="utf-8") == "not json\n"
+        assert stat.S_IMODE(kept[0].stat().st_mode) == 0o600 and stat.S_IMODE(kept[0].parent.stat().st_mode) == 0o700
+
+    def test_a_stream_that_cannot_be_kept_still_names_the_refusal(self, world, monkeypatch):
+        def full(*_args):
+            raise OSError(28, "no space")
+        monkeypatch.setattr(hw_review, "write_evidence", full)
+        world.stdout_override = "not json\n"
+        receipt, reasons = world.run()
+        assert receipt is None and "line 1" in reasons[0] and "не сохранён" in reasons[-1]
+
+    @pytest.mark.parametrize("spoil", [
+        lambda world: world.git("switch", "--orphan", "empty"),
+        lambda world: (world.repo / ".git").rename(world.repo / "moved"),
+        lambda world: world.repo.rename(world.repo.with_name("moved")),
+        lambda world: (world.git("config", "core.quotePath", "false"),
+                       open(os.fsencode(world.repo) + b"/\xff", "wb").close())],
+        ids=["no-commits", "no-git", "no-checkout", "name-not-utf8"])
+    def test_an_unreadable_checkout_after_the_run_still_keeps_the_stream(self, world, spoil):
+        """git does not answer after the run: the stream is kept all the same."""
+        world.before = lambda: spoil(world)
+        receipt, reasons = world.run()
+        assert receipt is None and reasons
+        assert {path.parent.name for path in world.state.rglob("*") if path.is_file()} == {"failed"}
+
+    def test_a_refused_read_is_a_fact_of_the_receipt(self, world):
+        """#992: the reviewer asked for a file outside the snapshot, the CLI refused, the review went on."""
+        world.mutate = deny_read
+        receipt, reasons = world.run()
+        assert reasons == [] and receipt["reviewer"]["denied_calls"] == 1
+        assert hw_review.receipt_problem(receipt) is None
 
     def test_a_refused_witness_gives_no_receipt(self, world):
         world.mutate = set_init("model", "claude-sonnet-5-5")
         receipt, reasons = world.run()
-        assert receipt is None and reasons and "model" in reasons[0] and not world.state.exists()
+        assert receipt is None and reasons and "model" in reasons[0]
+        assert {path.parent.name for path in world.state.rglob("*") if path.is_file()} == {"failed"}
 
     def test_missing_origin_main_refuses_before_the_launch(self, world, monkeypatch):
         world.git("update-ref", "-d", "refs/remotes/origin/main")
@@ -1120,6 +1303,7 @@ class TestEvidencePublication:
         receipt, reasons = world.run()
         assert receipt is None and "evidence publication failed" in reasons[0]
         assert not hw_review.receipt_path(world.state, world.repo, world.head).exists()
+        assert list(world.state.rglob("failed/*.stream.jsonl"))  # поток виден там же, где и у прочих отказов
 
     @pytest.mark.parametrize("error", [OSError("disk full"), KeyboardInterrupt()])
     def test_a_failed_publication_keeps_the_previous_pair_valid(self, world, monkeypatch, error):
@@ -1180,3 +1364,32 @@ class TestEvidencePublication:
         receipt, _ = world.run()
         receipt["reviewer"]["stream_sha256"] = digest
         assert "sha256" in hw_review.receipt_evidence_problem(receipt, state_dir=world.state, repo=world.repo)
+
+
+def test_timeout_keeps_everything_the_reviewer_wrote_before_it_was_stopped(tmp_path, monkeypatch):
+    late, done = tmp_path / "late", tmp_path / "done"
+    fake = tmp_path / "claude"
+    fake.write_text(f"#!{sys.executable}\n" + f"""import pathlib, time
+print("first", flush=True)
+while not pathlib.Path({str(late)!r}).exists():
+    time.sleep(0.01)
+print("last", flush=True)
+pathlib.Path({str(done)!r}).touch()
+time.sleep(60)
+""", encoding="utf-8")
+    fake.chmod(0o755)
+    kill = subprocess.Popen.kill
+
+    def kill_after_last_line(process):
+        late.touch()
+        deadline = time.monotonic() + 30
+        while not done.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        kill(process)
+
+    monkeypatch.setattr(subprocess.Popen, "kill", kill_after_last_line)
+    monkeypatch.setattr(hw_review, "CLAUDE_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(hw_review.shutil, "which", lambda name: str(fake))
+    code, out, err = hw_review._claude_real_runner(["claude"], tmp_path, "", dict(os.environ))
+    assert (code, out) == (124, "first\nlast\n")
+    assert "timeout" in err
