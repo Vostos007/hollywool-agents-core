@@ -3434,6 +3434,50 @@ def _bound_to_parent(argv: list[str]) -> list[str]:
     return ["setpriv", "--pdeathsig", "KILL", "sh", "-c", check, "sh", str(os.getpid()), *argv]
 
 
+_MARKED_START = """
+import os, signal, sys
+fd = int(sys.argv[1])
+try:
+    os.set_inheritable(fd, False)
+    os.write(fd, b"1")
+except OSError:
+    sys.exit(125)
+for name in (signal.SIGPIPE, signal.SIGXFSZ):
+    signal.signal(name, signal.SIG_DFL)
+try:
+    os.execvp(sys.argv[2], sys.argv[2:])
+except OSError as exc:
+    os.write(fd, b"0")
+    sys.exit(f"{sys.argv[2]}: {exc.strerror}")
+"""
+
+
+def _marked_start(argv: list[str], fd: int) -> list[str]:
+    """Метка «запускаю Hermes» в канал раннера — после выдачи ключа, перед самим exec (issue #1139).
+    Канал закрывает ядро при удачном exec: Hermes ни поставить, ни стереть метку через него не может.
+    Метка не записалась — Hermes не запускается, поэтому её отсутствие значит «запуска не было». Не
+    удался сам exec (программы нет, не исполняется) — обёртка дописывает к метке «0»."""
+    at = argv.index("--") + 1  # граница hw-secrets run … -- программа
+    return [*argv[:at], sys.executable, "-I", "-S", "-c", _MARKED_START, str(fd), *argv[at:]]
+
+
+@contextlib.contextmanager
+def _defer_sigint():
+    """Ctrl+C внутри блока срабатывает на выходе из него: действие и запись о нём не разорвать.
+    Вне главного потока KeyboardInterrupt не бывает — откладывать нечего."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    pending: list[tuple] = []
+    old = signal.signal(signal.SIGINT, lambda *args: pending.append(args))
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, old)
+        if pending and callable(old):
+            old(*pending[0])
+
+
 class _SpendWatch:
     """Надзор за деньгами своим потоком с первой секунды: git, доска и прочие дела раннера его не
     задерживают. Поток создаётся до Hermes (не создался — нет и запуска) и ждёт процесс из watch().
@@ -3441,13 +3485,18 @@ class _SpendWatch:
 
     def __init__(self, guard) -> None:
         self.guard, self.proc, self.pid_start = guard, None, None
+        self.reserved = False  # бронь этой попытки записана в журнал
         self.reason: str | None = None
+        self.not_started = False  # правда только после finish(): процесс умер, метки старта нет
+        read_end, write_end = os.pipe()
+        self._mark, self.mark_fd = os.fdopen(read_end, "rb", buffering=0), os.fdopen(write_end, "wb", buffering=0)
         self._stop, self._ready = threading.Event(), threading.Event()
         self._thread = threading.Thread(target=self._run, name="hermes-spend", daemon=True)
         self._thread.start()
 
     def watch(self, proc) -> None:
         self.proc = proc
+        self.mark_fd.close()  # пишущий конец остался только у цепочки запуска
         try:
             self.pid_start = start_ticks(proc.pid)
         finally:
@@ -3474,18 +3523,30 @@ class _SpendWatch:
         return self.reason
 
     def finish(self) -> str | None:
-        self._stop.set()
-        self._ready.set()
-        self._thread.join()
+        with _defer_sigint():  # метка читается один раз: второе чтение приняло бы запуск за его отсутствие
+            self._stop.set()
+            self._ready.set()
+            self._thread.join()
+            self.mark_fd.close()
+            if not self._mark.closed:
+                os.set_blocking(self._mark.fileno(), False)
+                # b"" — конец потока: пишущих нет, метки не было; b"10" — метка была, но exec не удался.
+                # None — конец ещё у кого-то открыт: сомнение
+                self.not_started = self.proc is not None and self._mark.read(2) in (b"", b"10")
+                self._mark.close()
         return self.reason
 
 
-def _hermes_settle(job_id: str, plan: dict, usage: dict | None, *, conf: dict, clean: bool, floor=None) -> dict:
+def _hermes_settle(job_id: str, plan: dict, usage: dict | None, *, conf: dict, clean: bool, floor=None,
+                   not_started: bool = False) -> dict:
     """Итог денег попытки: расход из state.db, без неё — вся бронь (spend_cap.final_cost). conf —
     настройка, с которой задание бронировали: правка roster посреди работы итог не занижает. Сбой
-    журнала итог задания не меняет: бронь остаётся открытой и дальше занимает потолок."""
+    журнала итог задания не меняет: бронь остаётся открытой и дальше занимает потолок.
+    not_started — Hermes не запускался (_marked_start), показаний расхода нет: бронь возвращается."""
+    not_started = not_started and usage is None and floor is None
     try:
-        actual = spend_cap.final_cost(plan["resolved_model_id"], usage, conf, clean=clean)
+        actual = Decimal("0") if not_started else spend_cap.final_cost(
+            plan["resolved_model_id"], usage, conf, clean=clean)
         record = spend_cap.settle(job_id, actual, floor=floor)
     except spend_cap.SpendError as exc:
         print(f"hw-run warning: журнал расхода не записан: {exc}", file=sys.stderr)
@@ -3493,7 +3554,40 @@ def _hermes_settle(job_id: str, plan: dict, usage: dict | None, *, conf: dict, c
     if record is None:
         return {"note": "брони не было"}
     return {"charged": record["usd"], "reserved": record["reserved"],
-            "source": "store" if actual is not None else "reservation"}
+            "source": "not_started" if not_started else "store" if actual is not None else "reservation"}
+
+
+def _hermes_close(job_id: str, plan: dict, guard, watch, *, clean: bool) -> tuple[dict | None, dict]:
+    """Последние показания остановленной попытки и итог её денег. Только после watch.finish()."""
+    usage, peak = guard.observe(), guard.peak
+    if guard.tampered or (usage is None and peak):
+        usage = None  # показания уменьшились или пропали: вся бронь, но не меньше виденного
+    return usage, _hermes_settle(job_id, plan, usage, conf=guard.conf, clean=clean, floor=peak and peak["usd"],
+                                 not_started=watch.not_started and not guard.tampered)
+
+
+def _hermes_abort(job_id: str, plan: dict, guard, watch) -> None:
+    """Попытка оборвалась до общего итога: остановить Hermes и закрыть бронь здесь же. Не запускался —
+    бронь возвращается; запускался — вся бронь, а если израсходовано больше, то по расходу. Итог уже
+    записан — брони нет, и ничего не меняется."""
+    if watch.proc is not None:
+        _kill_group(watch.proc, watch.pid_start)
+        with contextlib.suppress(Exception):
+            watch.proc.kill()
+            watch.proc.wait(timeout=10)
+    watch.finish()
+    if watch.proc is None:  # процесса не было — не было и расхода
+        if watch.reserved:
+            with contextlib.suppress(Exception):
+                spend_cap.release(job_id)
+        return
+    with contextlib.suppress(Exception):  # исходную ошибку не заслонять
+        usage, peak = guard.observe(), guard.peak
+        seen = [spend_cap.final_cost(plan["resolved_model_id"], usage, guard.conf, clean=False) if usage else None,
+                peak and peak["usd"]]
+        _hermes_settle(job_id, plan, None, conf=guard.conf, clean=False,
+                       floor=max((cost for cost in seen if cost is not None), default=None),
+                       not_started=watch.not_started and not guard.tampered)
 
 
 def hermes_key_reason(conf: dict | None = None) -> str | None:
@@ -3553,7 +3647,8 @@ def _hermes_stale_job(reserve: dict) -> Decimal | None:
     except (OSError, ValueError, TypeError):
         status = None
     if isinstance(status, dict):
-        if status.get("state") in ("starting", "running") and _runner_alive(status):
+        # cancelled: отмену пишет другой процесс, а живой раннер свою бронь ещё только закроет
+        if status.get("state") in ("starting", "running", "cancelled") and _runner_alive(status):
             return None
         pid = status.get("pid")
         if type(pid) is int and pid > 0 and (process_alive(pid, status.get("pid_start"), alive=pid_alive, ticks=start_ticks)
@@ -6355,6 +6450,7 @@ def _run_task_once(
     lock_start = slot_wait or task_mode == "implementation"
     prior_starts = [[attempt["agent"], attempt["started_at"]] for attempt in (prior_attempts or [])
                     if task_mode == "implementation" and attempt.get("started_at") is not None]
+    spend_watch = None
     try:
         # Пути с ожиданием слота (новый старт и повтор, сменивший аккаунт) держат общий
         # замок задач только на коротких секциях: долгая подготовка (bwrap_prefix, квитанция,
@@ -6623,7 +6719,7 @@ def _run_task_once(
                                                 "agent": agent_id, "school": school}, failed.get("selection"))
                         append_job_event(job, failed)
                         return failed
-                    spend_watch, reserved = None, False
+                    spend_watch = None
                     try:
                         if final_path is not None and not new_job:
                             # Retries reuse the job path; only the new child may supply its answer.
@@ -6646,30 +6742,32 @@ def _run_task_once(
                                     record["argv"][at] = argv[at]
                                     write_json(job / "command.json", record)
                                 spend_guard = _HermesSpendGuard(job, plan["resolved_model_id"], launch["hermes_limits"])
-                                spend_watch = _SpendWatch(spend_guard)
+                                with _defer_sigint():
+                                    spend_watch = _SpendWatch(spend_guard)
                             except (spend_cap.SpendError, RuntimeError) as exc:
                                 raise HermesRefused(f"надзор за расходом не запущен: {exc}") from None
-                            try:
-                                spend_cap.admission(plan["resolved_model_id"], job_id,
-                                                     conf=spend_guard.conf, stale=_hermes_stale_job)
-                                reserved = True
-                            except spend_cap.SpendError as exc:
-                                spend_watch.finish()
-                                raise HermesRefused(str(exc)) from None
-                        proc = subprocess.Popen(
-                            [*wrap, *(_bound_to_parent(argv) if exe == "hermes" else argv)], stdin=subprocess.PIPE if rpc else subprocess.DEVNULL, stdout=out, stderr=err,
-                            cwd=cwd, env=launch_environment, start_new_session=True,
-                        )
+                        # Ctrl+C ждёт записи о каждом действии — брони, потом процесса: иначе бронь или живой
+                        # Hermes остались бы без хозяина. Нажали во время брони — запуска уже нет.
                         if exe == "hermes":
-                            spend_watch.watch(proc)
+                            with _defer_sigint():
+                                try:
+                                    spend_cap.admission(plan["resolved_model_id"], job_id,
+                                                         conf=spend_guard.conf, stale=_hermes_stale_job)
+                                    spend_watch.reserved = True
+                                except spend_cap.SpendError as exc:
+                                    raise HermesRefused(str(exc)) from None  # надзор закроет _hermes_abort
+                        mark_fds = (spend_watch.mark_fd.fileno(),) if exe == "hermes" else ()
+                        with _defer_sigint() if exe == "hermes" else contextlib.nullcontext():
+                            proc = subprocess.Popen(
+                                [*wrap, *(_bound_to_parent(_marked_start(argv, *mark_fds)) if mark_fds else argv)],
+                                pass_fds=mark_fds, stdin=subprocess.PIPE if rpc else subprocess.DEVNULL, stdout=out, stderr=err,
+                                cwd=cwd, env=launch_environment, start_new_session=True,
+                            )
+                            if exe == "hermes":
+                                spend_watch.watch(proc)
                     except OSError as exc:
                         if spend_watch is not None:
-                            if spend_watch.proc is None and reserved:  # процесса не было — не было и расхода
-                                with contextlib.suppress(Exception):
-                                    spend_cap.release(job_id)
-                            elif spend_watch.proc is not None:
-                                _kill_group(spend_watch.proc, spend_watch.pid_start)
-                            spend_watch.finish()
+                            _hermes_abort(job_id, plan, spend_guard, spend_watch)
                         return _launch_failed(
                             job, job_id=job_id, agent_id=agent_id, effort=effort,
                             started=started, exc=exc, school=school, work_kind=work_kind,
@@ -6877,16 +6975,12 @@ def _run_task_once(
                 verdict = {**verdict, "reason": "key_rejected"}
             # Модель, сессия и деньги — из state.db попытки. На пределе ходов Hermes завершается с
             # кодом 0 и прощальным текстом: это незаконченная работа, а не успех.
-            usage = spend_guard.observe()
-            peak = spend_guard.peak
-            if spend_guard.tampered or (usage is None and peak):
-                usage = None  # показания уменьшились или пропали: вся бронь, но не меньше виденного
+            usage, spend = _hermes_close(job_id, plan, spend_guard, spend_watch,
+                                         clean=kill_reason is None and proc.returncode == 0)
             if verdict["status"] == "ok" and usage and usage["calls"] >= spend_guard.conf["limits"]["max_turns"]:
                 verdict = {**verdict, "status": "failed", "reason": "turn_limit"}
             verdict = {**verdict, "reported_model": usage and usage["model"], "session_id": usage and usage["session_id"],
-                       "hermes_spend": _hermes_settle(job_id, plan, usage, conf=spend_guard.conf,
-                                                      clean=kill_reason is None and proc.returncode == 0,
-                                                      floor=peak and peak["usd"])}
+                       "hermes_spend": spend}
         # REVIEW_LAST_MESSAGE: a reviewer sometimes writes its full answer twice
         # (job-20261211T000912-761fdf). A review keeps the last message only when every earlier
         # one is itself a full answer with the same head word and SHA
@@ -7166,6 +7260,9 @@ def _run_task_once(
             raise crash  # Ctrl-C and exit requests still stop the runner, after the agent is gone
         return result
     except BaseException:
+        if spend_watch is not None:  # до обычного итога не дошли: деньги закрываются здесь (issue #1139)
+            with _defer_sigint():
+                _hermes_abort(job_id, plan, spend_guard, spend_watch)
         # Отказ/сбой нового старта после создания каталога задания не оставляет его без
         # status.json (дефект 11.11); у опубликованного задания статус уже есть — ничего не делаем.
         _abandoned_new_job(job, sys.exc_info()[1], new_job=new_job, job_id=job_id,
@@ -8041,7 +8138,7 @@ def _launch_failed(
     kit_reason: str | None = None, auto_continues: int = 0, selection: dict | None = None,
 ) -> dict:
     # Бронь hermes здесь не возвращается: сбой мог случиться и после старта. Её вернул тот, кто видел,
-    # что процесс не создан; остальные спишет целиком следующий запуск (_hermes_stale_job).
+    # что процесс не создан; оборванные после Popen закрыл _hermes_abort, остальные спишет следующий запуск.
     elapsed = round(time.time() - started, 2)
     # Сообщение HwRunError уже печатает stdout отказа; квитанция задания хранит ту же причину,
     # прошедшую общую чистку секретов и обрезанную до последних 300 знаков. Для прочих

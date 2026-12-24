@@ -12,6 +12,8 @@ import json
 import os
 import random
 import re
+import select
+import signal
 import sqlite3
 import subprocess
 import threading
@@ -829,6 +831,16 @@ class TestRun:
         spend_cap.admission("gpt-6-luna", "job-next", conf=conf, stale=hw_run._hermes_stale_job)
         assert Decimal(journal()[1]["usd"]) == Decimal("1.7")
 
+    def test_cancelled_job_keeps_its_reserve_while_the_runner_lives(self, hermes_env):
+        """Отмену пишет другой процесс; раннер ещё закрывает бронь — соседний запуск её не списывает."""
+        job = hw_run.jobs_root() / "job-orphan"
+        job.mkdir(parents=True)
+        status = {"state": "cancelled", "runner_pid": os.getpid(), "runner_start": hw_run.start_ticks(os.getpid())}
+        (job / "status.json").write_text(json.dumps(status), encoding="utf-8")
+        assert hw_run._hermes_stale_job(ORPHAN) is None
+        (job / "status.json").write_text(json.dumps({**status, "runner_pid": 2 ** 22 + 1}), encoding="utf-8")
+        assert hw_run._hermes_stale_job(ORPHAN) == Decimal("0")
+
     def test_hermes_dies_with_its_supervisor(self, hermes_env, tmp_path):
         code = (f"import sys; sys.path.insert(0, {str(ROOT / 'tools/hw-run')!r}); import hw_run\n"
                 "import subprocess, sys, time; p = subprocess.Popen(hw_run._bound_to_parent(sys.argv[1:]), start_new_session=True);"
@@ -937,8 +949,13 @@ class TestRun:
 
     @pytest.mark.parametrize("started", [False, True])
     def test_reserve_returns_only_when_no_process_was_created(self, hermes_env, monkeypatch, started):
-        """Базы расхода нет в обоих случаях: решает, был ли процесс, а не файл."""
-        real = subprocess.Popen
+        """Базы расхода нет в обоих случаях: решает, запустился ли Hermes, а не файл. Срыв сразу
+        после Popen закрывает бронь на месте: открытую следующий запуск списал бы целиком."""
+        _write_fake(hermes_env, "hermes", "#!/bin/sh\nexec sleep 30\n", hermes_env)
+        real, watches = subprocess.Popen, []
+        real_init = hw_run._SpendWatch.__init__
+        monkeypatch.setattr(hw_run._SpendWatch, "__init__",
+                            lambda self, guard: (real_init(self, guard), watches.append(self))[0])
 
         def popen(argv, *args, **kwargs):
             if argv[0] == "setpriv" and not started:
@@ -946,6 +963,7 @@ class TestRun:
             return real(argv, *args, **kwargs)
 
         def broken(*_args, **_kwargs):
+            assert select.select([watches[-1]._mark], [], [], 20)[0]  # Hermes уже запускается
             raise OSError(28, "no space")
 
         monkeypatch.setattr(hw_run.subprocess, "Popen", popen)
@@ -953,8 +971,104 @@ class TestRun:
             monkeypatch.setattr(hw_run, "_record_launch", broken)
         with contextlib.suppress(Exception):
             run("hermes", timeout_s=30, start_timeout_s=5)
-        assert spend_cap.summary()["running"] == ("1.00" if started else "0.00")
-        assert [r["event"] for r in journal()] == (["reserve"] if started else ["reserve", "settle"])
+        state = spend_cap.summary()
+        assert (state["running"], state["spent"]) == ("0.00", "1.00" if started else "0.00")
+        assert [r["event"] for r in journal()] == ["reserve", "settle"]
+        assert watches[-1]._mark.closed and watches[-1].mark_fd.closed
+
+    def test_break_before_the_mark_returns_the_reserve(self, hermes_env, monkeypatch, tmp_path):
+        """Срыв, пока hw-secrets ещё получает ключ: Hermes не запускался — бронь вернулась."""
+        _write_fake(hermes_env, "hw-secrets", "#!/bin/sh\n[ \"$1\" = names ] && printf 'x\\tOPENAI_API_KEY\\n' && exit\n"
+                    "exec sleep 30\n", hermes_env)
+
+        def broken(*_args, **_kwargs):
+            raise OSError(28, "no space")
+        monkeypatch.setattr(hw_run, "_record_launch", broken)
+        with contextlib.suppress(Exception):
+            run("hermes", timeout_s=30, start_timeout_s=5)
+        state = spend_cap.summary()
+        assert ([r["event"] for r in journal()], state["running"], state["spent"]) == (["reserve", "settle"], "0.00", "0.00")
+
+    def test_break_after_a_small_expense_keeps_the_full_charge(self, hermes_env, monkeypatch, tmp_path):
+        """Hermes успел потратить немного, затем раннер сорвался: списывается не меньше брони."""
+        _mode(tmp_path, "sleep")
+
+        def broken(*_args, **_kwargs):
+            end = time.time() + 20
+            while time.time() < end and not any(
+                    hw_run._hermes_usage(job) for job in hw_run.jobs_root().glob("job-*")):
+                time.sleep(0.05)
+            raise OSError(28, "no space")
+        monkeypatch.setattr(hw_run, "_record_launch", broken)
+        with contextlib.suppress(Exception):
+            run("hermes", timeout_s=30, start_timeout_s=5)
+        assert hw_run._hermes_usage(next(hw_run.jobs_root().glob("job-*"))) is not None
+        assert ([r["event"] for r in journal()], spend_cap.summary()["spent"]) == (["reserve", "settle"], "1.00")
+
+    @pytest.mark.parametrize("moment", ["_board_event", "_supervise", "classify", "_hermes_settle"])
+    @pytest.mark.parametrize("started", [False, True])
+    def test_interrupt_at_any_moment_closes_the_reserve(self, hermes_env, monkeypatch, moment, started):
+        """Ctrl+C между публикацией running и итогом: бронь закрыта, канал метки тоже."""
+        if not started:
+            _write_fake(hermes_env, "hw-secrets", "#!/bin/sh\n[ \"$1\" = names ] && printf 'x\\tOPENAI_API_KEY\\n' && exit\n"
+                        "exit 4\n", hermes_env)
+        else:
+            _write_fake(hermes_env, "hermes", "#!/bin/sh\nexit 1\n", hermes_env)
+        watches, real, real_init = [], getattr(hw_run, moment), hw_run._SpendWatch.__init__
+        monkeypatch.setattr(hw_run._SpendWatch, "__init__",
+                            lambda self, guard: (real_init(self, guard), watches.append(self))[0])
+
+        def interrupted(*args, **kwargs):
+            if watches and watches[0].proc is not None and not getattr(watches[0], "hit", False):
+                watches[0].hit = True
+                watches[0].proc.wait(timeout=20)
+                raise KeyboardInterrupt
+            return real(*args, **kwargs)
+        monkeypatch.setattr(hw_run, moment, interrupted)
+        with contextlib.suppress(KeyboardInterrupt):
+            run("hermes", timeout_s=30, start_timeout_s=5)
+        state = spend_cap.summary()
+        assert watches[0].hit and watches[0]._mark.closed
+        assert ([r["event"] for r in journal()], state["running"]) == (["reserve", "settle"], "0.00")
+        assert state["spent"] == ("1.00" if started else "0.00")
+
+    @pytest.mark.parametrize("moment, spent", [("admission", "0.00"), ("start", "0.00"), ("Popen", None), ("set_blocking", "1.00")])
+    def test_a_real_ctrl_c_never_separates_an_action_from_its_record(self, hermes_env, tmp_path, monkeypatch, moment, spent):
+        """Настоящий SIGINT сразу после брони, запуска или первого чтения метки: бронь закрыта, Hermes остановлен."""
+        _mode(tmp_path, "sleep")
+        owner = {"admission": spend_cap, "start": threading.Thread, "Popen": subprocess, "set_blocking": os}[moment]
+        real, procs, popen = getattr(owner, moment), [], subprocess.Popen
+
+        def interrupted(*args, **kwargs):
+            done = real(*args, **kwargs)
+            if kwargs.get("pass_fds") or moment in ("admission", "set_blocking") or (
+                    moment == "start" and args[0].name == "hermes-spend"):
+                if moment == "Popen":
+                    procs.append(done)
+                monkeypatch.setattr(owner, moment, real)
+                signal.raise_signal(signal.SIGINT)
+            return done
+        monkeypatch.setattr(owner, moment, interrupted)
+        if moment == "admission":  # остановили до запуска — Hermes не запускается вовсе
+            monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: (
+                pytest.fail("запуск после Ctrl+C") if k.get("pass_fds") else popen(*a, **k)))
+        with pytest.raises(KeyboardInterrupt):
+            run("hermes", timeout_s=2, start_timeout_s=1)
+        assert not [t for t in threading.enumerate() if t.name == "hermes-spend"]
+        assert all(proc.poll() is not None for proc in procs)
+        state = spend_cap.summary()
+        events = [] if moment == "start" else ["reserve", "settle"]
+        assert ([r["event"] for r in journal()], state["running"]) == (events, "0.00")
+        # после Popen сигнал и метка наперегонки: списано всё или ничего, но не «открыто»
+        assert state["spent"] == spent or (spent is None and state["spent"] in ("0.00", "1.00"))
+
+    def test_the_start_mark_is_read_once(self, hermes_env, tmp_path):
+        watch = hw_run._SpendWatch(lambda: None)
+        os.write(watch.mark_fd.fileno(), b"1")
+        watch.watch(subprocess.Popen(["true"]))
+        watch.finish()
+        watch.finish()
+        assert watch.not_started is False
 
     def test_disk_error_before_the_reserve_returns_nothing(self, hermes_env, monkeypatch):
         """Бронь этой попытки не записана: чужая открытая бронь того же задания не обнуляется."""
@@ -1129,8 +1243,56 @@ class TestKeyRotation:
         fake.write_text(text[0] + "\nimport sys\nif sys.argv[1] == 'run':\n"
                         "    print('hw-secrets: login failed (HTTP 401)', file=sys.stderr)\n    sys.exit(4)\n" + text[1],
                         encoding="utf-8")
-        assert run("hermes", timeout_s=30, start_timeout_s=5)["reason"] == "key_unavailable"
+        result = run("hermes", timeout_s=30, start_timeout_s=5)
+        assert result["reason"] == "key_unavailable"
         assert self._folder() == "/hermes-worker"
+        # Метки старта нет: бронь вернулась, потолок месяца не занят (issue #1139)
+        assert (Decimal(result["hermes_spend"]["charged"]), result["hermes_spend"]["source"]) == (0, "not_started")
+        assert [record["event"] for record in journal()] == ["reserve", "settle"]
+        state = spend_cap.summary()
+        assert (state["spent"], state["running"]) == ("0.00", "0.00")
+
+    def test_hermes_pretending_it_never_started_is_charged(self, hermes_env):
+        """Исполнитель убрал базу и повторил слова hw-secrets: метка старта уже стоит — вся бронь."""
+        _write_fake(hermes_env, "hermes", "#!@python@\nimport sys\n"
+                    "print('hw-secrets: login failed (HTTP 401)', file=sys.stderr)\nsys.exit(4)\n", hermes_env)
+        result = run("hermes", timeout_s=30, start_timeout_s=5)
+        assert result["reason"] == "key_unavailable"
+        assert (Decimal(result["hermes_spend"]["charged"]), result["hermes_spend"]["source"]) == (1, "reservation")
+
+    def test_hermes_does_not_inherit_the_start_mark(self, hermes_env, tmp_path):
+        """Открытый у Hermes канал дал бы стереть метку: у него только обычные ввод и вывод."""
+        seen = tmp_path / "fds"
+        _write_fake(hermes_env, "hermes", "#!@python@\nimport os\n"
+                    f"open({str(seen)!r}, 'w').write(' '.join(os.readlink(f'/proc/self/fd/{{n}}')"
+                    " for n in os.listdir('/proc/self/fd') if os.path.exists(f'/proc/self/fd/{n}')))\n", hermes_env)
+        run("hermes", timeout_s=30, start_timeout_s=5)
+        assert seen.exists() and "pipe:" not in seen.read_text(encoding="utf-8")
+
+    @pytest.mark.parametrize("body, mode", [(None, 0), ("#!/bin/sh\n", 0o644), ("#!/нет/такого\n", 0o755)])
+    def test_hermes_that_cannot_be_executed_costs_nothing(self, hermes_env, body, mode):
+        """Программы нет, она не исполняется или нет её интерпретатора: exec не удался — расхода нет."""
+        fake = Path(hermes_env) / "hermes"
+        real = hw_run._marked_start
+
+        def spoiled(argv, fd):
+            fake.unlink()
+            if body is not None:
+                fake.write_text(body, encoding="utf-8")
+                fake.chmod(mode)
+            return real([str(fake) if word == "hermes" else word for word in argv], fd)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(hw_run, "_marked_start", spoiled)
+            result = run("hermes", timeout_s=30, start_timeout_s=5)
+        assert result["status"] == "failed"
+        assert (Decimal(result["hermes_spend"]["charged"]), result["hermes_spend"]["source"]) == (0, "not_started")
+
+    def test_unwritable_start_mark_stops_the_launch(self, tmp_path):
+        """Метка не записалась — программа не запускается: иначе «метки нет» врало бы."""
+        touched = tmp_path / "started"
+        argv = hw_run._marked_start(["env", "--", "touch", str(touched)], 77)
+        assert subprocess.run(argv, capture_output=True, timeout=30).returncode == 125
+        assert not touched.exists()
 
     @pytest.mark.parametrize("agent", ["hermes", "hermes-terra"])
     def test_subscription_limit_of_the_model_does_not_close_the_paid_api(self, hermes_env, agent):
