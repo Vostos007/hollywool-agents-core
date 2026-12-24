@@ -63,7 +63,7 @@ LAUNCH_POSITIONS = [
     pytest.param(f"( {AGENT} --help )", id="подоболочка"),
     pytest.param(f"echo x | xargs {AGENT}", id="через-xargs"),
     pytest.param(f"env FOO=1 {AGENT} --help", id="через-env"),
-    pytest.param(f"cd /tmp\n{AGENT} --help", id="вторая-строка-скрипта"),
+    pytest.param(f"cd /tmp\n{AGENT} run hi", id="вторая-строка-скрипта"),
     pytest.param(f"ALLOW_HEADLESS_AGENT=1 {AGENT}", id="обход-env-запрещён"),
 ]
 

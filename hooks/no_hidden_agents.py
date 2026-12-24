@@ -1186,6 +1186,8 @@ def _shell_c_payloads(words: list[str], pos: int) -> list[str]:
             out.append(words[idx + 1])
         elif words[idx].startswith("--split-string="):
             out.append(words[idx].split("=", 1)[1])
+        elif glued := re.fullmatch(r"-[iv0]*S(.+)", words[idx], re.S):  # `env -S"claude -p"`: ключ и текст слитно
+            out.append(glued.group(1))
     return out
 
 
@@ -2342,6 +2344,84 @@ _MESSAGE_COMMAND_RE = re.compile(
     r"\s*(?:git (?:commit|tag)|gh (?:pr|issue|release) (?:create|edit|comment|close|merge|review))\s")
 
 
+# Послабления ниже (#1140) действуют, только если больше нигде в команде имени агента нет: часть запусков
+# (`time -p codex …`, `$@codex`) обычная проверка не видит, и останавливало их лишь соседство со скрытым текстом
+_AGENT_NAME_RE = re.compile(r"(?<!\w)(?:%s)(?![\w./-])" % "|".join(
+    sorted(map(re.escape, AGENT_EXECUTABLES | _ORCA_EXECUTABLES | {"hermes"}))))
+_STDIN_MESSAGE_RE = re.compile(
+    r"""((?:[\w\s=./:,@%+&|;-]|'[^']*'|"(?:[^"`\\$]|\$\w)*")*) <<[ \t]*(['"])([\w-]+)\2\n""", re.ASCII)
+_STDIN_COMMAND_RE = re.compile(
+    r"\s*git(?: -C [\w./~-]+)? commit%s (?:-[aqsSn]*F ?|--file[ =])-%s\Z" % (
+        (r"(?: (?:-[aqsSn]+|--(?:all|quiet|signoff|no-verify|amend|no-edit|allow-empty)))*",) * 2))
+# до коммита — только cd и git: alias, source или PATH= подменили бы сам git, и тело ушло бы в оболочку
+_STDIN_BEFORE_RE = re.compile(r"\s*(?:(?:cd|git)\s.*)?", re.S)
+
+
+# после текста — только простые слова: в `$@codex` или `{codex,exec}` агента не видно (#1140), и послабление
+# для текста не должно пропустить команду, которую без него хук остановил бы
+_STDIN_AFTER_RE = re.compile(r"""(?:[\w\s=./:,@%+&|;>-]|'[^']*'|"(?:[^"`\\$]|\$\?)*")*""", re.ASCII)
+
+
+def _mask_stdin_message(command: str) -> str:
+    """То же для `git commit -F - <<'EOF'`: тело идёт в git на вход, bash его не выполняет."""
+    m = _STDIN_MESSAGE_RE.match(command)
+    if not m:
+        return command
+    *before, commit = re.split(r"[;&|\n]", re.sub(r"'[^']*'|\"[^\"]*\"", "x", m.group(1)))
+    if not _STDIN_COMMAND_RE.match(commit) or not all(_STDIN_BEFORE_RE.fullmatch(part) for part in before):
+        return command
+    body = re.match(r"(?:(?!%s\n|%s\Z).*\n)*" % (m.group(3), m.group(3)), command[m.end():]).group(0)
+    after = command[m.end() + len(body):]
+    if (not re.match(r"%s(?:\n|\Z)" % m.group(3), after) or not _STDIN_AFTER_RE.fullmatch(after)
+            or _AGENT_NAME_RE.search(m.group(1) + after)):
+        return command
+    return m.group(0) + re.sub(r"[^\n]", "_", body) + after
+
+
+# Справка, версия и статус входа агента не запускают (#1140). Разборщик команд тут не участвует: смотрим
+# только начало команды из простых слов и кавычек без подстановок — до первого иного знака границы видны сами.
+_PLAIN_PIECE_RE = re.compile(
+    r"""((?:[\w \t=./:,@%+~-]|\d?>&\d|>|'[^']*'|"[^"`\\$]*")*)((?:[;|\n]|&(?!>))\s*(?:(?:[;|]|&(?!>))\s*)*|\Z|)""", re.ASCII)
+_AGENT_INFO_RE = re.compile(
+    r"(?:CODEX_HOME=[\w./-]+ )?(?:timeout \d+ )?(?:[\w.~-]*/[\w./-]*)?"
+    r"(?:(?:%s) --(?:version|help)|claude -[hv]|codex (?:-[hV]|login status))(?: (?:2>&1|2?> ?/dev/null))*[ \t]*"
+    % "|".join(sorted(map(re.escape, AGENT_EXECUTABLES))), re.ASCII)
+_INFO_READER_RE = re.compile(r"(?:head|tail|grep|wc)(?:\s|\Z)")
+# alias, source или PATH= меняют, что запустится под этим именем
+_RENAME_RE = re.compile(r"\b(?:alias|expand_aliases|source|hash|eval|enable|function|PATH=|BASH_ENV)|(?:^|[\s;&|])\.\s")
+
+
+def _mask_agent_info(command: str) -> str:
+    """Заменить на `true` простые команды, которые целиком — справка, версия или статус входа агента.
+
+    Остальное судит обычная проверка. На входе конвейера справка не проходит, её вывод читают только
+    head, tail, grep и wc: в другой программе текст справки мог бы стать командами."""
+    pieces, pos = [], len(command) - len(command.lstrip(" \t\n"))
+    lead = command[:pos]
+    while True:
+        m = _PLAIN_PIECE_RE.match(command, pos)
+        ended = bool(m.group(2)) or m.end() == len(command)
+        if ended:
+            pieces.append([m.group(1), m.group(2)])
+        if not ended or m.end() == len(command):
+            break
+        pos = m.end()
+    rest = command[pos if not ended else len(command):]
+    if _RENAME_RE.search(command):
+        return command
+    joints = ["", *(sep.strip() for _, sep in pieces)]
+    for n, piece in enumerate(pieces):
+        if joints[n] not in ("", ";", "&", "&&", "||") or not _AGENT_INFO_RE.fullmatch(piece[0]):
+            continue
+        last = n
+        while joints[last + 1] == "|" and last + 1 < len(pieces) and _INFO_READER_RE.match(pieces[last + 1][0]):
+            last += 1
+        if joints[last + 1] in ("", ";", "&", "&&", "||"):
+            piece[0] = "true "
+    masked = lead + "".join(text + sep for text, sep in pieces) + rest
+    return command if _AGENT_NAME_RE.search(masked) else masked
+
+
 def _mask_message_bodies(command: str) -> str:
     """Скрыть кавычки и скобки в тексте сообщения `git commit -m "$(cat <<'EOF' … EOF\n)"`.
 
@@ -2385,6 +2465,8 @@ def main() -> None:
             deny(MALFORMED_FIX, payload)
         allow(payload)
 
+    # команда списком сейчас склеится в текст: где кончаются её слова, будет не видно, послабления не для неё
+    typed = normalize(payload).command is not None
     normalized = normalize(list_commands_to_text(payload))
     if normalized.command is None:
         if normalized.malformed:
@@ -2397,8 +2479,10 @@ def main() -> None:
         deny(POLICY_FIX, payload)
 
     try:
-        forbidden = spawns_external_agent(normalized.command)
-        if forbidden and (masked := _mask_message_bodies(normalized.command)) != normalized.command:
+        command = _mask_agent_info(normalized.command) if typed else normalized.command
+        forbidden = spawns_external_agent(command)
+        masked = _mask_message_bodies(command)
+        if forbidden and (masked := _mask_stdin_message(masked) if typed else masked) != command:
             forbidden = spawns_external_agent(masked)
     except (RecursionError, MemoryError):
         forbidden = True  # падение сторожа пропустило бы команду

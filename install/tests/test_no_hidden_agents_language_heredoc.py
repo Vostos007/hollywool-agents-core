@@ -48,6 +48,20 @@ PASSED = [
             "git tag v1 -m", "gh issue create --title t --body", "gh release create v1 --notes")},
         "пустая-строка-перед-ограничителем": "git commit -m \"$(cat <<'EOF'\n1) codex\n\nCo: x\n\nEOF\n)\"",
         "pr-с-пунктами": "cd x && gh pr create --title 'a b' --body \"$(cat <<'EOF'\n1) codex\n2) \"b\nEOF\n)\" --draft",
+        "сообщение-со-входа": "git add -A && git commit -q -F - <<'EOF'\nfix: a\n1) codex's \"b\nEOF\ngit push",
+        "команда-в-тексте-со-входа": "git commit -F - <<'EOF'\nfix docs\n\ncodex exec hi\nEOF",
+        "пробел-перед-ограничителем": "git commit -F - << 'EOF'\ncodex exec hi\nEOF",
+        "дефис-в-ограничителе": "git commit -F - <<'COMMIT-MSG'\ncodex exec hi\nCOMMIT-MSG",
+        "file-через-равно": "git commit --file=- <<'EOF'\ncodex exec hi\nEOF",
+        "git-C": "git -C . commit -F - <<'EOF'\nfix docs\n\ncodex exec hi\nEOF",
+        "ключ-после-файла": "git commit -F - --amend <<'EOF'\ncodex exec hi\nEOF",
+        "код-ответа-после": "git commit -F - <<'EOF'\ncodex exec hi\nEOF\necho \"rc=$?\"",
+        "F-слитно": "git commit -aF- <<'EOF'\ncodex exec hi\nEOF",
+        "подчёркивание-в-ограничителе": "cd /x; git commit --amend -F - <<'COMMIT_MSG'\n1) codex\nCOMMIT_MSG",
+        **{f"справка-{c}": c for c in (
+            "agy --version", "claude --help 2>&1 | head -5", "timeout 20 codex login status 2>&1 | head -1",
+            "/usr/bin/codex --version", "codex -h", "codex -V", "claude -v", "claude -h", "cd /x && codex --version; ls $X",
+            "codex --version &&\nagy --help | grep 'a|b' | wc -l", "CODEX_HOME=/x codex login status 2>/dev/null")},
         "два-сообщения": "git add -A; git commit -m \"$(cat <<'A'\n1) codex\nA\n)\" -m \"$(cat <<\"B\"\n2) b\nB\n)\"",
     }.items()),
 ]
@@ -106,6 +120,38 @@ DENIED = [
         "сообщение-в-комментарии": "# git commit -m \"$(cat <<'EOF'\ncodex exec hi\n: 1)\nEOF\n)\"",
         "сообщение-в-чужом-heredoc": "cat <<Z\ngit commit -m \"$(cat <<'EOF'\nZ\ncodex exec hi\n: 1)\nEOF\n)\"",
         "ограничитель-со-скобкой": "git commit -m \"$(cat <<'EOF'\n1 a\nEOF)\"; codex exec hi; echo \"\nEOF\n)\"",
+        **{f"не-справка-{c}": c for c in (
+            "codex --version x", "claude -p --version", "claude --help hi", "claude login status", "codex login",
+            "codex login status x", "claude --help\t\r", "echo hi | claude --version", "echo '-p hi' | xargs claude --version",
+            "claude --version $X", "claude {--version,-p}", "codex $(echo exec) --version",
+            "env -S 'claude --help' -p hi", "env --split-string='claude --version' -p hi", "bash -c 'claude --help'",
+            "codex login status <(echo ok)", "codex --help <(cat prompt.txt)", "codex --help >(cat)",
+            "codex --help <\\\n(cat prompt.txt)", "claude --version; codex exec hi",
+            "env -S\"claude -p\" codex --help", "env -S\"claude -p\"", "env -vS'claude -p'", "codex --version &> f hi", "codex --version; $@codex exec hi", "codex --version && time -p codex exec hi",
+            "codex --version && echo hi | xargs -n 1 codex exec", "claude -v; time -p /usr/bin/codex exec hi",
+            *(f"claude -v; time -p {name} agent launch x" for name in ("orca", "orca-dev", "orca-ide")), "claude -v; time -p hermes chat -q hi", "shopt -s expand_aliases\nalias codex='codex exec --'\ncodex --help",
+            "source /tmp/x; codex --help", ". /tmp/x\ncodex --help", "PATH=/tmp/x:/bin; codex --help", "codex --version; ${X:-codex} exec hi", "/{usr/bin,bin}/codex --version", "echo `claude --version \\#123`",
+            "echo hi |\n claude --version", "codex --help | bash", "codex --help | head -9 | bash", "codex --help | head -$n | bash",
+            "codex --help |& bash", "codex --version \\\n exec", "codex --version#x", "\"codex --version; codex exec hi", "claude --version && claude -p hi")},
+        **{f"подменённый-git-{c.split()[0]}": c + "\ngit commit -F - <<'EOF'\ncodex exec hi\nEOF" for c in (
+            "alias git=bash", "shopt -s expand_aliases; alias git='bash -s'", "PATH=/tmp/x:/bin", "source /tmp/x",
+            ". /tmp/x", "hash -p /bin/bash git", "function git")},
+        "редактор-читает-вход": "git commit -e -F - <<'EOF'\ncodex exec hi\nEOF",
+        "агент-после-сообщения-со-входа": "git commit -F - <<'EOF'\n1) a\nEOF\ncodex exec hi",
+        "живое-тело-со-входа": "git commit -F - <<EOF\n1) $(codex exec hi)\nEOF",
+        "тело-со-входа-в-bash": "bash -s - <<'EOF'\n: 1)\ncodex exec hi\nEOF",
+        "справка-и-слова-echo": "echo 'claude --help' -p hi | bash",
+        "статус-и-слова-echo": "echo 'codex login status' --json | bash",
+        "справка-в-heredoc-bash": "bash <<'EOF'\nclaude --help\nEOF",
+        "статус-в-heredoc-bash-s": "bash -s <<'EOF'\ncodex login status\nEOF",
+        "справка-в-heredoc-через-cat": "cat <<'EOF' | bash\nclaude --help\nEOF",
+        "справка-из-printf": "printf '%s\\n' 'claude --help' '-p hi' | bash",
+        **{f"подстановка-после-текста-{n}": f"git commit -F - <<'EOF'\n1) x\n`claude --help\nEOF\n{c} exec hi" for n, c in enumerate(
+            ("$@codex", "time -p codex", "xargs -n 1 codex", "${X:-codex}", "{codex,-p}", "c?dex", "\"$X\""))},
+        "чужой-короткий-ключ": "agy -v",
+        "короткий-ключ-и-слово": "claude -v hi",
+        "агент-после-дефиса": "git commit -F - <<'COMMIT-MSG'\nx\nCOMMIT-MSG\ncodex exec hi",
+        "второй-heredoc-в-bash": "git commit -F - <<'EOF' | bash\n1)\ncodex exec hi\nEOF",
         "сообщение-псевдоним-git": "git config alias.x \"$(cat <<'EOF'\n!codex exec 1)\nEOF\n)\"",
     }.items()),
 ]
@@ -119,3 +165,12 @@ def test_passed(command: str) -> None:
 @pytest.mark.parametrize("command", DENIED)
 def test_denied(command: str) -> None:
     assert rc(command) == 2
+
+
+@pytest.mark.parametrize("cmd, expected", [
+    (["bash", "-c", "cd /tmp && codex", "--help"], 2), (["bash", "-c", "echo ready; codex login", "status"], 2),
+    (["git", "status"], 0)], ids=str)
+def test_a_command_given_as_a_list_gets_no_relief(cmd, expected):
+    """`bash -c 'codex' --help` запускает codex без ключей: после склейки списка этого не видно."""
+    payload = json.dumps({"tool_name": "exec_command", "tool_input": {"cmd": cmd}})
+    assert subprocess.run([sys.executable, str(HOOK)], input=payload, capture_output=True, text=True).returncode == expected
