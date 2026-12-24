@@ -95,12 +95,12 @@ def _private_primary_group(info: os.stat_result) -> bool:
 def _compile_release(release: Path) -> None:
     """Байткод всех .py релиза заранее, при umask 022 (issue 918): любой вход в
     релиз — плагины AGY/Claude, роли Codex, дочерние процессы — при любом umask
-    находит валидный .pyc и не создаёт group-writable __pycache__."""
-    env = {key: value for key, value in os.environ.items()
-           if key not in ("PYTHONPATH", "PYTHONHOME", "PYTHONPYCACHEPREFIX")}
-    # cwd=/: `-m` не должен искать подменный compileall.py рядом с запуском.
-    result = subprocess.run([sys.executable, "-m", "compileall", "-q", str(release)],
-                            cwd="/", env=env, capture_output=True, text=True,
+    находит валидный .pyc и не создаёт group-writable __pycache__.
+
+    Один .py, который не компилируется, останавливает обновление целиком: прежний выпуск остаётся."""
+    # -I: ни PYTHON*-переменные, ни compileall.py из текущей папки не подменят компиляцию и место .pyc
+    result = subprocess.run([sys.executable, "-I", "-m", "compileall", "-q", str(release)],
+                            capture_output=True, text=True,
                             preexec_fn=lambda: os.umask(0o022))
     if result.returncode:
         raise StepFail(failure_log("compileall", result))

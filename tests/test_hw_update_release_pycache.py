@@ -14,6 +14,7 @@ from __future__ import annotations
 import importlib.machinery
 import importlib.util
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -82,7 +83,7 @@ def _assert_no_group_writable(root: Path) -> None:
 
 def test_release_is_fully_compiled_with_safe_modes(release):
     for py in sorted(release.rglob("*.py")):
-        pyc = Path(importlib.util.cache_from_source(py))
+        pyc = py.parent / "__pycache__" / f"{py.stem}.{sys.implementation.cache_tag}.pyc"
         assert pyc.is_file(), f"нет байткода ({sys.implementation.cache_tag}) для {py}"
     _assert_no_group_writable(release)
 
@@ -100,8 +101,38 @@ def test_import_under_umask_002_writes_nothing(release, tmp_path):
     _assert_no_group_writable(release)
 
 
-def test_hw_update_main_disables_bytecode_before_syspath():
-    src = HW_UPDATE.read_text(encoding="utf-8")
-    main_src = src.split("def main(", 1)[1].split("\ndef ", 1)[0]
-    assert "sys.dont_write_bytecode = True" in main_src
-    assert main_src.index("sys.dont_write_bytecode = True") < main_src.index("sys.path.insert")
+def test_the_environment_does_not_change_what_compiles(tmp_path, monkeypatch):
+    """Подменный compileall.py в текущей папке или PYTHONPATH и чужое место .pyc не действуют."""
+    tree, trap = tmp_path / "tree", tmp_path / "trap"
+    tree.mkdir()
+    trap.mkdir()
+    (tree / "app.py").write_text("X = 1\n")
+    (trap / "compileall.py").write_text("")
+    monkeypatch.chdir(trap)
+    monkeypatch.setenv("PYTHONPATH", str(trap))
+    monkeypatch.setenv("PYTHONPYCACHEPREFIX", str(tmp_path / "elsewhere"))
+    _load_hw_update()._compile_release(tree)
+    assert (tree / "__pycache__" / f"app.{sys.implementation.cache_tag}.pyc").is_file()
+
+
+def test_a_file_that_does_not_compile_stops_the_update(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    module = _load_hw_update()
+    monkeypatch.setattr(module, "failure_log", lambda step, result: f"{step}: {result.stdout}")
+    (tmp_path / "bad.py").write_text("def broken(:\n")
+    with pytest.raises(module.StepFail, match="compileall.*bad.py"):
+        module._compile_release(tmp_path)
+
+
+def test_hw_update_main_writes_no_bytecode(tmp_path):
+    """Настоящий запуск из копии чекаута: orchestration импортирован, __pycache__ не появился."""
+    (tmp_path / "bin").mkdir()
+    shutil.copy2(HW_UPDATE, tmp_path / "bin" / "hw-update")
+    shutil.copytree(REPO_ROOT / "orchestration", tmp_path / "orchestration",
+                    ignore=shutil.ignore_patterns("__pycache__", "tests"))
+    env = {key: value for key, value in os.environ.items() if not key.startswith("PYTHON")}
+    done = subprocess.run([sys.executable, str(tmp_path / "bin" / "hw-update"), "--dry-run"],
+                          env={**env, "HOME": str(tmp_path), "AGENTS_HOME": str(tmp_path / "live")},
+                          capture_output=True, text=True, timeout=60)
+    assert "запущено из" in done.stdout and "нет orchestration" not in done.stdout, done.stdout + done.stderr
+    assert not list(tmp_path.rglob("__pycache__"))
