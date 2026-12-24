@@ -2336,6 +2336,34 @@ def spawns_external_agent(command: str, *, depth: int = 0) -> bool:
     return False
 
 
+_MESSAGE_OPEN_RE = re.compile(
+    r"""((?:[\w\s=./:,@%+&|;-]|'[^']*'|"(?:[^"`\\$]|\$\w)*")*)"\$\(cat <<(['"])([A-Za-z0-9]+)\2\n""")
+_MESSAGE_COMMAND_RE = re.compile(
+    r"\s*(?:git (?:commit|tag)|gh (?:pr|issue|release) (?:create|edit|comment|close|merge|review))\s")
+
+
+def _mask_message_bodies(command: str) -> str:
+    """Скрыть кавычки и скобки в тексте сообщения `git commit -m "$(cat <<'EOF' … EOF\n)"`.
+
+    Для bash тело такого heredoc — данные, а разборщик ниже считает в нём скобки, и пункт
+    `1)` рвёт подстановку. Узко намеренно: только git/gh с текстом, до heredoc — одни
+    простые слова и целые кавычки (без `#`, `<`, `\\`, скобок). Всё прочее не меняется,
+    и строение команды тоже: заменяются знаки внутри тела, один к одному."""
+    out = flat = ""
+    rest = command
+    while m := _MESSAGE_OPEN_RE.match(rest):
+        flat += re.sub(r"'[^']*'|\"[^\"]*\"", "x", m.group(1))
+        # строка `EOF)` внутри `$(` для bash тоже конец тела: любая строка с началом-ограничителем рвёт текст
+        body = re.match(r"(?:(?![ \t]*%s).*\n)*" % m.group(3), rest[m.end():]).group(0)
+        tail = re.match(r"%s\n\s*\)\"" % m.group(3), rest[m.end() + len(body):])
+        if not tail or not _MESSAGE_COMMAND_RE.match(re.split(r"[;&|\n]", flat)[-1]):
+            break
+        out += m.group(0) + re.sub(r"[()`'\"\\]", "_", body) + tail.group(0)
+        flat += "x"
+        rest = rest[m.end() + len(body) + tail.end():]
+    return out + rest
+
+
 def main() -> None:
     from tool_payload import _tool_name, normalize
 
@@ -2370,6 +2398,8 @@ def main() -> None:
 
     try:
         forbidden = spawns_external_agent(normalized.command)
+        if forbidden and (masked := _mask_message_bodies(normalized.command)) != normalized.command:
+            forbidden = spawns_external_agent(masked)
     except (RecursionError, MemoryError):
         forbidden = True  # падение сторожа пропустило бы команду
     if forbidden:

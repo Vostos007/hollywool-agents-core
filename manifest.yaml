@@ -147,7 +147,7 @@ hooks:
     kind: own
     source: hollywool-agents
     version: "8"
-    sha256: "423711cbe9ed5390b2cda5facf3c0a4e63ee2b0ab97efa0626ff8753e0e63da9"
+    sha256: "4055d69287b9ab5c85bdc5deaed679836fe218c892c8fd375ff687c7922f0229"
     output: json
 
   - name: subagent-code-cap

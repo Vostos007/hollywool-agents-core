@@ -42,6 +42,14 @@ PASSED = [
     pytest.param(heredoc(EDIT) + "\ngit diff --stat", id="команда-после"),
     pytest.param("grep -o 'href=\"[^\"]*' a | sed 's/href=\"//;s/\"$//'", id="sed-после-grep"),
     pytest.param("echo \"$(echo \"$(echo \"$(echo \"$(echo x)\")\")\")\"", id="глубокая-вложенность"),
+    *(pytest.param(s, id=n) for n, s in {
+        "коммит-с-пунктом": "git commit -m \"$(cat <<'EOF'\nfix: step 1) codex's review\nEOF\n)\"",
+        **{f"сообщение-{c.replace(' ', '-')}": c + " \"$(cat <<'EOF'\n1) codex\nEOF\n)\"" for c in (
+            "git tag v1 -m", "gh issue create --title t --body", "gh release create v1 --notes")},
+        "пустая-строка-перед-ограничителем": "git commit -m \"$(cat <<'EOF'\n1) codex\n\nCo: x\n\nEOF\n)\"",
+        "pr-с-пунктами": "cd x && gh pr create --title 'a b' --body \"$(cat <<'EOF'\n1) codex\n2) \"b\nEOF\n)\" --draft",
+        "два-сообщения": "git add -A; git commit -m \"$(cat <<'A'\n1) codex\nA\n)\" -m \"$(cat <<\"B\"\n2) b\nB\n)\"",
+    }.items()),
 ]
 
 DENIED = [
@@ -89,6 +97,17 @@ DENIED = [
     pytest.param("cl\\\naude -p 'x", id="не-разобрано-перенос"),
     pytest.param("$'\\x63laude' -p 'x", id="не-разобрано-кодами"),
     pytest.param("echo \"$(echo \"$(echo \"$(echo \"$(claude -p x)\")\")\")\"", id="глубоко-агент"),
+    *(pytest.param(s, id=n) for n, s in {
+        "сообщение-потом-агент": "git commit -m \"$(cat <<'EOF'\n1) a\nEOF\n)\"; codex exec hi",
+        "агент-до-сообщения": "codex exec hi; git commit -m \"$(cat <<'EOF'\n1) a\nEOF\n)\"",
+        "агент-в-подстановке-сообщения": "git commit -m \"$(cat <<'EOF'\n1) a\nEOF\ncodex exec hi)\"",
+        "живое-тело-сообщения": "git commit -m \"$(cat <<EOF\n1) $(codex exec hi)\nEOF\n)\"",
+        "тело-идёт-в-bash": "bash -c \"$(cat <<'EOF'\n: 1) || codex exec hi\nEOF\n)\"",
+        "сообщение-в-комментарии": "# git commit -m \"$(cat <<'EOF'\ncodex exec hi\n: 1)\nEOF\n)\"",
+        "сообщение-в-чужом-heredoc": "cat <<Z\ngit commit -m \"$(cat <<'EOF'\nZ\ncodex exec hi\n: 1)\nEOF\n)\"",
+        "ограничитель-со-скобкой": "git commit -m \"$(cat <<'EOF'\n1 a\nEOF)\"; codex exec hi; echo \"\nEOF\n)\"",
+        "сообщение-псевдоним-git": "git config alias.x \"$(cat <<'EOF'\n!codex exec 1)\nEOF\n)\"",
+    }.items()),
 ]
 
 
