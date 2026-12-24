@@ -528,6 +528,40 @@ def test_review_file_is_read_only_through_a_plain_file(registry):
     assert mr.discovered_path() == path
 
 
+def test_snapshot_keeps_one_reading_of_every_file(registry):
+    """Все ответы внутри блока — по одному чтению реестра, обзора и журнала."""
+    path = review({"opencode2": ["acme/wig-6", "acme/wig-7"]}, [("opencode2", "acme/wig-7", "ok")])
+    promotion_file([precord(mr.PROMOTE, "acme/wig-7")])
+    block = {"family": "wig", "cli": "opencode2"}
+
+    def answers():
+        return mr._load(), mr._read_data(), mr.family_block(dict(block)), mr.discovered(), mr.promotions_view(), mr.read_promotions()
+    before = answers()
+    with mr.snapshot():
+        assert answers() == before
+        registry.write_text("models: {}\nfamilies: {}\n", encoding="utf-8")
+        path.unlink()
+        mr.promotions_path().unlink()
+        assert answers() == before
+    assert mr._load() == {} and mr.discovered()[0] is None and mr.promotions_view() == {}
+
+
+def test_rejected_review_is_read_once(registry, monkeypatch):
+    """Причина отказа — про тот же файл, что не прошёл проверку, а не про прочитанный следом."""
+    path = review({"opencode2": ["acme/wig-6"]})
+    path.write_text("{}", encoding="utf-8")
+    reads, real = [], mr._read_json
+
+    def read(*args):
+        reads.append(1)
+        value = real(*args)
+        path.write_text('{"version": 1}', encoding="utf-8")
+        return value
+    monkeypatch.setattr(mr, "_read_json", read)
+    with mr.snapshot():
+        assert mr.discovered() == mr.discovered() == (None, "неверный формат") and len(reads) == 1
+
+
 def test_discovered_path_env_then_state_home(monkeypatch, tmp_path):
     monkeypatch.setenv("HW_RUN_MODELS_DISCOVERED", str(tmp_path / "x.json"))
     assert mr.discovered_path() == tmp_path / "x.json"

@@ -60,6 +60,68 @@ def test_find_status_runtimes(reg):
     assert mr.runtimes("test-live-a") == ["pi"] and mr.runtimes("probe-model-x") == []
 
 
+def test_snapshot_reads_the_registry_once_and_only_inside_the_block(reg, monkeypatch):
+    parsed, real = [], mr._parse
+    monkeypatch.setattr(mr, "_parse", lambda text: parsed.append(1) or real(text))
+    name = next(iter(mr._load()))
+    text, changed = reg.read_text(encoding="utf-8"), name + "-new"
+    parsed.clear()
+    with mr.snapshot():
+        mr.find(name)["runtimes"].append("чужое")
+        mr._load()[name]["runtimes"].append("чужое")
+        mr._read_data().clear()
+        reg.write_text(text.replace(name, changed), encoding="utf-8")
+        assert "чужое" not in mr.runtimes(name) and mr.find(changed) is None and len(parsed) == 1
+    assert mr.find(name) is None and mr.find(changed) and len(parsed) == 3
+
+
+def test_snapshot_ends_with_an_error_and_does_not_keep_one(reg):
+    text = reg.read_text(encoding="utf-8")
+    with pytest.raises(RuntimeError), mr.snapshot():
+        reg.unlink()
+        for broken in (None, "models: [\n"):
+            if broken is not None:
+                reg.write_text(broken, encoding="utf-8")
+            with pytest.raises(mr.RegistryError):
+                mr.find("test-live-a")
+        reg.write_text(text, encoding="utf-8")
+        assert mr.find("test-live-a")
+        raise RuntimeError
+    reg.unlink()
+    with pytest.raises(mr.RegistryError):
+        mr.find("test-live-a")
+
+
+def test_snapshot_reads_the_registry_file_once_even_when_its_models_are_wrong(reg, monkeypatch):
+    """Верный YAML с неверными моделями: данные и отказ — по одному чтению, обзор при этом не трогается."""
+    text = reg.read_text(encoding="utf-8")
+    reg.write_text("models: {a: 1}\n", encoding="utf-8")
+    reads, real = [], type(reg).read_text
+    monkeypatch.setattr(type(reg), "read_text", lambda self, *a, **k: reads.append(self) or real(self, *a, **k))
+    monkeypatch.setattr(mr, "discovered", lambda *a: pytest.fail("исходным данным обзор не нужен"))
+    with mr.snapshot():
+        assert mr._read_data() == {"models": {"a": 1}} == mr._read_data()
+        reg.write_text(text, encoding="utf-8")
+        with pytest.raises(mr.RegistryError):
+            mr.find("test-live-a")
+        assert reads == [reg]
+
+
+def test_snapshot_is_over_for_a_task_that_outlives_the_block(reg):
+    import asyncio
+
+    async def ask():
+        return mr.find("test-live-a")
+
+    async def main():
+        with mr.snapshot():
+            assert mr.find("test-live-a")
+            task = asyncio.create_task(ask())
+        reg.write_text("models: {}\n", encoding="utf-8")
+        return await task
+    assert asyncio.run(main()) is None
+
+
 def test_unknown_model_is_refused_with_the_add_command(reg):
     with pytest.raises(mr.ModelRefused) as info:
         mr.check("probe-model-x", "pi")

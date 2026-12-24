@@ -436,7 +436,7 @@ orchestration:
     kind: own
     source: hollywool-agents
     version: "5"
-    sha256: "e617c109a4af5465227ae65f2d28714cba80d00e9c58e1158249c0ee4a7fec32"
+    sha256: "66b91d1d9bc0256a1994628119d2ffd9c20e1e71d97ca218a663d7c06afe28a4"
 
   - name: hw-run-scores
     path: tools/hw-run/hw_scores.py
@@ -664,7 +664,7 @@ tools:
     kind: own
     source: hollywool-agents
     version: "3"
-    sha256: "ba69eb6c059cd07e582f0edad65d13da409a5d87ee4fea0ce71868d11d8b4077"
+    sha256: "72e2af8f2edb266ecd7b21a2fb8848f9e4b8530e8810b8afcdb3e4c1593b890d"
 
   - name: gh-ledger-launcher
     path: bin/gh-ledger

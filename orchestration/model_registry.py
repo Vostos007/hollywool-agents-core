@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import contextvars
 import copy
 import fcntl
 import json
@@ -189,6 +190,37 @@ def registry_path() -> Path:
     return Path(env) if env else Path(__file__).resolve().parents[1] / "models.yaml"
 
 
+_SNAPSHOT: contextvars.ContextVar = contextvars.ContextVar("model_registry_snapshot", default=None)
+
+
+@contextlib.contextmanager
+def snapshot():
+    """Внутри блока реестр, обзор и журнал подъёмов читаются по одному разу, при первом вопросе; вне
+    блока — каждый раз заново. Для показа: `hw-run models` спрашивает реестр больше тысячи раз. Запуски, пробы и запись — без снимка."""
+    held: dict = {}
+    token = _SNAPSHOT.set(held)
+    try:
+        yield
+    finally:
+        _SNAPSHOT.reset(token)
+        held["closed"] = True  # задача asyncio, созданная в блоке, унаследовала снимок и живёт дольше
+
+
+def _open_snapshot() -> dict | None:
+    held = _SNAPSHOT.get()
+    return None if held is None or "closed" in held else held
+
+
+def _held(name, read):
+    """Прочитанное read() — внутри snapshot() одно на блок. Исключение не запоминается; «не читается» у обзора и журнала — ответ, а не исключение."""
+    held = _open_snapshot()
+    if held is None:
+        return read()
+    if name not in held:
+        held[name] = read()
+    return held[name]
+
+
 def _parse(text: str) -> dict:
     try:
         data = _safe_load(text)
@@ -218,8 +250,26 @@ def _parse(text: str) -> dict:
 
 
 def _read_data() -> dict:
+    return copy.deepcopy(_held("data", _parse_data))
+
+
+def _registry_text() -> str:
+    """Текст реестра. Внутри snapshot() первый же верный YAML держится до конца блока: и исходные
+    данные, и модели строятся по нему."""
+    held = _open_snapshot()
+    if held is not None and "text" in held:
+        return held["text"]
+    text = registry_path().read_text(encoding="utf-8")
+    if held is not None:
+        with contextlib.suppress(yaml.YAMLError):  # неверный YAML не запоминается, об ошибке скажет вызывающий
+            _safe_load(text)
+            held["text"] = text
+    return text
+
+
+def _parse_data() -> dict:
     try:
-        data = _safe_load(registry_path().read_text(encoding="utf-8"))
+        data = _safe_load(_registry_text())
     except (OSError, yaml.YAMLError) as exc:
         raise RegistryError("family registry is unreadable") from exc
     if not isinstance(data, dict):
@@ -422,25 +472,23 @@ def validate_review(payload, *, now: float | None = None) -> Discovered:
     return Discovered(payload)
 
 
-def _review_reject_note(path) -> str:
+def _review_reject_note(payload) -> str:
     """Почему обзор не годится: старый формат v1 (его пробы не были изолированными — успешные
-    v1-пробы не подключают) или неверный формат. Перечитка только ради текста причины."""
-    try:
-        payload = _read_json(path, DISCOVERED_MAX_BYTES)
-    except (OSError, ValueError, OverflowError, RecursionError):
-        return "неверный формат"
+    v1-пробы не подключают) или неверный формат."""
     return "старый формат (v1)" if isinstance(payload, dict) and payload.get("version") == 1 else "неверный формат"
 
 
 def _load_review(path, now: float) -> tuple[Discovered | None, str | None]:
+    payload = None
     try:
-        return validate_review(_read_json(path, DISCOVERED_MAX_BYTES), now=now), None
+        payload = _read_json(path, DISCOVERED_MAX_BYTES)
+        return validate_review(payload, now=now), None
     except FileNotFoundError:
         return None, "нет файла"
     except OSError:
         return None, "не читается"
     except (ValueError, OverflowError, RecursionError):
-        return None, _review_reject_note(path)
+        return None, _review_reject_note(payload)
 
 
 def reset_discovered() -> None:
@@ -453,6 +501,13 @@ def discovered(now: float | None = None) -> tuple[Discovered | None, str]:
     """(обзор, почему его нет): None и причина — обзора нет, он не читается, неверен или старше
     семи суток. Кэш по файлу: подмена файла (другой inode, размер или время) даёт новый разбор."""
     now = time.time() if now is None else now
+    review, note = _held("review", lambda: _cached_review(now))
+    if review is not None and not -300 <= now - review.checked_at_epoch <= DISCOVERED_MAX_AGE_S:
+        return None, "старше 7 суток"
+    return review, note
+
+
+def _cached_review(now: float) -> tuple[Discovered | None, str | None]:
     path = discovered_path()
     try:
         info = os.stat(path)
@@ -463,10 +518,7 @@ def discovered(now: float | None = None) -> tuple[Discovered | None, str]:
     if _REVIEW_CACHE.get("key") != key:
         _REVIEW_CACHE.clear()
         _REVIEW_CACHE.update(key=key, value=_load_review(path, now))
-    review, note = _REVIEW_CACHE["value"]
-    if review is not None and not -300 <= now - review.checked_at_epoch <= DISCOVERED_MAX_AGE_S:
-        return None, "старше 7 суток"
-    return review, note
+    return _REVIEW_CACHE["value"]
 
 
 def read_discovered(path, *, now: float | None = None, max_age_s: int | None = DISCOVERED_MAX_AGE_S):
@@ -544,6 +596,8 @@ def read_promotions(path=None) -> list[dict]:
     битые строки — их нет. Лимит числа записей не у читателя, а у свёртки (возврат ревью 3:
     с ним под лимитом байт терялась самая старая запись — откат). Только чтение."""
     target = Path(path) if path is not None else promotions_path()
+    if _open_snapshot() is not None:
+        return _parse_promotion_rows(_promotions_state(target)[2] or "")
     try:
         raw = _read_regular(target, PROMOTIONS_MAX_BYTES).decode("utf-8")
     except (OSError, ValueError, UnicodeDecodeError):
@@ -562,8 +616,12 @@ def read_promotions_full(path) -> list[dict]:
     return _parse_promotion_rows(raw)
 
 
-def _promotions_state(target: Path) -> tuple[dict, bool]:
-    """(view, журнал нечитаем) с кэшем по штампу файла, как у обзора. Нечитаем: файл есть, а
+def _promotions_state(target: Path) -> tuple[dict, bool, str | None]:
+    return _held(("promotions", str(target)), lambda: _cached_promotions(target))
+
+
+def _cached_promotions(target: Path) -> tuple[dict, bool, str | None]:
+    """(view, журнал нечитаем, прочитанный текст) с кэшем по штампу файла, как у обзора. Нечитаем: файл есть, а
     доверять ему нельзя — не разбирается (велик, симлинк, не UTF-8), обрезан (последняя строка
     без завершающего перевода строки — запись дописана не вся) или валидных записей нет при
     непустом файле. Нечитаемому журналу не верят: view пуст, подъём закрыт (fail closed,
@@ -591,8 +649,8 @@ def _promotions_state(target: Path) -> tuple[dict, bool]:
             if not broken:
                 for row in rows:  # последняя запись про версию побеждает; лимит числа — у свёртки
                     view.setdefault((row["family"], row["runtime"], row.get("provider")), {})[row["to"]] = row
-        _PROMOTIONS_CACHE.update(key=key, value=view, broken=broken)
-    return _PROMOTIONS_CACHE["value"], _PROMOTIONS_CACHE["broken"]
+        _PROMOTIONS_CACHE.update(key=key, value=view, broken=broken, raw=raw)
+    return _PROMOTIONS_CACHE["value"], _PROMOTIONS_CACHE["broken"], _PROMOTIONS_CACHE["raw"]
 
 
 def promotions_view(path=None) -> dict:
@@ -1239,9 +1297,18 @@ def recipe_ids(cli: str, key, spec) -> list[str]:
 
 
 def _load() -> dict:
+    return copy.deepcopy(_shared())
+
+
+def _shared() -> dict:
+    """Разбор без копии — не менять: внутри snapshot() он общий."""
+    return _held("models", _read_models)
+
+
+def _read_models() -> dict:
     path = registry_path()
     try:
-        text = path.read_text(encoding="utf-8")
+        text = _registry_text()
         models = _parse(text)
         data = _safe_load(text)
         explicit = (data.get("models") or {}) if isinstance(data, dict) else {}
@@ -1358,7 +1425,7 @@ def vendor_of_model(model_id, index: dict | None = None) -> frozenset[str]:
 
 
 def find(model_id: str) -> dict | None:
-    return _load().get(model_id)
+    return copy.deepcopy(_shared().get(model_id))
 
 
 def status(model_id: str) -> tuple[str, str | None]:

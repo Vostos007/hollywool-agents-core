@@ -9509,8 +9509,9 @@ def _run_command(args: argparse.Namespace, *, check_interrupt=None) -> int:
                         log += models_discovered.probe(args.agent)
                 except (OSError, ValueError, RecursionError) as exc:  # имя типа: путь и значения не повторяются
                     raise HwRunError(f"обзор моделей не записан ({type(exc).__name__})") from exc
-            rows = available_models(args.agent, all_models=args.all)
-            discovery, discovery_lines = _models_discovery(args.agent, log)
+            with model_registry().snapshot():  # после --refresh и --probe: они реестр меняют
+                rows = available_models(args.agent, all_models=args.all)
+                discovery, discovery_lines = _models_discovery(args.agent, log)
             if args.json:
                 out = {"models": rows, "discovery": discovery}
             else:
