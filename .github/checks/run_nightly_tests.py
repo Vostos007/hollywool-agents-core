@@ -29,6 +29,14 @@ def in_night_window(now: datetime | None = None) -> bool:
     return dt.hour >= 23 or dt.hour < 7
 
 
+def window_enforced() -> bool:
+    """Решение владельца 24.12.2026: окно [23:00, 07:00) действует только на своём сервере.
+    На облачном раннере GitHub (HW_RUNNER_KIND ровно 'github-hosted') полный набор разрешён
+    в любое время; пустое и любое иное значение (self-hosted, похожие написания) окно не снимает.
+    HW_NIGHTLY_FORCE_OWNER не меняется: отдельное разрешение владельца в обход окна."""
+    return os.environ.get("HW_RUNNER_KIND") != "github-hosted"
+
+
 # One shard may need to wait for its peer when other projects hold two
 # slots. Keep both budgets inside the job timeout and the Paris window.
 WAIT_SECONDS = 120 * 60
@@ -94,7 +102,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"шард {args.shard}: тестовых файлов нет")
         return 0
 
-    if not in_night_window() and os.environ.get("HW_NIGHTLY_FORCE_OWNER") != "1":
+    if window_enforced() and not in_night_window() and os.environ.get("HW_NIGHTLY_FORCE_OWNER") != "1":
         now_s = datetime.now(PARIS_TZ).strftime("%H:%M")
         print(f"Остановлено перед стартом pytest: {now_s} Europe/Paris вне ночного окна [23:00, 07:00)", file=sys.stderr)
         return 1
@@ -110,7 +118,8 @@ def main(argv: list[str] | None = None) -> int:
         "from datetime import datetime, timedelta; "
         "from zoneinfo import ZoneInfo; "
         "h = datetime.now(ZoneInfo('Europe/Paris')).hour; "
-        "ok = (h >= 23 or h < 7 or os.environ.get('HW_NIGHTLY_FORCE_OWNER') == '1'); "
+        "ok = (h >= 23 or h < 7 or os.environ.get('HW_NIGHTLY_FORCE_OWNER') == '1' "
+        "or os.environ.get('HW_RUNNER_KIND') == 'github-hosted'); "
         "sys.stderr.write('Остановлено после ожидания слота: вне ночного окна Europe/Paris\\n') if not ok else None; "
         "sys.exit(1) if not ok else None; "
         "import runpy; "
@@ -118,7 +127,7 @@ def main(argv: list[str] | None = None) -> int:
         "sys.exit(run(sys.argv[5:], *sys.argv[2:5]))"
     )
     wait = WAIT_SECONDS
-    if os.environ.get("HW_NIGHTLY_FORCE_OWNER") != "1":
+    if os.environ.get("HW_NIGHTLY_FORCE_OWNER") != "1" and window_enforced():
         wait = min(wait, remaining_seconds() - RUN_SECONDS - 300)
         if wait <= 0:
             print("Insufficient night window for a full shard and cleanup", file=sys.stderr)
@@ -176,7 +185,7 @@ def main(argv: list[str] | None = None) -> int:
             print("::error::No recent progress. Keeping the timeout visible instead of retrying a possible hang.")
             break
         remaining = int(deadline - time.monotonic()) - 60
-        if os.environ.get("HW_NIGHTLY_FORCE_OWNER") != "1":
+        if os.environ.get("HW_NIGHTLY_FORCE_OWNER") != "1" and window_enforced():
             remaining = min(remaining, remaining_seconds() - 300)
         if attempt == 2 or remaining < 600:
             break

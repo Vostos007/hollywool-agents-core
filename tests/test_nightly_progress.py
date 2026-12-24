@@ -157,6 +157,8 @@ def driver(monkeypatch, tmp_path):
     module = load("run_nightly_tests")
     monkeypatch.setenv("PYTHONPATH", ".")
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary"))
+    monkeypatch.delenv("HW_NIGHTLY_FORCE_OWNER", raising=False)
+    monkeypatch.delenv("HW_RUNNER_KIND", raising=False)
     dispatch(monkeypatch)
     monkeypatch.setattr(module, "shard_files", lambda spec: ["test_example.py"])
     monkeypatch.setattr(module, "in_night_window", lambda: True)
@@ -195,6 +197,39 @@ def test_actual_command_resumes_once_after_execution_limit(tmp_path, monkeypatch
     assert len(calls) == 2
     assert "Execution timed out" in (tmp_path / "summary").read_text()
     assert (tmp_path / "visits").read_text().split() == list("1223")
+
+
+@pytest.mark.parametrize("kind, hour, allowed", [
+    ("github-hosted", 14, True),    # облако: день не отказ
+    (None, 1, True),                # свой сервер: ночь — как прежде
+    (None, 14, False),              # свой сервер: день — отказ
+    ("GitHub-Hosted", 14, False),   # похожее значение окно не снимает
+    ("github-hosted ", 14, False),  # похоже, но с пробелом — окно в силе
+])
+def test_child_window_after_the_slot_wait_follows_runner_kind(tmp_path, monkeypatch, kind, hour, allowed):
+    """Ребёнок решает окно после ожидания слота тем же правилом: ровно 'github-hosted' снимает отказ."""
+    module = driver(monkeypatch, tmp_path)
+    if kind is not None:
+        monkeypatch.setenv("HW_RUNNER_KIND", kind)
+    (tmp_path / "test_example.py").write_text(SAMPLE)
+    (tmp_path / "once").touch()
+    seen = []
+
+    def permit(kind_, cmd, **kw):
+        cmd = [s.replace("h = datetime.now(ZoneInfo('Europe/Paris')).hour", f"h = {hour}") for s in cmd]
+        child = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
+        seen.append((child.returncode, child.stderr))
+        kw["stats"].update(clean=True, run_s=1)
+        return child.returncode, False
+
+    monkeypatch.setattr(module.hw_permit, "run_result", permit)
+    rc = module.main(["--shard", "1/2", "--progress-dir", "progress"])
+    if allowed:
+        assert rc == 0 and seen[0][0] == 0, seen[0]
+        assert (tmp_path / "visits").read_text().split() == list("123")
+    else:
+        assert rc == 1 and seen[0][0] == 1, seen[0]
+        assert "Остановлено после ожидания слота" in seen[0][1]
 
 
 @pytest.mark.parametrize(
