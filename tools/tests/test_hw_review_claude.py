@@ -499,6 +499,27 @@ class TestStreamWitnesses:
         assert hw_review._stream_facts_problem(info, dict(info), info["answer"]) is None
         assert "denied_calls" in hw_review._stream_facts_problem(info, {**info, "denied_calls": True}, info["answer"])
 
+    @pytest.mark.parametrize("name", ["Read", "Grep", "Glob"])
+    @pytest.mark.parametrize("count", [1, 2])
+    def test_every_denied_read_only_call_is_counted(self, world, name, count):
+        items = deny_read(events())
+        exchange = [next(e for e in items if e.get("type") == "assistant" and tool_use_items([e])),
+                    next(e for e in items if e.get("subtype") == "permission_denied"), tool_results(items)[0]]
+        end = max(items.index(e) for e in exchange) + 1
+        listed = result_of(items)["permission_denials"]
+        if count == 2:
+            again = json.loads(json.dumps(exchange).replace("synthetic_0001", "synthetic_0002"))
+            for event in again:
+                event["uuid"] = str(uuid.uuid4())
+                for key in {"timestamp", "written_at"} & event.keys():
+                    event[key] = exchange[2]["timestamp"]
+            items[end:end] = again
+            listed.append({**listed[0], "tool_use_id": "toolu_synthetic_0002"})
+            exchange = again
+        tool_use_items(exchange)[0]["name"] = exchange[1]["tool_name"] = listed[-1]["tool_name"] = name
+        reasons, info = self.checked(world, items=items)
+        assert reasons == [] and info["denied_calls"] == count
+
     @pytest.mark.parametrize("event", [
         {"tool_name": "Bash"}, {"tool_name": MISSING}, {"tool_use_id": "toolu_other"}, {"tool_use_id": MISSING},
         {"tool_use_id": ["x"]}, {"agent_id": "a1"}, {"tool_name": "Grep"}, {"parent_tool_use_id": "other"},
