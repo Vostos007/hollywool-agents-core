@@ -1985,7 +1985,7 @@ class WorkDispatcher:
             # the item is skipped before the issue probe and the claim;
             # no attempt is spent and no terminal decision is taken.
             return None
-        issue = self._issue_state(item)
+        issue = self._issue_state(item, launch=sayd.case_settings(self._routes)["enabled"])
         if self._store.work_runs_stopped():
             # Review 1: the same re-read after the issue probe — the cancel
             # decision waits for an open valve; the claim below refuses
@@ -1993,6 +1993,9 @@ class WorkDispatcher:
             return None
         if issue == "closed":
             self._cancel(item, "issue-closed")
+            return True
+        if issue == "taken":
+            self._store.refuse_work_item(item["id"], reason="taken", now=self._now())
             return True
         if issue == "error":
             self._store.note_work_reason(item["id"], ISSUE_FRESH_REASON, now=self._now())
@@ -2634,7 +2637,7 @@ class WorkDispatcher:
             return THREAD_ACTIVE_REASON
         return None
 
-    def _issue_state(self, item: dict) -> str:
+    def _issue_state(self, item: dict, *, launch: bool = False) -> str:
         """'open' | 'closed' | 'error' — the GitHub freshness probe of the issue.
 
         The exact fixed argv (gh issue view <n> -R <repo> --json state) runs
@@ -2642,12 +2645,14 @@ class WorkDispatcher:
         non-zero exit, a timeout or an unparseable answer is 'error' — the
         caller defers, never publishes blindly. Review 4: only the EXACT
         words count — 'OPEN' is open, 'CLOSED' is closed, and anything else
-        (empty, lowercase, unknown) is 'error'.
+        (empty, lowercase, unknown) is 'error'. Before a launch (with
+        `[cases]` on) an assigned open issue is 'taken': a person holds
+        it, the worker stays out.
         """
         if self._gh is None:
             return "error"
         result = self._gh.run(["issue", "view", str(item["issue"]), "-R", item["repo"],
-                               "--json", "state"])
+                               "--json", "state,assignees" if launch else "state"])
         if result.get("timeout") or result.get("exit") != 0:
             return "error"
         raw = result.get("stdout") or b""
@@ -2658,7 +2663,7 @@ class WorkDispatcher:
         if not isinstance(data, dict) or not isinstance(data.get("state"), str):
             return "error"
         if data["state"] == "OPEN":
-            return "open"
+            return "taken" if launch and data.get("assignees") else "open"
         if data["state"] == "CLOSED":
             return "closed"
         return "error"

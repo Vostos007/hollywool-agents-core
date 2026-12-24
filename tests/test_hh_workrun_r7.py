@@ -39,8 +39,9 @@ class _Box:
 def test_worker_owned_output_does_not_stall_queue(tmp_path, monkeypatch, cleanup_ok):
     fake_worker_user(monkeypatch)
     st = admitted_two(tmp_path)
+    github = FakeGh()  # one GitHub: every issue has its own number
     for turn, ts in (("T1", "10.0"), ("T2", "11.0")):
-        assert ticket_for(st, FakeGh(), turn, ts)["ok"]
+        assert ticket_for(st, github, turn, ts)["ok"]
     git, runner = make_real_git(tmp_path)
     handoff = Path(git.handoff_path(REPO, 1))
     locked = handoff / "out" / "1" / "locked"

@@ -53,9 +53,16 @@ class SlackPostRejected(SlackError):
     """The request did not reach Slack or Slack explicitly refused to post it."""
 
 
+# Documented refusals of chat.postMessage. internal_error, fatal_error, service_unavailable and
+# request_timeout are not here: after them the message may exist.
 _POST_REJECTIONS = frozenset({
     "channel_not_found", "not_in_channel", "is_archived", "thread_not_found",
     "invalid_auth", "missing_scope", "no_text", "msg_too_long", "ratelimited",
+    "restricted_action", "restricted_action_non_threadable_channel", "restricted_action_read_only_channel",
+    "restricted_action_thread_locked", "restricted_action_thread_only_channel",
+    "access_denied", "account_inactive", "no_permission", "not_allowed_token_type", "not_authed",
+    "team_access_not_granted", "token_expired", "token_revoked",
+    "invalid_arguments", "invalid_blocks", "invalid_blocks_format", "messages_tab_disabled", "msg_blocks_too_long",
 })
 
 
@@ -147,10 +154,17 @@ class Slack:
             log_exc(logger, "chat.postMessage", exc)
             raise SlackError() from None
 
-    def post(self, channel: str, text: str, thread_ts: str | None = None, **style) -> str:
-        """Post into a thread when thread_ts is given, otherwise top-level (e.g. owner DM)."""
+    def post(self, channel: str, text: str, thread_ts: str | None = None, *, block_id: str | None = None,
+             **style) -> str:
+        """Post into a thread when thread_ts is given, otherwise top-level (e.g. owner DM).
+
+        block_id: an invisible identity of this message, for has_block() later.
+        """
         try:
             kwargs = {"channel": channel, "text": guard_outgoing(text), **self._style(style)}
+            if block_id is not None:
+                kwargs["blocks"] = [{"type": "section", "block_id": block_id,
+                                     "text": {"type": "mrkdwn", "text": kwargs["text"]}}]
         except Exception as exc:  # noqa: BLE001 - the post has not been attempted
             log_exc(logger, "chat.postMessage preparation", exc)
             raise SlackPostRejected() from None
@@ -230,6 +244,21 @@ class Slack:
         except Exception as exc:  # noqa: BLE001 - Slack client may raise anything
             log_exc(logger, "conversations.replies", exc)
             raise SlackError(code=_api_error_code(exc)) from None
+
+    def has_block(self, channel: str, thread_ts: str, block_id: str) -> bool:
+        """Did this bot's message with that block_id reach the thread? A partial read raises."""
+        cursor, seen = None, set()
+        while True:
+            messages, cursor = self.replies(channel, thread_ts, limit=100, cursor=cursor)
+            if any(message.get("user") == self.bot_user and any(
+                    isinstance(block, dict) and block.get("block_id") == block_id
+                    for block in message.get("blocks") or []) for message in messages):
+                return True
+            if cursor is None:
+                return False
+            if cursor in seen:
+                raise SlackError()
+            seen.add(cursor)
 
     def thread_has_ticket_notice(self, channel: str, thread_ts: str, marker: str, mention: str) -> bool:
         """Find a code-built notice from this bot. A partial read is not absence."""

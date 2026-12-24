@@ -61,6 +61,13 @@ from tools.hh.slack_ops import SlackError
 VALID_VERDICT = b'{"outcome": "no-change", "reason": "data-issue"}'
 
 
+@pytest.fixture(params=[True, False])
+def asked(monkeypatch, request):
+    """What the probe before a launch asks for: with `[cases]` the assignees too."""
+    monkeypatch.setitem(WORK_ROUTES, "cases", {"enabled": request.param})
+    return "state,assignees" if request.param else "state"
+
+
 def routes_with(quiet_s):
     """WORK_ROUTES with the quiet window replaced (None = the 1800 default)."""
     work = {key: value for key, value in WORK_ROUTES["work"].items() if key != "quiet_s"}
@@ -457,7 +464,7 @@ def test_quiet_window_slack_error_fails_closed(tmp_path, monkeypatch):
 
 # --- freshness: the GitHub issue state ----------------------------------------
 
-def test_issue_closed_before_launch_cancels_without_claim(tmp_path, monkeypatch):
+def test_issue_closed_before_launch_cancels_without_claim(tmp_path, monkeypatch, asked):
     fake_worker_user(monkeypatch)
     st = admitted_store(tmp_path)
     assert create(st, FakeGh())["ok"] is True
@@ -469,7 +476,7 @@ def test_issue_closed_before_launch_cancels_without_claim(tmp_path, monkeypatch)
     assert dispatcher.run_once() is True
     row = st.work_item(INTAKE, "10.0")
     assert (row["state"], row["reason"], row["attempts"]) == ("cancelled", "issue-closed", 0)
-    assert gh.issue_view_calls == [["issue", "view", "101", "-R", REPO, "--json", "state"]]
+    assert gh.issue_view_calls == [["issue", "view", "101", "-R", REPO, "--json", asked]]
     assert launcher.calls == []  # no launch, no attempt spent
     assert git.calls == []       # not even the hand-off was prepared
     assert gh.create_pr_calls == []
@@ -553,7 +560,27 @@ def test_publish_defers_on_any_non_exact_issue_state(tmp_path, monkeypatch, stat
     assert (final["state"], final["reason"]) == ("failed", "issue-fresh")
 
 
-def test_pre_claim_non_exact_issue_state_leaves_the_item_waiting(tmp_path, monkeypatch):
+@pytest.mark.parametrize("cases_on", [True, False])
+def test_issue_assigned_to_a_person_is_left_to_them(tmp_path, monkeypatch, cases_on):
+    fake_worker_user(monkeypatch)
+    st = admitted_store(tmp_path)
+    assert create(st, FakeGh())["ok"] is True
+    launcher = FakeLauncher()
+    gh = FakeWorkGh(prs=[])
+    plain = gh.run
+    gh.run = lambda argv: ({"exit": 0, "stdout": b'{"state": "OPEN", "assignees": [{"login": "someone"}]}',
+                            "stderr": b"", "timeout": False} if argv[:2] == ["issue", "view"] else plain(argv))
+    dispatcher, _, _ = make_dispatcher(tmp_path, st=st, launcher=launcher, gh=gh,
+                                       routes={**WORK_ROUTES, "cases": {"enabled": cases_on}})
+    dispatcher.run_once()
+    row = st.work_item(INTAKE, "10.0")
+    assert (row["reason"] == "taken") is cases_on
+    assert (launcher.calls == []) is cases_on
+    if cases_on:
+        assert (row["state"], row["attempts"]) == ("refused", 0)
+
+
+def test_pre_claim_non_exact_issue_state_leaves_the_item_waiting(tmp_path, monkeypatch, asked):
     # review 4 on the pre-claim gate: a non-exact state word behaves exactly
     # like a gh error — the item waits with `issue-fresh`, no attempt, no
     # launch.
@@ -566,7 +593,7 @@ def test_pre_claim_non_exact_issue_state_leaves_the_item_waiting(tmp_path, monke
     assert dispatcher.run_once() is True
     row = st.work_item(INTAKE, "10.0")
     assert (row["state"], row["attempts"], row["reason"]) == ("queued", 0, "issue-fresh")
-    assert gh.issue_view_calls == [["issue", "view", "101", "-R", REPO, "--json", "state"]]
+    assert gh.issue_view_calls == [["issue", "view", "101", "-R", REPO, "--json", asked]]
     assert launcher.calls == []
 
 

@@ -1159,6 +1159,7 @@ def main() -> int:
         # escalation that must not reach the owner. Same gh runner, same repo
         # family as hh-ticket; gh failure keeps the record in the fallback file.
         from tools.hh import inbox as inbox_mod
+        from tools.hh.safelog import log_exc
 
         inbox = inbox_mod.Inbox(state_dir=state_dir, gh=gh, audit=audit_writer)
         # Resolve unfinished tickets before the socket starts serving.
@@ -1337,6 +1338,12 @@ def main() -> int:
 
         signal.signal(signal.SIGTERM, stop_on_sigterm)
         idle = threading.Event()
+        case_loop = None
+        if sayd.case_settings(routes)["enabled"]:
+            from tools.hh import cases
+
+            case_loop = cases.CaseLoop(store=store, gh=gh, routes=routes, poster=slack, audit=audit_writer,
+                                       inbox=inbox)
         while not idle.wait(TICKET_RETRY_S):  # run until the unit stops us
             # Round 9, review finding 1: a dead hh-say accept thread must end
             # the process non-zero - Restart=always / OnFailure and the
@@ -1346,6 +1353,11 @@ def main() -> int:
                 return 6
             sayd.reconcile_tickets(store, gh, routes, audit=audit_writer, poster=slack)
             sayd.retry_ops_owner_alerts(store, slack, audit=audit_writer, inbox=inbox)
+            try:
+                if case_loop is not None:
+                    case_loop.tick()
+            except Exception as exc:  # noqa: BLE001 - the next pass retries
+                log_exc(logger, "case loop", exc)
             inbox.drain()  # fallback-file records: standalone units' notices too
         return 0
     finally:

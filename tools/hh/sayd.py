@@ -50,6 +50,7 @@ import subprocess
 import threading
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 from tools.hh import adjust, context, dayread, inbox as inbox_mod, ops_registry, opsrun, reply, roles, route, ticket_registry
@@ -131,6 +132,14 @@ _CASE_CONTACT_RE = re.compile(rf"(?iu)({_CASE_CONTACT_LABEL})\s*[:=]\s*[^\r\n]*"
 _OWNER_MENTION_TAIL = r"(?:\|[^>\r\n]+)?>"
 CASE_LIMIT = 1500
 SITE_DIGEST_ACK = "Записал, передал в работу."
+# Said instead of SITE_DIGEST_ACK when no issue exists yet: only what is true.
+SITE_PENDING_ACK = "Записал. Задачу завести пока не удалось, повторю сам и напишу сюда."
+SITE_QUEUED_ACK = "Записал и передал координатору."
+# An issue comment starting with this is the answer for staff (tools/hh/cases.py).
+REPLY_PREFIX = "hh-reply:"
+# Site rows older than this are backlog: a person takes them, no worker turn.
+CASES_ENABLED_MARK = "cases:enabled-at"
+CASE_REPLY_LIMIT = reply.REPLY_LIMIT - 200
 
 
 def _owner_id_for_staff_posts(routes: dict | None) -> str:
@@ -749,7 +758,13 @@ def _site_checkout(store, turn_id: str, spec: dict, audit=None) -> dict:
 TICKET_LABEL = "staff-feedback"
 TICKET_NOTICE_MAX_ATTEMPTS = 3
 TICKET_ADOPTION_MAX_ATTEMPTS = 3
+# Re-create after 3, 6 and 9 clean misses, then about once a day (one pass a minute).
+TICKET_FAST_RECREATE_MISSES = 9
+TICKET_SLOW_RECREATE_MISSES = 1440
+# GitHub may still be filing an issue whose answer was lost: searches closer than this are one.
+TICKET_SEARCH_SPACING_S = 50.0
 GH_TIMEOUT_S = 40.0
+RECONCILE_BUDGET_S = 60.0
 
 
 class GhRunner:
@@ -819,7 +834,28 @@ def _issue_page(gh, endpoint: str, page: int, size: int) -> list | None:
     return items if isinstance(items, list) and len(items) <= size else None
 
 
-def _page_matches(items: list, marker: str) -> list[int] | None:
+def _ticket_title(row: dict) -> str:
+    return f"{TICKET_LABEL}: {row['cls']} {row['channel']}/{row['thread_ts']}"
+
+
+def _ticket_body(row: dict, *, cases: bool) -> str:
+    """The bot knows its own issue by this very text: after a change here a ticket whose create
+    is still unconfirmed gets a second issue."""
+    channel, thread_ts = row["channel"], row["thread_ts"]
+    lines = [f"Репозиторий: {row['repo']}", f"Класс: {row['cls']}"]
+    link = message_link(channel, thread_ts)
+    if link:
+        lines.append(f"Ссылка: {link}")
+    if cases:
+        lines.append("Взять: назначить себя исполнителем. Готово и проверено: комментарий "
+                     f"`{REPLY_PREFIX} текст сотруднику`, потом закрыть задачу, бот сам ответит в треде.")
+    return "\n".join([*lines, ticket_marker(channel, thread_ts)])
+
+
+def _page_matches(items: list, row: dict) -> list[int] | None:
+    """Issues whose title and description are, to the letter, what the code writes for this thread.
+    Anything else is a person's text, and whose complaint it is about is not guessed."""
+    title, bodies = _ticket_title(row), {_ticket_body(row, cases=on) for on in (True, False)}
     numbers = []
     for item in items:
         if not isinstance(item, dict):
@@ -831,32 +867,40 @@ def _page_matches(items: list, marker: str) -> list[int] | None:
             return None
         if body is not None and not isinstance(body, str):
             return None
-        if body and marker in body.splitlines():
+        if item.get("title") == title and body in bodies:
             numbers.append(number)
     return numbers
 
 
-def _marker_issues(gh, repo: str, marker: str) -> list[int] | None:
-    """Look for exact matches on labeled issues; None means a read failed."""
-    endpoint = f"repos/{repo}/issues?labels={TICKET_LABEL}&state=all&sort=created&direction=asc"
+def _own_issues(gh, row: dict) -> set[int] | None:
+    """Look for exact matches; None means a read failed.
+
+    By time and not by label: a person may take the label off, and an issue filed
+    after the claim was certainly updated after it."""
+    since = datetime.fromtimestamp(max(row["claimed_at"] - 3600.0, 0.0), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    endpoint = f"repos/{row['repo']}/issues?since={since}&state=all&sort=created&direction=asc"
     page, size = 1, 100
     numbers: set[int] = set()
+    deadline = time.monotonic() + RECONCILE_BUDGET_S
     while True:
+        if time.monotonic() > deadline:
+            return None  # not read to the end: proves nothing, the caller tries again later
         items = _issue_page(gh, endpoint, page, size)
         if items is None:
             return None
-        matches = _page_matches(items, marker)
+        matches = _page_matches(items, row)
         if matches is None:
             return None
         numbers.update(matches)
         if len(items) < size:
-            return sorted(numbers)
+            return numbers
         page += 1
 
 
 _TICKET_FAILURES = {
     "ambiguous-marker": ("ambiguous", "Найдено несколько задач для этого треда. "
                          "Проверьте их на GitHub. Новую задачу я не создавал."),
+    # Only without `[cases]`: with it the ticket is created again.
     "uncertain-not-found": ("failed", "Не удалось проверить, создалась ли задача. "
                             "Проверьте её на GitHub. Повторно задачу я не создавал."),
 }
@@ -917,18 +961,12 @@ def retry_ticket_notices(store, poster, routes, audit=None) -> None:
             log_exc(logger, "ticket notice retry", exc)
 
 
-def _create_ticket(store, gh, row, marker, audit, routes) -> dict:
+def _create_ticket(store, gh, row, audit, routes, *, again=False) -> dict:
     channel, thread_ts, repo, cls = (row[key] for key in ("channel", "thread_ts", "repo", "cls"))
-    title = f"{TICKET_LABEL}: {cls} {channel}/{thread_ts}"
-    body_lines = [f"Репозиторий: {repo}", f"Класс: {cls}"]
-    link = message_link(channel, thread_ts)
-    if link:
-        body_lines.append(f"Ссылка: {link}")
-    body_lines.append(marker)
-    if not store.ticket_creating(channel, thread_ts, now=time.time()):
+    if not store.ticket_creating(channel, thread_ts, now=time.time(), again=again):
         return {"ok": False, "error": "exists"}
-    result = gh.run(["issue", "create", "--repo", repo, "--title", title,
-                     "--body", "\n".join(body_lines), "--label", TICKET_LABEL])
+    result = gh.run(["issue", "create", "--repo", repo, "--title", _ticket_title(row),
+                     "--body", _ticket_body(row, cases=case_settings(routes)["enabled"]), "--label", TICKET_LABEL])
     number = _issue_number_from_create(result.get("stdout", b"")) if _gh_ok(result) else None
     if number is None:
         store.ticket_uncertain(channel, thread_ts, now=time.time())
@@ -940,6 +978,10 @@ def _create_ticket(store, gh, row, marker, audit, routes) -> dict:
     # without its work item.
     work = _work_decision(store, routes, channel, thread_ts, repo, cls)
     if not store.ticket_created(channel, thread_ts, number, now=time.time(), work=work):
+        if store.issue_of_another_thread(repo, number, channel, thread_ts):
+            # A person rewrote it for another thread before gh answered: this one gets its own.
+            store.ticket_uncertain(channel, thread_ts, now=time.time())
+            return {"ok": False, "error": "gh"}
         return {"ok": False, "error": "exists"}
     if audit is not None:
         audit.record("ticket-created", repo=repo, issue=number, cls=cls,
@@ -950,8 +992,7 @@ def _create_ticket(store, gh, row, marker, audit, routes) -> dict:
 def _settle_ticket(store, gh, row, routes, audit, poster) -> dict:
     """Under the thread lock, only a fresh claim can create."""
     if row["state"] == "claimed":
-        marker = ticket_marker(row["channel"], row["thread_ts"])
-        outcome = _create_ticket(store, gh, row, marker, audit, routes)
+        outcome = _create_ticket(store, gh, row, audit, routes)
     else:
         outcome = _adopt_ticket(store, gh, row, routes, audit, poster)
     return outcome
@@ -969,6 +1010,9 @@ def _work_decision(store, routes, channel, thread_ts, repo, cls) -> dict | None:
     """
     if repo not in work_repos(routes):
         return None  # dark default: an empty/absent [work] repos enqueues nothing
+    case = store.case(channel, thread_ts)
+    if case is not None and not case["worker"] and case_settings(routes)["enabled"]:
+        return {"repo": repo, "cls": cls, "state": "refused", "reason": "backlog"}
     trigger_ts = store.thread_trigger(channel, thread_ts) or thread_ts
     provenance = store.admission_provenance(channel, trigger_ts)
     if (provenance is None
@@ -1020,12 +1064,14 @@ def sweep_work_orphans(store, routes, audit=None) -> int:
 
 def _adopt_ticket(store, gh, row, routes, audit, poster) -> dict:
     channel, thread_ts, repo = row["channel"], row["thread_ts"], row["repo"]
-    marker = ticket_marker(channel, thread_ts)
-    numbers = _marker_issues(gh, repo, marker)
+    asked = time.time()  # what GitHub shows is as old as the question, not as its answer
+    numbers = _own_issues(gh, row)
+    if numbers:  # the issue of another thread is never taken over
+        numbers = {n for n in numbers if not store.issue_of_another_thread(repo, n, channel, thread_ts)}
     if numbers and len(numbers) >= 2:
         return _fail_ticket(store, row, "ambiguous-marker", routes, audit, poster)
     if numbers:
-        number = numbers[0]
+        (number,) = numbers
         # R2 fix 5: the adoption path reaches `created` too — the same
         # same-transaction enqueue applies here.
         work = _work_decision(store, routes, channel, thread_ts, row["repo"], row["cls"])
@@ -1036,10 +1082,27 @@ def _adopt_ticket(store, gh, row, routes, audit, poster) -> dict:
         return {"ok": True, "note": f"найдена существующая issue #{number}, привязана к треду"}
     if numbers is None and audit is not None:
         audit.record("ticket-list-failed", repo=repo, channel=channel, thread_ts=thread_ts)
-    if row["adoption_misses"] + 1 >= TICKET_ADOPTION_MAX_ATTEMPTS:
-        return _fail_ticket(store, row, "uncertain-not-found", routes, audit, poster)
+    if not case_settings(routes)["enabled"]:  # nobody would see it wait: give up and say so
+        if row["adoption_misses"] + 1 >= TICKET_ADOPTION_MAX_ATTEMPTS:
+            return _fail_ticket(store, row, "uncertain-not-found", routes, audit, poster)
+        store.ticket_adoption_missed(channel, thread_ts, now=time.time())
+        return {"ok": False, "error": "gh"}
+    if numbers is None:  # a failed read proves nothing about the issue: not a miss
+        store.ticket_uncertain(channel, thread_ts, now=time.time())
+        return {"ok": False, "error": "gh"}
+    if 0 <= asked - row["updated_at"] < TICKET_SEARCH_SPACING_S:
+        return {"ok": False, "error": "gh"}
     store.ticket_adoption_missed(channel, thread_ts, now=time.time())
-    return {"ok": False, "error": "gh"}
+    misses = row["adoption_misses"] + 1
+    if (misses % TICKET_ADOPTION_MAX_ATTEMPTS or misses > TICKET_FAST_RECREATE_MISSES
+            and misses % TICKET_SLOW_RECREATE_MISSES):
+        return {"ok": False, "error": "gh"}
+    # Several clean reads in a row found no marker: the create never happened.
+    if audit is not None:
+        audit.record("ticket-recreate", repo=repo, channel=channel, thread_ts=thread_ts, misses=misses)
+    # A missing label fails every create in that repo; an existing one makes this a no-op error.
+    gh.run(["label", "create", TICKET_LABEL, "-R", repo])
+    return _create_ticket(store, gh, row, audit, routes, again=True)
 
 
 def handle_ticket(store, gh, routes: dict, turn_id: str, request: dict, audit=None, *, poster=None) -> dict:
@@ -1098,11 +1161,75 @@ def handle_ticket(store, gh, routes: dict, turn_id: str, request: dict, audit=No
         return _settle_ticket(store, gh, row, routes, audit, poster)
 
 
+def case_settings(routes: dict | None) -> dict:
+    """`[cases]`; the site repo counts only when `[work] repos` allows it."""
+    section = (routes or {}).get("cases")
+    section = section if isinstance(section, dict) else {}
+    repo, authors = section.get("site_repo"), section.get("reply_authors")
+    return {
+        "enabled": section.get("enabled") is True,
+        "site_repo": repo if isinstance(repo, str) and repo in work_repos(routes or {}) else "",
+        "authors": frozenset(a for a in authors if isinstance(a, str) and a)
+        if isinstance(authors, list) else frozenset(),
+    }
+
+
+def case_reply_text(text: str, channel: str, routes: dict | None) -> str | None:
+    """None: too long for one post, as written or as masked. A cut answer must not count as said."""
+    # Below REPLY_LIMIT: a Slack section holds 3000 characters, the guard may add a few.
+    masked = _mask_post_text(text)
+    return _guard_staff_post_text(masked, channel, routes) \
+        if max(len(text), len(masked)) <= CASE_REPLY_LIMIT else None
+
+
+def open_site_case(store, gh, routes, audit, poster, channel, thread_ts, trigger_ts, *, worker=True) -> str:
+    outcome = _open_site_case(store, gh, routes, audit, poster, channel, thread_ts, trigger_ts, worker)
+    # An unfiled issue is raised by link; the complaint text goes to the digest only when no case has it.
+    store.watch_carry(channel, trigger_ts, outcome != "off", now=time.time())
+    return outcome
+
+
+def _open_site_case(store, gh, routes, audit, poster, channel, thread_ts, trigger_ts, worker) -> str:
+    """The first site handoff of a thread becomes an issue. "created" only when it exists; "pending" when
+    the retry timer goes on with it; "off" when no issue belongs to it and the coordinator digest carries it."""
+    settings = case_settings(routes)
+    repo = settings["site_repo"]
+    provenance = store.admission_provenance(channel, trigger_ts)
+    if (not settings["enabled"] or not repo or gh is None or provenance is None
+            or provenance["has_bot_id"] or provenance["has_app_id"] or provenance["has_bot_profile"]):
+        return "off"
+    with ticket_thread_lock(channel, thread_ts):
+        ticket = store.ticket_row(channel, thread_ts)
+        if ticket is None:
+            store.claim_ticket(channel, thread_ts, repo, provenance["cls"], now=time.time(), worker=worker,
+                               ack_due=worker)
+            ticket = store.ticket_row(channel, thread_ts)
+        if ticket["state"] == "failed" or ticket["repo"] not in work_repos(routes):
+            return "off"  # several issues carry the marker, or a closed-off repo: a person decides
+        if ticket["state"] == "claimed":  # anything later needs a lookup first: the retry timer does it
+            _settle_ticket(store, gh, ticket, routes, audit, poster)
+            ticket = store.ticket_row(channel, thread_ts)
+        return "created" if ticket["state"] == "created" else "pending"
+
+
 def reconcile_tickets(store, gh, routes: dict, audit=None, *, poster=None) -> None:
     """Resolve unfinished tickets at startup and on the retry timer."""
+    if case_settings(routes)["enabled"]:
+        if not store.watch_meta_value(CASES_ENABLED_MARK):  # at start, before the first complaint is served
+            store.forget_adoption_misses()  # without cases a failed read counted as one
+            store.set_watch_meta(CASES_ENABLED_MARK, time.time())
+        store.revive_uncertain_tickets()
+    else:
+        if store.watch_meta_value(CASES_ENABLED_MARK):
+            store.forget_adoption_misses()  # with cases they were not a countdown to giving up
+            store.set_watch_meta(CASES_ENABLED_MARK, 0.0)
+        store.release_carried_rows()
     retry_ticket_notices(store, poster, routes, audit)
     repos = work_repos(routes)
+    deadline = time.monotonic() + RECONCILE_BUDGET_S
     for pending in store.tickets_in_progress():
+        if time.monotonic() > deadline:
+            break  # a hanging GitHub must not hold the listener; the rest goes first next time
         channel, thread_ts = pending["channel"], pending["thread_ts"]
         try:
             with ticket_thread_lock(channel, thread_ts):
@@ -1157,7 +1284,7 @@ def handle_request(store, poster, owner_id: str, style_fn, request: dict, audit=
         if not isinstance(text, str) or not text.strip():
             return {"ok": False}
         return _post_locked(store, poster, owner_id, style_fn, request, turn_id, text, audit, routes or {},
-                            inbox=inbox)
+                            inbox=inbox, gh=gh)
 
 
 def _site_handoff_failed(store, turn_id, key, reason, *, delivered=None):
@@ -1174,7 +1301,7 @@ def _site_handoff_failed(store, turn_id, key, reason, *, delivered=None):
         log_exc(logger, "site handoff alert", exc)
 
 
-def _post_site_handoff(store, poster, turn_id, key, thread_text, style, *, include_status, watch_item, audit, routes):
+def _post_site_handoff(store, poster, turn_id, key, style, *, include_status, watch_item, audit, routes, gh=None):
     channel, thread_ts, _ = key
     if not store.claim_site_owner_handoff(key):
         if not store.site_owner_handoff_delivered(key):
@@ -1182,7 +1309,15 @@ def _post_site_handoff(store, poster, turn_id, key, thread_text, style, *, inclu
         store.count_turn_post(turn_id)
         return {"ok": True}
     try:
-        store.watch_enqueue_item(watch_item, now=time.time())
+        settings = case_settings(routes)
+        with ticket_thread_lock(channel, thread_ts):
+            # Only a thread without a ticket starts one. A later message is a row of its own.
+            later = store.ticket_row(channel, thread_ts) is not None
+            carried = settings["enabled"] and bool(settings["site_repo"]) and gh is not None and not later
+            if later:
+                store.sync_cases(now=time.time())  # a ticket older than the cases table
+            store.watch_enqueue_item(watch_item, now=time.time(), carried=carried,
+                                     later_in=thread_ts if later else None)
     except Exception as exc:  # noqa: BLE001 - no thread post without a durable queue row
         log_exc(logger, "site handoff enqueue", exc)
         try:
@@ -1193,18 +1328,33 @@ def _post_site_handoff(store, poster, turn_id, key, thread_text, style, *, inclu
             audit.record("site-handoff-failed", reason="enqueue", channel=channel, ts=watch_item["ts"])
         return {"ok": False}
     try:
+        outcome = open_site_case(store, gh, routes, audit, poster, channel, thread_ts, watch_item["ts"]) \
+            if carried else "off"
+    except Exception as exc:  # noqa: BLE001 - the queue row is durable, the case loop goes on with it
+        log_exc(logger, "site case", exc)
+        outcome = "pending"
+    thread_text = _mask_post_text({"created": SITE_DIGEST_ACK, "pending": SITE_PENDING_ACK}.get(
+        outcome, SITE_QUEUED_ACK))
+    try:
         _staff_post(poster, routes, channel, thread_text, thread_ts=thread_ts, style=style)
     except Exception as exc:  # noqa: BLE001 - an unknown outcome is not safe to retry
         log_exc(logger, "site handoff send", exc)
-        if isinstance(exc, SlackPostRejected):
+        if isinstance(exc, SlackPostRejected) and outcome != "off":
+            # The handoff stays (it names the thread of this row), the case loop says the ack.
+            _site_handoff_failed(store, turn_id, key, "send-rejected")
+        elif isinstance(exc, SlackPostRejected):
             _site_handoff_failed(store, turn_id, key, "send-rejected", delivered=False)
         else:
+            if outcome == "created":  # it may have arrived: not repeated
+                store.case_set(channel, thread_ts, ack_due=0)
             _site_handoff_failed(store, turn_id, key, "send-unknown")
         if audit is not None:
             audit.record("site-handoff-failed", reason="send-rejected" if isinstance(exc, SlackPostRejected)
                          else "send-unknown", channel=channel, ts=watch_item["ts"])
         return {"ok": False}
     try:
+        if outcome == "created":
+            store.case_set(channel, thread_ts, ack_due=0)
         store.record_site_owner_handoff(key)
     except Exception as exc:  # noqa: BLE001 - Slack confirmed delivery despite the local failure
         log_exc(logger, "site handoff record", exc)
@@ -1262,7 +1412,7 @@ def _promises_handover(text: str) -> bool:
     return bool(_HANDOVER_VERB_RE.search(lowered) and _HANDOVER_TARGET_RE.search(lowered))
 
 
-def _post_locked(store, poster, owner_id, style_fn, request, turn_id, text, audit, routes, inbox=None):
+def _post_locked(store, poster, owner_id, style_fn, request, turn_id, text, audit, routes, inbox=None, gh=None):
     mention_author = request.get("mention_author", False)
     if not isinstance(mention_author, bool):
         return {"ok": False}
@@ -1356,10 +1506,9 @@ def _post_locked(store, poster, owner_id, style_fn, request, turn_id, text, audi
             watch_item = {"channel": channel, "ts": trigger_ts, "who": author or "",
                           "summary": summary, "permalink": message_link(channel, trigger_ts),
                           "route": "owner", "urgency": "later"}
-            thread_text = _mask_post_text(SITE_DIGEST_ACK)
-            return _post_site_handoff(store, poster, turn_id, (channel, thread_ts, trigger_ts), thread_text,
+            return _post_site_handoff(store, poster, turn_id, (channel, thread_ts, trigger_ts),
                                       style, include_status=include_status, watch_item=watch_item, audit=audit,
-                                      routes=routes)
+                                      routes=routes, gh=gh)
         if handoff:
             # An explicit handoff outside the site-intake conditions: refuse
             # with a reason instead of a plain post that would silently drop

@@ -222,7 +222,7 @@ def test_given_site_handoff_when_posted_then_digest_queue_and_no_owner_mention(
     assert len(poster.posts) == 1
     assert "<@" not in poster.posts[0][2]
     if uses_digest:
-        assert poster.posts[0][2] == sayd.SITE_DIGEST_ACK
+        assert poster.posts[0][2] == sayd.SITE_QUEUED_ACK
         row = _site_watch_row(st, channel, thread_ts)
         assert row["who"] == "U1" and row["route"] == "owner" and row["urgency"] == "later"
         assert case in row["summary"]
@@ -255,7 +255,7 @@ def test_site_handoff_and_failed_loyalty_check_share_one_staff_status(tmp_path, 
 
     replies = [text for channel, ts, text, _ in poster.posts if (channel, ts) == (SITE_INTAKE, thread_ts)]
     assert sum(checking in text for text in replies) == (1 if ops_first else 0)
-    assert sum(text == sayd.SITE_DIGEST_ACK for text in replies) == 1
+    assert sum(text == sayd.SITE_QUEUED_ACK for text in replies) == 1
     assert not any("<@" in text for text in replies)
     assert _site_watch_row(st, SITE_INTAKE, thread_ts)["summary"] == site_case
 
@@ -277,7 +277,7 @@ def test_given_site_handoff_when_repeated_then_one_thread_post_and_one_queue_row
         assert sayd.handle_request(st, poster, roles.DEFAULT_OWNER_ID, lambda _: {},
                                    {"turn_id": turn_id, "text": case}, routes=ROUTES) == {"ok": True}
     assert len(poster.posts) == 1
-    assert poster.posts[0][2] == sayd.SITE_DIGEST_ACK
+    assert poster.posts[0][2] == sayd.SITE_QUEUED_ACK
     assert len(st.watch_queue_items()) == 1
 
 
@@ -371,7 +371,7 @@ def test_given_definite_slack_rejection_when_handoff_retries_then_owner_dm_not_s
     box = Box()
     assert sayd.handle_request(st, poster, roles.DEFAULT_OWNER_ID, lambda _: {},
                                request, routes=ROUTES) == {"ok": True}
-    assert len(poster.posts) == 1 and poster.posts[0][2] == sayd.SITE_DIGEST_ACK
+    assert len(poster.posts) == 1 and poster.posts[0][2] == sayd.SITE_QUEUED_ACK
     st.close_turn("T")
     sayd.retry_ops_owner_alerts(st, poster, inbox=box)
     records = [rec for rec in box.records if "site-handoff" in rec[1]]
@@ -433,7 +433,7 @@ def test_given_long_handoff_when_queued_then_thread_ack_is_one_short_post(tmp_pa
     poster = SayPoster()
     request = {"turn_id": "T", "text": f"{sayd.OPS_STAFF_TEXT}\n\n" + "Не видна скидка. " * 500}
     assert sayd.handle_request(st, poster, roles.DEFAULT_OWNER_ID, lambda _: {}, request, routes=ROUTES) == {"ok": True}
-    assert len(poster.posts) == 1 and poster.posts[0][2] == sayd.SITE_DIGEST_ACK
+    assert len(poster.posts) == 1 and poster.posts[0][2] == sayd.SITE_QUEUED_ACK
 
 
 def test_given_inline_contacts_when_site_handoff_queued_then_digest_masks_them(tmp_path):
@@ -482,7 +482,7 @@ def test_given_site_prefix_when_thread_or_mention_then_handoff_not_bypassed(
     if expect_handoff:
         assert result == {"ok": True}
         assert len(poster.posts) == 1
-        assert poster.posts[0][2] == sayd.SITE_DIGEST_ACK
+        assert poster.posts[0][2] == sayd.SITE_QUEUED_ACK
         assert "<@" not in poster.posts[0][2]
         assert address not in poster.posts[0][2]
         row = _site_watch_row(st, SITE_INTAKE, thread_ts)
@@ -509,7 +509,7 @@ def test_given_site_prefix_when_own_and_other_thread_in_one_turn_then_one_handof
     assert sayd.handle_request(st, poster, roles.DEFAULT_OWNER_ID, lambda _: {},
                                {"turn_id": "T", "text": other_case, "thread": sub_ts},
                                routes=ROUTES, audit=audit) == {"ok": False, "reason": "other-thread"}
-    assert len(poster.posts) == 1 and poster.posts[0][2] == sayd.SITE_DIGEST_ACK
+    assert len(poster.posts) == 1 and poster.posts[0][2] == sayd.SITE_QUEUED_ACK
     assert len(st.watch_queue_items()) == 1
     assert _site_watch_row(st, SITE_INTAKE, thread_ts)["summary"] == "На сайте не видно скидки."
     assert ("site-handoff-refused", {"reason": "other-thread"}) in audit.records
@@ -555,7 +555,7 @@ def test_given_empty_case_when_followed_by_real_case_then_only_real_case_hits_di
                             {"turn_id": "T", "text": f"{sayd.OPS_STAFF_TEXT}\n\n{part}"}, routes=ROUTES)
     assert len(poster.posts) == 2
     assert sayd.OPS_STAFF_TEXT in poster.posts[0][2]
-    assert poster.posts[1][2] == sayd.SITE_DIGEST_ACK
+    assert poster.posts[1][2] == sayd.SITE_QUEUED_ACK
     row = _site_watch_row(st, SITE_INTAKE, thread_ts)
     assert "Скидки нет" in row["summary"] and "<@" not in row["summary"]
     for private in ("U999", "<!", "900", "000", "demo@example.test"):

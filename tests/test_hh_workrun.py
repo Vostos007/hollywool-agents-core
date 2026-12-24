@@ -48,7 +48,7 @@ import pytest
 from tests.test_hh_listener import ROUTES, AuditSpy, FakePoster, make_listener
 from tests.test_hh_sayd import FakePoster as DmPoster
 from tests.test_hh_ticket import (
-    CHANNEL_TARGET, DEMO_REPO, FakeGh, INTAKE, MARKER, REPO, admitted_store, create, request,
+    CHANNEL_TARGET, DEMO_REPO, FakeGh, INTAKE, REPO, admitted_store, create, own_issue, request,
 )
 from tools.hh import deny_hook, listener, orchestrator, routing, sayd, watchdog, workrun
 from tools.hh import store as store_mod
@@ -347,7 +347,7 @@ def test_given_reconcile_adoption_when_ticket_created_then_work_item_enqueued(tm
     st = admitted_store(tmp_path)
     st.claim_ticket(INTAKE, "10.0", REPO, "money", now=1)
     assert st.ticket_creating(INTAKE, "10.0", now=2)
-    gh = FakeGh(issues=[{"number": 42, "body": MARKER}])
+    gh = FakeGh(issues=[own_issue(42, REPO)])
     sayd.reconcile_tickets(st, gh, ROUTES)
     row = st.work_item(INTAKE, "10.0")
     assert (row["state"], row["issue"]) == ("queued", 42)

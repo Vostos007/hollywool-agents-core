@@ -9,8 +9,8 @@ Everything here pins the trust boundary of the ticket path:
   call, a second identical request refuses without touching gh;
 - a repo outside [work] repos is refused before any gh call (fail closed);
 - only an attempted create triggers a marker lookup: an issue GitHub
-  created before a crash is adopted, gh create runs exactly
-  once; 2+ marker matches fail the ticket with no create (R4-1);
+  created before a crash is adopted, and gh create runs again only after
+  several clean reads proved the issue absent; 2+ marker matches fail the ticket with no create (R4-1);
 - a missing (or malformed) provenance record of the trigger refuses;
 - the deny hook and the orchestrator allowlist agree on hh-ticket per turn
   kind (the test_hh_prompt_say_contract.py pattern).
@@ -23,6 +23,7 @@ _HH_OWNER = _hh_roles_mod.DEFAULT_OWNER_ID
 _HH_APPROVER = _hh_roles_mod.DEFAULT_APPROVER_ID
 _HH_SITE = _hh_routing_mod.SITE_INTAKE_CHANNEL
 _HH_INTAKE = next(c for c in _hh_routing_mod.load_routes(_hh_routing_mod.ROUTES_FILE)['intake']['channels'] if c != _HH_SITE)
+import time
 import dataclasses
 import json
 import threading
@@ -51,6 +52,7 @@ class FakeGh:
     issues: list = dataclasses.field(default_factory=list)  # [{"number": n, "body": str}]
     create_calls: list = dataclasses.field(default_factory=list)  # argvs of issue create
     search_calls: list = dataclasses.field(default_factory=list)  # argvs of issue lookups
+    label_calls: list = dataclasses.field(default_factory=list)  # argvs of label create
     next_number: int = 101
     fail_create: bool = False
     fail_search: bool = False
@@ -62,12 +64,15 @@ class FakeGh:
             endpoint = urlsplit(argv[1])
             assert endpoint.path.startswith("repos/") and endpoint.path.endswith("/issues")
             params = parse_qs(endpoint.query)
-            assert params["labels"] == ["staff-feedback"] and params["state"] == ["all"]
+            assert "labels" not in params and params["since"] and params["state"] == ["all"]
             size, page = int(params["per_page"][0]), int(params["page"][0])
             if self.fail_search or page == self.fail_page:
                 return {"exit": 1, "stdout": b"", "stderr": b"gh: auth", "timeout": False}
             return {"exit": 0, "stdout": json.dumps(self.issues[(page - 1) * size:page * size]).encode(),
                     "stderr": b"", "timeout": False}
+        if argv[:2] == ["label", "create"]:
+            self.label_calls.append(list(argv))
+            return {"exit": 0, "stdout": b"", "stderr": b"", "timeout": False}
         if argv[:2] == ["issue", "create"]:
             self.create_calls.append(list(argv))
             if self.fail_create:
@@ -76,11 +81,17 @@ class FakeGh:
             self.next_number += 1
             title = argv[argv.index("--title") + 1]
             body = argv[argv.index("--body") + 1]
-            self.issues.append({"number": number, "body": body})
+            self.issues.append({"number": number, "title": title, "body": body})
             return {"exit": 0,
                     "stdout": f"https://github.com/{REPO}/issues/{number}".encode(),
                     "stderr": b"", "timeout": False}
         return {"exit": 2, "stdout": b"", "stderr": b"unexpected", "timeout": False}
+
+
+def own_issue(number, repo=None, extra=""):
+    """An issue as the code writes it for this thread."""
+    row = {"channel": INTAKE, "thread_ts": "10.0", "repo": repo or DEMO_REPO, "cls": "money"}
+    return {"number": number, "title": sayd._ticket_title(row), "body": sayd._ticket_body(row, cases=False) + extra}
 
 
 def admitted_store(tmp_path, *, text="Начислите баллы покупателю, "
@@ -243,6 +254,20 @@ DEMO_OWNER = "UDEMOOWN1"
 DEMO_ROUTES = {**ROUTES, "work": {"repos": [DEMO_REPO]}, "roles": {"owner": DEMO_OWNER}}
 
 
+@pytest.fixture
+def cases_off(monkeypatch):
+    """Without `[cases]` a lost ticket is given up, as before. Set here: the routes file differs by install."""
+    for routes in (ROUTES, DEMO_ROUTES):
+        monkeypatch.setitem(routes, "cases", {"enabled": False})
+
+
+@pytest.fixture
+def cases_on(monkeypatch):
+    for routes in (ROUTES, DEMO_ROUTES):
+        monkeypatch.setitem(routes, "cases", {"enabled": True})
+    monkeypatch.setattr(sayd, "TICKET_SEARCH_SPACING_S", 0.0)  # passes here take no real time
+
+
 def demo_ticket(st, gh, poster=None, audit=None):
     return sayd.handle_request(st, poster, "UOTHER01", lambda _p: {}, request(repo=DEMO_REPO),
                                gh=gh, routes=DEMO_ROUTES, audit=audit)
@@ -271,8 +296,10 @@ def test_timeout_with_unindexed_issue_adopts_without_second_create(tmp_path):
     row = restarted.ticket_row(INTAKE, "10.0")
     assert (row["state"], row["issue"]) == ("created", 101)
     assert before_restart["state"] == "uncertain"
+    # Everything updated since an hour before the claim, whatever its labels are now.
+    since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(row["claimed_at"] - 3600))
     assert gh.search_calls == [
-        ["api", f"repos/{DEMO_REPO}/issues?labels=staff-feedback"
+        ["api", f"repos/{DEMO_REPO}/issues?since={since}"
                 "&state=all&sort=created&direction=asc&per_page=100&page=1"],
     ]
 
@@ -288,7 +315,7 @@ def attempted_ticket(st, state="uncertain", repo=DEMO_REPO):
 def test_adopts_marker_on_later_page(tmp_path, number):
     st = admitted_store(tmp_path)
     attempted_ticket(st)
-    gh = FakeGh(issues=[{"number": n, "body": MARKER if n == number else ""}
+    gh = FakeGh(issues=[own_issue(n) if n == number else {"number": n, "body": ""}
                         for n in range(1, 301)], next_number=301)
     assert demo_ticket(st, gh)["ok"]
     assert (st.ticket_row(INTAKE, "10.0")["issue"], gh.create_calls) == (number, [])
@@ -299,7 +326,7 @@ def test_adopts_marker_on_later_page(tmp_path, number):
 def test_attempted_ticket_only_adopts(tmp_path, state, listing):
     st = admitted_store(tmp_path)
     attempted_ticket(st, state)
-    hidden = {"number": 101, "body": MARKER}
+    hidden = own_issue(101)
     fillers = [{"number": n, "body": ""} for n in range(1, 101)]
 
     class ChangingGh(FakeGh):
@@ -324,6 +351,7 @@ def test_attempted_ticket_only_adopts(tmp_path, state, listing):
     assert (st.ticket_row(INTAKE, "10.0")["issue"], visible.create_calls) == (101, [])
 
 
+@pytest.mark.usefixtures("cases_off")
 def test_adoption_read_errors_exhaust_and_notify(tmp_path):
     st = admitted_store(tmp_path)
     attempted_ticket(st, "creating")
@@ -335,10 +363,23 @@ def test_adoption_read_errors_exhaust_and_notify(tmp_path):
     assert len(poster.posts) == 1
 
 
+@pytest.mark.usefixtures("cases_on")
+def test_adoption_read_errors_never_count_as_absence(tmp_path):
+    st = admitted_store(tmp_path)
+    attempted_ticket(st, "creating")
+    gh, poster = FakeGh(fail_search=True), FakePoster()
+    for _ in range(4):
+        sayd.reconcile_tickets(st, gh, DEMO_ROUTES, poster=poster)
+    row = st.ticket_row(INTAKE, "10.0")
+    assert (row["state"], row["adoption_misses"]) == ("uncertain", 0)
+    assert len(gh.search_calls) == 4 and not gh.create_calls
+    assert poster.posts == []
+
+
 def test_ambiguous_ticket_notifies_staff_without_owner_mention(tmp_path):
     st = admitted_store(tmp_path)
     attempted_ticket(st)
-    gh = FakeGh(issues=[{"number": n, "body": MARKER} for n in (7, 8)])
+    gh = FakeGh(issues=[own_issue(n) for n in (7, 8)])
     poster, audit = FakePoster(), AuditSpy()
     assert demo_ticket(st, gh, poster, audit) == {"ok": False, "error": "ambiguous"}
     assert st.ticket_row(INTAKE, "10.0")["state"] == "failed"
@@ -414,7 +455,7 @@ def test_hh_say_neutralizes_reserved_lines(tmp_path, line):
 def test_notice_delivered_once(tmp_path, lose_ack):
     st = admitted_store(tmp_path)
     attempted_ticket(st)
-    gh = FakeGh(issues=[{"number": n, "body": MARKER} for n in (7, 8)])
+    gh = FakeGh(issues=[own_issue(n) for n in (7, 8)])
     web = NoticeWeb(lose_ack=lose_ack)
     assert demo_ticket(st, gh, notice_poster(web)) == {"ok": False, "error": "ambiguous"}
 
@@ -430,7 +471,7 @@ def test_notice_delivered_once(tmp_path, lose_ack):
 def test_notice_read_error_never_resends(tmp_path, read_error):
     st = admitted_store(tmp_path)
     attempted_ticket(st)
-    gh = FakeGh(issues=[{"number": n, "body": MARKER} for n in (7, 8)])
+    gh = FakeGh(issues=[own_issue(n) for n in (7, 8)])
     web = NoticeWeb(lose_ack=True, read_error=read_error)
     poster, audit = notice_poster(web), AuditSpy()
     assert demo_ticket(st, gh, poster, audit) == {"ok": False, "error": "ambiguous"}
@@ -447,7 +488,7 @@ def test_notice_read_error_never_resends(tmp_path, read_error):
 def test_notice_read_errors_exhaust_without_extra_posts(tmp_path):
     st = admitted_store(tmp_path)
     attempted_ticket(st)
-    gh = FakeGh(issues=[{"number": n, "body": MARKER} for n in (7, 8)])
+    gh = FakeGh(issues=[own_issue(n) for n in (7, 8)])
     web = NoticeWeb(lose_ack=True, read_error="exception")
     poster, audit = notice_poster(web), AuditSpy()
     assert demo_ticket(st, gh, poster, audit) == {"ok": False, "error": "ambiguous"}
@@ -463,7 +504,7 @@ def test_notice_read_errors_exhaust_without_extra_posts(tmp_path):
 def test_notice_retried_once_on_reconcile(tmp_path, old_reply):
     st = admitted_store(tmp_path)
     attempted_ticket(st)
-    gh = FakeGh(issues=[{"number": n, "body": MARKER} for n in (7, 8)])
+    gh = FakeGh(issues=[own_issue(n) for n in (7, 8)])
     web = NoticeWeb(failures=1)
     poster, audit = notice_poster(web), AuditSpy()
 
@@ -500,7 +541,7 @@ def test_notice_retried_once_on_reconcile(tmp_path, old_reply):
 def test_notice_retries_are_bounded_and_audited(tmp_path):
     st = admitted_store(tmp_path)
     attempted_ticket(st)
-    gh = FakeGh(issues=[{"number": n, "body": MARKER} for n in (7, 8)])
+    gh = FakeGh(issues=[own_issue(n) for n in (7, 8)])
     web = NoticeWeb(failures=10)
     poster, audit = notice_poster(web), AuditSpy()
     assert demo_ticket(st, gh, poster, audit) == {"ok": False, "error": "ambiguous"}
@@ -511,6 +552,7 @@ def test_notice_retries_are_bounded_and_audited(tmp_path):
     assert sum(kind == "ticket-notice-exhausted" for kind, _ in audit.records) == 1
 
 
+@pytest.mark.usefixtures("cases_off")
 def test_uncertain_ticket_missing_from_list_notifies_owner_on_restart(tmp_path):
     st = admitted_store(tmp_path)
     gh = FakeGh(fail_create=True)
@@ -537,12 +579,48 @@ def test_uncertain_ticket_missing_from_list_notifies_owner_on_restart(tmp_path):
     assert marker.startswith("hh-notice: ticket ")
 
 
+@pytest.mark.usefixtures("cases_on")
+def test_proven_absent_ticket_is_created_again_after_restarts(tmp_path):
+    st = admitted_store(tmp_path)
+    gh = FakeGh(fail_create=True)
+    poster, audit = FakePoster(), AuditSpy()
+    assert demo_ticket(st, gh, poster, audit) == {"ok": False, "error": "gh"}
+    restarted = store_mod.Store(tmp_path / "state.db", now=1)
+    for _ in range(2):
+        sayd.reconcile_tickets(restarted, gh, DEMO_ROUTES, audit=audit, poster=poster)
+        assert restarted.ticket_row(INTAKE, "10.0")["state"] == "uncertain"
+        assert poster.posts == []
+        restarted = store_mod.Store(tmp_path / "state.db", now=1)
+    # Three clean reads found nothing: the label is ensured and the create runs again.
+    gh.fail_create = False
+    for _ in range(2):
+        sayd.reconcile_tickets(restarted, gh, DEMO_ROUTES, audit=audit, poster=poster)
+    assert len(gh.search_calls) == 3
+    row = restarted.ticket_row(INTAKE, "10.0")
+    assert (row["state"], row["issue"]) == ("created", 101)
+    assert len(gh.create_calls) == 2 and len(gh.issues) == 1
+    assert gh.label_calls == [["label", "create", "staff-feedback", "-R", DEMO_REPO]]
+    assert poster.posts == []
+
+
+@pytest.mark.usefixtures("cases_on")
+def test_recreate_stays_bounded_and_old_failures_come_back(tmp_path):
+    st = admitted_store(tmp_path)
+    gh = FakeGh(fail_create=True)
+    demo_ticket(st, gh, FakePoster(), AuditSpy())
+    st.ticket_failed(INTAKE, "10.0", "uncertain-not-found", now=1)  # as releases before this one left it
+    for _ in range(30):
+        sayd.reconcile_tickets(st, gh, DEMO_ROUTES)
+    assert st.ticket_row(INTAKE, "10.0")["state"] == "uncertain"
+    assert len(gh.create_calls) == 1 + 3  # misses 3, 6 and 9; then about once a day
+
+
 def test_given_ambiguous_marker_matches_when_reconciled_then_failed_no_create(tmp_path):
     st = admitted_store(tmp_path)
     attempted_ticket(st, "creating", REPO)
     gh = FakeGh(issues=[
-        {"number": 7, "body": f"предыдущий дубль\n{MARKER}\n"},
-        {"number": 8, "body": f"другой дубль\n{MARKER}\n"},
+        own_issue(7, REPO),
+        own_issue(8, REPO),
     ])
     outcome = create(st, gh)
     assert outcome == {"ok": False, "error": "ambiguous"}
@@ -554,10 +632,10 @@ def test_given_ambiguous_marker_matches_when_reconciled_then_failed_no_create(tm
     assert gh.create_calls == []
 
 
-def test_given_existing_exact_marker_issue_then_adopted_without_create(tmp_path):
+def test_given_existing_own_issue_then_adopted_without_create(tmp_path):
     st = admitted_store(tmp_path)
     attempted_ticket(st, "creating", REPO)
-    gh = FakeGh(issues=[{"number": 55, "body": f"старый тикет\n{MARKER}\n"}])
+    gh = FakeGh(issues=[own_issue(55, REPO)])
     outcome = create(st, gh)
     assert outcome["ok"] is True and "55" in outcome["note"]
     assert gh.create_calls == []
@@ -567,7 +645,9 @@ def test_given_existing_exact_marker_issue_then_adopted_without_create(tmp_path)
 def test_given_marker_only_as_substring_when_searched_then_not_adopted(tmp_path):
     st = admitted_store(tmp_path)
     attempted_ticket(st, repo=REPO)
-    gh = FakeGh(issues=[{"number": 9, "body": f"see {MARKER} attached"}])
+    gh = FakeGh(issues=[{"number": 9, "body": f"see {MARKER} attached"},
+                        {"number": 10, "title": own_issue(10)["title"], "body": f"старый тикет\n{MARKER}\n"},
+                        own_issue(11, REPO, extra="\nи ещё один тред"), own_issue(12, REPO, extra="\n")])
     assert not create(st, gh)["ok"]
     row = st.ticket_row(INTAKE, "10.0")
     assert (row["state"], row["issue"], gh.create_calls) == ("uncertain", None, [])
@@ -581,6 +661,7 @@ def test_claimed_creates_even_if_listing_would_fail(tmp_path):
     assert len(gh.create_calls) == 1 and gh.search_calls == []
 
 
+@pytest.mark.usefixtures("cases_off")
 def test_given_gh_create_failure_when_retried_then_never_creates_again(tmp_path):
     st = admitted_store(tmp_path)
     gh = FakeGh(fail_create=True)
@@ -595,6 +676,22 @@ def test_given_gh_create_failure_when_retried_then_never_creates_again(tmp_path)
     assert create(st, gh) == {"ok": False, "error": "failed"}
     assert len(gh.create_calls) == 1
     assert not gh.issues
+
+
+@pytest.mark.usefixtures("cases_on")
+def test_given_gh_create_failure_when_retried_then_creates_only_after_proven_absence(tmp_path):
+    st = admitted_store(tmp_path)
+    gh = FakeGh(fail_create=True)
+    assert create(st, gh) == {"ok": False, "error": "gh"}
+    assert st.ticket_row(INTAKE, "10.0")["state"] == "uncertain"
+    gh.fail_create = False
+    for _ in range(2):
+        assert not create(st, gh)["ok"]
+        assert st.ticket_row(INTAKE, "10.0")["state"] == "uncertain"
+        assert len(gh.create_calls) == 1
+    assert create(st, gh)["ok"] is True
+    assert create(st, gh) == {"ok": False, "error": "exists"}
+    assert len(gh.create_calls) == 2 and len(gh.issues) == 1
 
 
 def test_unparseable_create_output_can_only_adopt(tmp_path):
@@ -614,6 +711,7 @@ def test_unparseable_create_output_can_only_adopt(tmp_path):
     assert len(gh.create_calls) == 1
 
 
+@pytest.mark.usefixtures("cases_off")
 def test_legacy_creating_ticket_migrates_without_second_create(tmp_path):
     path = tmp_path / "state.db"
     with store_mod.sqlite3.connect(path) as db:
@@ -628,6 +726,26 @@ def test_legacy_creating_ticket_migrates_without_second_create(tmp_path):
         assert (row["repo"], row["state"], row["claimed_at"]) == (DEMO_REPO, state, 1)
     assert row["reason"] == "uncertain-not-found"
     assert not gh.create_calls
+    st.claim_ticket(INTAKE, "11.0", DEMO_REPO, "money", now=1)
+    st.ticket_creating(INTAKE, "11.0", now=2)
+    st.ticket_uncertain(INTAKE, "11.0", now=3)
+    assert st.ticket_row(INTAKE, "11.0")["state"] == "uncertain"
+
+
+@pytest.mark.usefixtures("cases_on")
+def test_legacy_creating_ticket_migrates_and_is_created_once_when_absent(tmp_path):
+    path = tmp_path / "state.db"
+    with store_mod.sqlite3.connect(path) as db:
+        db.execute(store_mod.TICKETS_SCHEMA.replace("'uncertain', ", ""))
+        db.execute("INSERT INTO tickets VALUES (?, '10.0', ?, 'money', 'creating', NULL, NULL, 1, 2)",
+                   (INTAKE, DEMO_REPO))
+    gh = FakeGh()
+    for state in ("uncertain", "uncertain", "created", "created"):
+        st = store_mod.Store(path, now=1)
+        sayd.reconcile_tickets(st, gh, DEMO_ROUTES)
+        row = st.ticket_row(INTAKE, "10.0")
+        assert (row["repo"], row["state"], row["claimed_at"]) == (DEMO_REPO, state, 1)
+    assert len(gh.create_calls) == 1
     st.claim_ticket(INTAKE, "11.0", DEMO_REPO, "money", now=1)
     st.ticket_creating(INTAKE, "11.0", now=2)
     st.ticket_uncertain(INTAKE, "11.0", now=3)

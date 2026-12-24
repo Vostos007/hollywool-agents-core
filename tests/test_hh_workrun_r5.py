@@ -153,8 +153,9 @@ def test_base_fetch_resets_helpers_and_uses_explicit_gh_credential(tmp_path):
 def test_expired_row_with_leftovers_sweeps_exact_uid_before_next_item(tmp_path, monkeypatch, kill_ok):
     fake_worker_user(monkeypatch)
     st = admitted_two(tmp_path)
-    assert ticket_for(st, FakeGh(), "T1", "10.0")["ok"]
-    assert ticket_for(st, FakeGh(), "T2", "11.0")["ok"]
+    github = FakeGh()  # one GitHub: every issue has its own number
+    assert ticket_for(st, github, "T1", "10.0")["ok"]
+    assert ticket_for(st, github, "T2", "11.0")["ok"]
     assert st.claim_work_run(1, "hh/work-1", turn_deadline=99.0, now=90.0)
     launcher = UidLauncher(alive="alive", kill_ok=kill_ok)
     notices = []

@@ -53,7 +53,8 @@ def test_all_public_text_write_methods_use_guard(monkeypatch):
     # Every new public method must be classified, even if it uses a non-text parameter.
     assert set(public) == {'post', 'post_thread', 'update', 'replies', 'history', 'add_reaction', 'open_dm',
                            'post_proposal', 'update_proposal', 'post_ticket_notice', 'thread_has_ticket_notice',
-                           'member_channels'}  # member_channels: read-only ids (watch catch-up)
+                           'member_channels', 'has_block'}
+    # member_channels: read-only ids (watch catch-up); has_block: a read-only lookup by block_id
     methods = {name: public[name] for name in ('post', 'post_thread', 'update', 'add_reaction', 'post_proposal',
                                                'update_proposal', 'post_ticket_notice')}
     seen = []
@@ -94,6 +95,9 @@ def test_all_public_text_write_methods_use_guard(monkeypatch):
             assert 'input' not in str(web.calls[-1][1])
     assert seen == ['input'] * 6
     assert len(web.calls) == len(methods)
+    poster.post('C1', 'input', thread_ts='1.0', block_id='hh-case-demo')
+    assert web.calls[-1][1]['blocks'][0]['text']['text'] == 'guarded'  # the block repeats the guarded text
+    assert 'input' not in str(web.calls[-1][1])
 
 
 @pytest.mark.parametrize('name', ['79000000102', 'smile', 'eyes1', 'EYES', '', 'a' * 41, 'eyes\n'])

@@ -110,7 +110,7 @@ def test_given_normal_word_dalshe_when_posted_then_not_refused(tmp_path):
 
 def test_given_handoff_flag_when_posted_then_watch_item_ack_and_audit(tmp_path):
     """--handoff hands the case over exactly like the old prefix path: one
-    watch row, one SITE_DIGEST_ACK, `site-handoff-queued`; the same key is
+    watch row, one SITE_QUEUED_ACK, `site-handoff-queued`; the same key is
     deduped."""
     _, st, _, _, audit = make_listener(tmp_path)
     site_turn(st)
@@ -118,7 +118,7 @@ def test_given_handoff_flag_when_posted_then_watch_item_ack_and_audit(tmp_path):
     request = handoff_request()
     assert request["handoff"] is True
     assert run(st, poster, request, audit) == {"ok": True}
-    assert [text for _, _, text, _ in poster.posts] == [sayd.SITE_DIGEST_ACK]
+    assert [text for _, _, text, _ in poster.posts] == [sayd.SITE_QUEUED_ACK]
     (row,) = site_watch_rows(st)
     assert row["ts"] == THREAD_TS and row["who"] == "U1" and CASE in row["summary"]
     assert any(kind == "site-handoff-queued" for kind, _ in audit.records)
@@ -177,7 +177,7 @@ def test_given_legacy_checking_prefix_when_posted_then_site_handoff_still_fires(
     poster = SayPoster()
     text = f"{sayd.OPS_STAFF_TEXT}\n\n{CASE}"
     assert run(st, poster, {"turn_id": "T", "text": text}, audit) == {"ok": True}
-    assert [t for _, _, t, _ in poster.posts] == [sayd.SITE_DIGEST_ACK]
+    assert [t for _, _, t, _ in poster.posts] == [sayd.SITE_QUEUED_ACK]
     assert any(kind == "site-handoff-queued" for kind, _ in audit.records)
 
 

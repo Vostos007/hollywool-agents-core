@@ -389,6 +389,32 @@ CREATE TABLE IF NOT EXISTS work_items (
 """
 
 
+# The way back from a closed issue to the staff thread (tools/hh/cases.py).
+# One row per ticket thread; watch-mode questions are not cases.
+CASES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS cases (
+    channel     TEXT NOT NULL,
+    thread_ts   TEXT NOT NULL,
+    repo        TEXT NOT NULL,
+    issue       INTEGER,
+    state       TEXT NOT NULL DEFAULT 'open',
+    worker      INTEGER NOT NULL DEFAULT 1,
+    ack_due     INTEGER NOT NULL DEFAULT 0,  -- "handed over" is owed to staff until it is said
+    later       INTEGER NOT NULL DEFAULT 0,  -- the thread got a message after its ticket
+    sending     TEXT,                        -- the owed answer {id, at, seen}; lost: no post of it is under way, else the thread tells its fate
+    spent       TEXT NOT NULL DEFAULT '[]',  -- GitHub ids of the answers that a delivery has settled
+    answered_at REAL,                        -- GitHub time of the delivered one
+    created_at  REAL NOT NULL,
+    tried_at    REAL,
+    seen_at     REAL,
+    raised_at   REAL,
+    raised_why  TEXT,
+    closed_at   REAL,
+    PRIMARY KEY (channel, thread_ts)
+)
+"""
+
+
 def normalize_question(text: str) -> str:
     return " ".join(text.split()).casefold()
 
@@ -482,6 +508,7 @@ class Store:
         try:
             self._migrate_tickets()
             self._migrate_work_items()
+            self._db.execute(CASES_SCHEMA)
             heartbeat_columns = self._db.execute("PRAGMA table_info(heartbeat)").fetchall()
             if not any(column[1] == "busy_until" for column in heartbeat_columns):
                 # Finding R2-2: the single-row heartbeat also carries the
@@ -999,8 +1026,9 @@ class Store:
                 "claimed_at", "updated_at", "adoption_misses")
         return dict(zip(keys, row))
 
-    def claim_ticket(self, channel: str, thread_ts: str, repo: str, cls: str, *, now: float) -> str:
-        """ONE transaction: claim the thread's ticket slot before any gh call.
+    def claim_ticket(self, channel: str, thread_ts: str, repo: str, cls: str, *, now: float, worker: bool = True,
+                     ack_due: bool = False) -> str:
+        """ONE transaction: claim the thread's ticket slot, with its case, before any gh call.
 
         Returns the row's state AFTER the claim: "claimed" when this call
         took the claim (no row existed), otherwise the existing state —
@@ -1026,19 +1054,23 @@ class Store:
                        VALUES (?, ?, ?, ?, 'claimed', ?, ?)""",
                     (channel, thread_ts, repo, cls, now, now),
                 )
+                self._db.execute(
+                    "INSERT OR IGNORE INTO cases (channel, thread_ts, repo, worker, ack_due, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?)", (channel, thread_ts, repo, int(worker), int(ack_due), now))
                 self._db.commit()
                 return "claimed"
             except BaseException:
                 self._db.rollback()
                 raise
 
-    def ticket_creating(self, channel: str, thread_ts: str, *, now: float) -> bool:
-        """claimed -> creating, written BEFORE the gh issue create call (R4-1)."""
+    def ticket_creating(self, channel: str, thread_ts: str, *, now: float, again: bool = False) -> bool:
+        """claimed -> creating, written BEFORE the gh issue create call (R4-1).
+        again: the issue is proven absent on GitHub, uncertain -> creating in the one step."""
         with self._lock:
             cursor = self._db.execute(
                 "UPDATE tickets SET state = 'creating', updated_at = ?"
-                " WHERE channel = ? AND thread_ts = ? AND state = 'claimed'",
-                (now, channel, thread_ts),
+                " WHERE channel = ? AND thread_ts = ? AND state = ?",
+                (now, channel, thread_ts, "uncertain" if again else "claimed"),
             )
             self._db.commit()
             return cursor.rowcount == 1
@@ -1048,7 +1080,7 @@ class Store:
         with self._lock, self._db:
             self._db.execute(
                 "UPDATE tickets SET state = 'uncertain', updated_at = ?"
-                " WHERE channel = ? AND thread_ts = ? AND state = 'creating'",
+                " WHERE channel = ? AND thread_ts = ? AND state IN ('creating', 'uncertain')",
                 (now, channel, thread_ts),
             )
 
@@ -1070,14 +1102,18 @@ class Store:
         — a crash between the two writes can no longer leave a created ticket
         without its work item. The dispatcher's sweep still adopts any legacy
         orphan (round-1 rows, a hand-edited db) idempotently.
+
+        An issue already tied to another thread stays with it: False.
         """
         if not isinstance(issue, int) or isinstance(issue, bool) or issue <= 0:
             return False
         with self._lock:
             cursor = self._db.execute(
                 "UPDATE tickets SET state = 'created', issue = ?, reason = NULL, updated_at = ?"
-                " WHERE channel = ? AND thread_ts = ? AND state IN ('creating', 'uncertain')",
-                (issue, now, channel, thread_ts),
+                " WHERE channel = ? AND thread_ts = ? AND state IN ('creating', 'uncertain')"
+                " AND NOT EXISTS (SELECT 1 FROM tickets t WHERE t.repo = tickets.repo COLLATE NOCASE AND t.issue = ?"
+                " AND NOT (t.channel = tickets.channel AND t.thread_ts = tickets.thread_ts))",
+                (issue, now, channel, thread_ts, issue),
             )
             if cursor.rowcount == 1 and work is not None \
                     and work.get("state") in ("queued", "refused"):
@@ -1136,11 +1172,11 @@ class Store:
             )
 
     def tickets_in_progress(self) -> list[dict]:
-        """Rows claimed but not decided — the restart reconcile worklist (R4-1)."""
+        """Rows claimed but not decided — the restart reconcile worklist (R4-1), tried longest ago first."""
         with self._lock:
             rows = self._db.execute(
                 """SELECT channel, thread_ts, repo, cls FROM tickets
-                   WHERE state IN ('claimed', 'creating', 'uncertain') ORDER BY claimed_at""",
+                   WHERE state IN ('claimed', 'creating', 'uncertain') ORDER BY updated_at, claimed_at""",
             ).fetchall()
         return [dict(zip(("channel", "thread_ts", "repo", "cls"), row)) for row in rows]
 
@@ -1340,6 +1376,135 @@ class Store:
                 "SELECT push_attempts FROM work_items WHERE id = ?", (int(item_id),)
             ).fetchone()
             return int(row[0]) if row is not None else 0
+
+    # --- cases (the way back to the staff thread) ---------------------------
+    _CASE_COLUMNS = ("channel", "thread_ts", "repo", "issue", "state", "worker", "ack_due", "later", "sending", "spent",
+                     "answered_at", "created_at", "tried_at", "seen_at", "raised_at", "raised_why",
+                     "closed_at")
+
+    def case(self, channel: str, thread_ts: str) -> dict | None:
+        with self._lock:
+            row = self._db.execute(
+                f"SELECT {', '.join(self._CASE_COLUMNS)} FROM cases"
+                " WHERE channel = ? AND thread_ts = ?", (channel, thread_ts)).fetchone()
+        return dict(zip(self._CASE_COLUMNS, row)) if row is not None else None
+
+    def case_set(self, channel: str, thread_ts: str, **values) -> None:
+        if not values or not set(values) <= set(self._CASE_COLUMNS[2:]):
+            raise ValueError("case columns")
+        with self._lock, self._db:
+            self._db.execute(
+                f"UPDATE cases SET {', '.join(f'{name} = ?' for name in values)}"
+                " WHERE channel = ? AND thread_ts = ?", (*values.values(), channel, thread_ts))
+
+    def open_case_keys(self) -> list[tuple[str, str]]:
+        """The case tried longest ago first: a failed read must not keep its place in front."""
+        with self._lock:
+            return self._db.execute(
+                "SELECT channel, thread_ts FROM cases WHERE state = 'open'"
+                " ORDER BY COALESCE(tried_at, 0), created_at, thread_ts"
+            ).fetchall()
+
+    def answered_case_keys(self, *, watch_s: float, tried_before: float) -> list[tuple[str, str]]:
+        """Cases to look at once more: a person may have reopened the issue. A case leaves only after
+        an issue was read past its last watched moment, so no reopening before it is missed."""
+        with self._lock:
+            return self._db.execute(
+                "SELECT channel, thread_ts FROM cases WHERE state = 'closed' AND COALESCE(seen_at, 0) <= closed_at + ?"
+                " AND COALESCE(tried_at, 0) <= ? ORDER BY COALESCE(tried_at, 0), thread_ts",
+                (watch_s, tried_before)).fetchall()
+
+    # The only way a ticket older than the cases table gets its case: (worker, fallback time).
+    _OLD_TICKET_CASES = """INSERT OR IGNORE INTO cases (channel, thread_ts, repo, issue, worker, created_at, later)
+        SELECT t.channel, t.thread_ts, t.repo, t.issue, ?, COALESCE(t.claimed_at, ?), EXISTS (
+            SELECT 1 FROM site_complaint_handoffs h
+            JOIN watch_queue q ON q.channel = h.channel AND q.ts = h.trigger_ts
+            WHERE h.channel = t.channel AND h.thread_ts = t.thread_ts AND q.created_at > t.claimed_at)
+        FROM tickets t"""
+
+    def sync_cases(self, *, now: float) -> None:
+        """Tickets older than this table get their case, and a case knows its ticket's issue."""
+        with self._lock, self._db:
+            self._db.execute(
+                self._OLD_TICKET_CASES, (1, now))
+            self._db.execute(
+                "UPDATE cases SET issue = (SELECT t.issue FROM tickets t WHERE t.channel = cases.channel"
+                " AND t.thread_ts = cases.thread_ts) WHERE issue IS NULL")
+
+    def site_rows_without_ticket(self, channel: str, *, before: float) -> list[dict]:
+        """Open site handoffs of threads with no ticket yet.
+        The handoff names the thread; a row without one is never guessed about."""
+        with self._lock:
+            rows = self._db.execute(
+                """SELECT q.channel, h.thread_ts, q.ts, q.created_at FROM watch_queue q
+                   JOIN site_complaint_handoffs h ON h.channel = q.channel AND h.trigger_ts = q.ts
+                   LEFT JOIN tickets t ON t.channel = q.channel AND t.thread_ts = h.thread_ts
+                   WHERE q.state = 'open' AND q.channel = ? AND q.created_at < ? AND q.ts NOT LIKE '%-%'
+                     AND NOT EXISTS (SELECT 1 FROM watch_route r WHERE r.channel = q.channel AND r.ts = q.ts)
+                     AND t.channel IS NULL
+                   ORDER BY q.created_at, q.ts""", (channel, before)).fetchall()
+        return [dict(zip(("channel", "thread_ts", "ts", "created_at"), row)) for row in rows]
+
+    def release_carried_rows(self, *, untaken_before: float | None = None) -> None:
+        """Rows carried by a case go back to the coordinator digest: those that still have no case,
+        or (None) all of them, when `[cases]` is off and nobody follows a case."""
+        with self._lock, self._db:
+            self._db.execute(
+                """UPDATE watch_queue SET sent_at = NULL, sent_kind = NULL, digested_at = NULL, send_attempts = 0
+                   WHERE state = 'open' AND sent_kind = 'case' AND (? IS NULL OR created_at < ? AND NOT EXISTS (
+                     SELECT 1 FROM site_complaint_handoffs h
+                     JOIN cases c ON c.channel = h.channel AND c.thread_ts = h.thread_ts
+                     WHERE h.channel = watch_queue.channel AND h.trigger_ts = watch_queue.ts))""",
+                (untaken_before, untaken_before))
+
+    def close_settled_watch_rows(self) -> None:
+        """A closed case ends the rows of its thread that came before its issue (one the watch routes itself:
+        once reported) and its reported work results (`<thread_ts>-<event>`); a later message of the thread stays with the coordinator;
+        a watch question waits for its own answer and ends when it is resolved and reported."""
+        with self._lock, self._db:
+            self._db.execute(
+                """UPDATE watch_queue SET state = 'closed' WHERE state = 'open' AND (
+                     (sent_at IS NOT NULL AND EXISTS (
+                        SELECT 1 FROM watch_route r WHERE r.channel = watch_queue.channel
+                        AND r.ts = watch_queue.ts AND r.status = 'resolved'))
+                     OR EXISTS (
+                        SELECT 1 FROM cases c WHERE c.channel = watch_queue.channel AND c.state = 'closed'
+                        AND NOT EXISTS (
+                               SELECT 1 FROM watch_route r WHERE r.channel = watch_queue.channel
+                               AND r.ts = watch_queue.ts AND r.status = 'waiting_owner')
+                        AND ((watch_queue.sent_at IS NOT NULL
+                              AND substr(watch_queue.ts, 1, length(c.thread_ts) + 1) = c.thread_ts || '-')
+                             OR (watch_queue.created_at <= c.created_at
+                                 AND (watch_queue.sent_at IS NOT NULL OR NOT EXISTS (
+                                     SELECT 1 FROM watch_route r WHERE r.channel = watch_queue.channel
+                                     AND r.ts = watch_queue.ts))
+                                 AND (c.thread_ts = watch_queue.ts
+                                 OR EXISTS (SELECT 1 FROM site_complaint_handoffs h WHERE h.channel = c.channel
+                                            AND h.thread_ts = c.thread_ts AND h.trigger_ts = watch_queue.ts))))))""")
+
+    def issue_of_another_thread(self, repo: str, issue: int, channel: str, thread_ts: str) -> bool:
+        """GitHub does not tell letter case in a repository name, so neither does this."""
+        with self._lock:
+            return self._db.execute(
+                "SELECT 1 FROM tickets WHERE repo = ? COLLATE NOCASE AND issue = ? AND NOT (channel = ? AND thread_ts = ?)",
+                (repo, issue, channel, thread_ts)).fetchone() is not None
+
+    def forget_adoption_misses(self) -> None:
+        with self._lock, self._db:
+            self._db.execute("UPDATE tickets SET adoption_misses = 0 WHERE state IN ('creating', 'uncertain')")
+
+    def revive_uncertain_tickets(self) -> None:
+        """Tickets given up as `uncertain-not-found` before re-creation existed or without it:
+        backlog, so their case starts without a worker."""
+        with self._lock, self._db:
+            self._db.execute(  # a ticket lost while `[cases]` was off already has its row
+                "UPDATE cases SET worker = 0 WHERE EXISTS (SELECT 1 FROM tickets t WHERE t.channel = cases.channel"
+                " AND t.thread_ts = cases.thread_ts AND t.state = 'failed' AND t.reason = 'uncertain-not-found')")
+            self._db.execute(
+                self._OLD_TICKET_CASES + " WHERE t.state = 'failed' AND t.reason = 'uncertain-not-found'", (0, 0))
+            self._db.execute(
+                "UPDATE tickets SET state = 'uncertain', reason = NULL, adoption_misses = 0, notice_attempts = NULL"
+                " WHERE state = 'failed' AND reason = 'uncertain-not-found'")
 
     def created_tickets_without_work_items(self) -> list[dict]:
         """Created tickets with no work item row — the orphan sweep worklist
@@ -2730,17 +2895,42 @@ class Store:
              item["permalink"], item["route"], item["urgency"], now),
         ).rowcount == 1
 
-    def watch_enqueue_item(self, item: dict, *, now: float) -> bool:
-        """Idempotent watch_queue row (channel+ts); returns True when newly inserted."""
+    def watch_enqueue_item(self, item: dict, *, now: float, carried: bool = False,
+                           later_in: str | None = None) -> bool:
+        """Idempotent watch_queue row (channel+ts); returns True when newly inserted.
+
+        carried: a case takes it (watch_carry), so no digest may see it even for a moment.
+        later_in: the thread whose case must know, in the same transaction, that this came after its ticket.
+        """
         with self._lock:
             try:
                 added = self._watch_queue_insert(item, now=now)
+                if added and carried:
+                    self._watch_carry(item["channel"], item["ts"], True, now)
+                if later_in is not None:
+                    self._db.execute("UPDATE cases SET later = 1 WHERE channel = ? AND thread_ts = ?",
+                                     (item["channel"], later_in))
                 self._db.commit()
             except BaseException:
                 with contextlib.suppress(Exception):
                     self._db.rollback()
                 raise
         return added
+
+    def _watch_carry(self, channel: str, ts: str, carried: bool, now: float) -> None:
+        if carried:
+            self._db.execute(
+                "UPDATE watch_queue SET sent_at = ?, sent_kind = 'case', digested_at = ?"
+                " WHERE channel = ? AND ts = ? AND sent_at IS NULL", (now, now, channel, ts))
+        else:
+            self._db.execute(
+                "UPDATE watch_queue SET sent_at = NULL, sent_kind = NULL, digested_at = NULL, send_attempts = 0"
+                " WHERE channel = ? AND ts = ? AND sent_kind = 'case'", (channel, ts))
+
+    def watch_carry(self, channel: str, ts: str, carried: bool, *, now: float) -> None:
+        """A row is either carried by its case (by link only) or left to the digest."""
+        with self._lock, self._db:
+            self._watch_carry(channel, ts, carried, now)
 
     def watch_settle(self, ids: list[int], item: dict | None, *, now: float) -> bool:
         """ONE transaction: the queue item (if actionable) and the pending rows' delete.

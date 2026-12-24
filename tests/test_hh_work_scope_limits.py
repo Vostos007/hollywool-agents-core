@@ -523,11 +523,12 @@ def admit_n(tmp_path, count, *, gh=None):
                  "ts": ts, "user": "USTAFF1", "text": "баллы не начисли"}
         assert eng.handle_envelope(f"E{index + 1}", event) == "queued"
     st.pop_batch("loyalty-intake")
+    github = FakeGh()  # one GitHub: every issue has its own number
     for index in range(count):
         st.open_turn(f"T{index + 1}", "loyalty-intake",
                      [[INTAKE, f"1{index}.0", "USTAFF1"]], now="2026-11-22",
                      authority="report")
-        assert ticket_for(st, FakeGh(), f"T{index + 1}", f"1{index}.0")["ok"]
+        assert ticket_for(st, github, f"T{index + 1}", f"1{index}.0")["ok"]
     return eng, st
 
 
