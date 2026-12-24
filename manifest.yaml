@@ -436,14 +436,14 @@ orchestration:
     kind: own
     source: hollywool-agents
     version: "5"
-    sha256: "9ca5ee131e238e7d07554d4e1e8ed47272707192ff8b56890e65a22840654275"
+    sha256: "68ce4ac52ed817facf932302a0e74a2876160f75582a4d6e534b6abb16fc8827"
 
   - name: hw-run-scores
     path: tools/hw-run/hw_scores.py
     kind: own
     source: hollywool-agents
     version: "2"
-    sha256: "64422a4ca10df1dd75ff6ad89fed958141ccc8b3b1f304181c8335839d506308"
+    sha256: "07413cf1fa317359d3827a5748867a432db27cc80543177fa771b00735b2520f"
 
   - name: hw-run-work-stats
     path: tools/hw-run/hw_work_stats.py

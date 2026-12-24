@@ -96,6 +96,10 @@ class ScoresError(Exception):
     """Отказ чтения хранилища или плохой конфиг scoring: CLI отвечает отказом."""
 
 
+class NoReviewer(ScoresError):
+    """Подбор прочитал всё и не нашёл допустимого ревьюера; прочие ScoresError — сбой самого подбора."""
+
+
 # Форма записей совета (#672): sha256 вопроса — 64 hex-знака, решение — строка до 120 знаков.
 QUESTION_SHA_RE = re.compile(r"[0-9a-f]{64}")
 DECISION_LIMIT = 120
@@ -5054,6 +5058,16 @@ def check_reviewer(agent: str, author: str, risks=(), *, plan: dict | None = Non
                               author_entries=author_entries)
     if reason is not None:
         raise ScoresError(reason)
+    if agent == GEMINI_NEON_ROUTE and risks:
+        # ADR 0003: Neon — запасной. Пока подбор называет Claude Opus, Neon при риске GPT не допускается (#733)
+        try:
+            route = pick_reviewer(author, risks, author_model=author_model, author_switched=author_switched,
+                                  author_entries=author_entries)[0][0]
+        except NoReviewer:  # другая ошибка подбора (журнал не читается) — не доказательство, что Opus недоступен
+            route = None
+        if route == CLAUDE_OPUS_ROUTE:
+            raise ScoresError("правки GPT с риском ревьюит Claude Opus, пока он доступен: gemini-4-neon — "
+                              "запасной (ADR 0003)")
 
 
 def _default_model(entry: dict) -> str | None:
@@ -5182,7 +5196,7 @@ def pick_reviewer(author: str, risks=(), kind: str | None = None, *, codex_limit
                 f"нет допущенного к review маршрута «{route}» ({names}: роль, платный или быстрый "
                 f"маршрут — решение владельца 28.10)")})
     if not viable:
-        raise ScoresError("нет допустимого ревьюера: "
+        raise NoReviewer("нет допустимого ревьюера: "
                           + "; ".join(f"{r['route']}: {r['reason']}" for r in rejected))
     if gates:
         route, agent = viable[0]

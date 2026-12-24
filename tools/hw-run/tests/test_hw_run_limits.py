@@ -435,6 +435,52 @@ def test_glm_1302_does_not_sleep_past_task_deadline(fleet, tmp_path, monkeypatch
     assert len(json.loads(fleet[2].read_text())) == 1
 
 
+@pytest.mark.parametrize("answer, cancel, alive", [("false", True, True), ("true", True, False), ("false", False, False)])
+def test_failed_stop_before_a_deferred_retry_reaches_the_status(glm_env, tmp_path, monkeypatch, answer, cancel, alive):
+    """#527: 1302, остановка сессии не подтверждена, отмена между попытками — признак не теряется."""
+    fake(glm_env, "opencode2", """
+        if [ "$1" = api ]; then echo '{"interrupted":__ANSWER__}'; exit 0; fi
+        echo '{"type":"step_start","sessionID":"ses_al1ve"}'
+        echo '__ERROR__' >&2
+        exit 1
+    """.replace("__ANSWER__", answer).replace("__ERROR__", ZAI_RATE))
+
+    def between(*args, **kwargs):
+        if cancel:
+            hw_run.cancel_job(next(Path(os.environ["HW_RUN_JOBS"]).glob("job-*")))
+        raise hw_run.HwRunError("замены нет")
+    monkeypatch.setattr(hw_run, "_rate_limit_1302_replacement_plan", between)
+    result = hw_run.run_task("glm-oc", "task", task_mode="implementation", workdir=tmp_path, timeout_s=240)
+    status = json.loads((Path(result["job_dir"]) / "status.json").read_text())
+    assert (status["state"] == "cancelled") is cancel and "stop_unconfirmed" not in result
+    assert status.get("survivors_unverified", False) is alive
+
+
+@pytest.mark.parametrize("answers, alive", [(["true", "false"], True), (["false", "true"], True), (["true", "true"], False)])
+def test_cancel_in_a_retry_pause_remembers_every_failed_stop(glm_env, tmp_path, monkeypatch, answers, alive):
+    """#527: 1302 дважды, отмена в паузе перед третьим запуском — помнится остановка любой попытки."""
+    seen = tmp_path / "seen"
+    fake(glm_env, "opencode2", """
+        if [ "$1" = api ]; then
+            echo x >> __SEEN__; [ $(wc -l < __SEEN__) = 1 ] && a=__A__ || a=__B__
+            echo "{\\"interrupted\\":$a}"; exit 0
+        fi
+        echo '{"type":"step_start","sessionID":"ses_al1ve"}'
+        echo '__ERROR__' >&2
+        exit 1
+    """.replace("__SEEN__", str(seen)).replace("__A__", answers[0]).replace("__B__", answers[1]).replace("__ERROR__", ZAI_RATE))
+
+    def pause(_seconds):
+        if seen.exists() and len(seen.read_text().split()) == 2:
+            hw_run.cancel_job(next(Path(os.environ["HW_RUN_JOBS"]).glob("job-*")))
+    monkeypatch.setattr(hw_run, "_rate_limit_sleep", pause)
+    result = hw_run.run_task("glm-oc", "task", task_mode="implementation", workdir=tmp_path, timeout_s=600)
+    status = json.loads((Path(result["job_dir"]) / "status.json").read_text())
+    assert len(seen.read_text().split()) == 2
+    assert status["state"] == "cancelled" and status.get("survivors_unverified", False) is alive
+    assert "stop_unconfirmed" not in result and "stop_unconfirmed" not in read(Path(result["job_dir"]), "result.json")
+
+
 @pytest.fixture
 def receipt_writes(monkeypatch):
     """Причины, с которыми записана итоговая квитанция result.json (write_result), по порядку:
@@ -584,6 +630,36 @@ def test_1302_substitute_rejects_agent_with_auth_failure(glm_env, monkeypatch):
         hw_run._rate_limit_1302_replacement_plan(result, records=[failure], now=now)
     plan = hw_run._rate_limit_1302_replacement_plan(result, records=[], now=now)
     assert plan["agent"] == "glm-flash-oc"
+
+
+def test_every_cancelled_status_remembers_a_failed_stop(tmp_path):
+    """#527: признак ставит сама запись статуса — и при отмене в очереди за слотом, и в любом другом месте."""
+    attempt = tmp_path / "attempt-1"
+    attempt.mkdir()
+    (attempt / "result.json").write_text('{"stop_unconfirmed": false}')
+    for state, alive in (("cancelled", True), ("failed", False), ("running", False)):
+        hw_run._write_job_status(tmp_path, {"state": state})
+        assert read(tmp_path, "status.json").get("survivors_unverified", False) is alive
+
+
+def test_1302_substitute_with_an_exhausted_month_is_refused(glm_env, monkeypatch):
+    """#733: замена после 1302 проходит ту же проверку месячного блока, что и обычный план."""
+    result = {"agent": "glm-oc", "model_key": "zai-coding-plan/glm-5.4", "mode": "implementation", "effort": "low"}
+    model = hw_run._rate_limit_1302_replacement_plan(result)["resolved_model_id"]
+    monkeypatch.setattr(hw_run.hw_limits, "active", lambda *a, **k: {
+        model: {"reset_date": "2099-01-01", "job_id": "job-x", "noticed_at": "2026-01-01T00:00:00+00:00"}})
+    with pytest.raises(hw_run.HwRunError, match="месячная квота"):
+        hw_run._rate_limit_1302_replacement_plan(result)
+
+
+def test_substitute_blocked_after_the_choice_is_not_launched(glm_env, tmp_path, monkeypatch):
+    """#733: месячный блок появился между выбором замены и запуском — отказ до папки задания и процесса."""
+    plan = hw_run._rate_limit_1302_replacement_plan(
+        {"agent": "glm-oc", "model_key": "zai-coding-plan/glm-5.4", "mode": "implementation", "effort": "low"})
+    monkeypatch.setattr(hw_run, "_monthly_quota_block_reason", lambda p, *a: "месячный блок" if p is plan else None)
+    monkeypatch.setattr(hw_run, "_prepare_launch", lambda *a, **k: pytest.fail("замена готовится к запуску"))
+    with pytest.raises(hw_run.HwRunError, match="замена не запущена: месячный блок"):
+        hw_run._run_task_once(plan["agent"], "hi", task_mode="implementation", workdir=tmp_path, replacement_plan=plan)
 
 
 def test_1302_run_never_launches_auth_failed_substitute_and_reads_fresh_per_retry(glm_env, tmp_path, monkeypatch):

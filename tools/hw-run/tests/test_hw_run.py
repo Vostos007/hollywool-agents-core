@@ -425,6 +425,19 @@ class TestRun:
         assert result["stderr_tail"] == ""  # образец чист
         assert marker.exists()  # сессия для остановки найдена в исходном stdout
 
+    @pytest.mark.parametrize("answer, alive", [('{"interrupted":true}', False), ('{"interrupted":false}', True), ("", True)])
+    def test_unconfirmed_opencode2_stop_is_visible(self, env, answer, alive):
+        """#527: общий сервис не подтвердил остановку сессии — статус говорит, что она может ещё писать."""
+        fake(env, "opencode2", """
+            if [ "$1" = api ]; then echo '__ANSWER__'; exit 0; fi
+            echo '{"sessionID":"ses_al1ve"}'
+            sleep 30
+        """.replace("__ANSWER__", answer))
+        result = hw_run.run_task("glm-5.3", "hi", task_mode="implementation", workdir=env,
+                                 timeout_s=2, start_timeout_s=5)
+        assert result["status"] == "failed"
+        assert read(Path(result["job_dir"]), "status.json").get("survivors_unverified", False) is alive
+
     def test_overall_timeout_kills_and_reports(self, env):
         fake(
             env,
@@ -1387,6 +1400,27 @@ class TestAudit1740Lifecycle:
         assert read(job, "result.json") == result and read(job, "status.json") == status
         assert hw_run.main(["result", job.name]) == 1
         assert json.loads(capsys.readouterr().out)["reason"] == "cancelled"
+
+    @pytest.mark.parametrize("answer, alive", [("true", False), ("false", True)])
+    def test_cancel_during_finalisation_keeps_the_failed_stop(self, env, monkeypatch, answer, alive):
+        """#527: клиент упал сам, остановка не подтверждена, отмена пришла позже — сессия всё ещё может писать."""
+        fake(env, "opencode2", """
+            if [ "$1" = api ]; then echo '{"interrupted":__ANSWER__}'; exit 0; fi
+            echo '{"sessionID":"ses_al1ve"}'
+            exit 3
+        """.replace("__ANSWER__", answer))
+        original = hw_run._interrupt_opencode2
+
+        def stop_then_cancel(*args):
+            failure = original(*args)
+            hw_run.cancel_job(next(Path(os.environ["HW_RUN_JOBS"]).glob("job-*")))
+            return failure
+
+        monkeypatch.setattr(hw_run, "_interrupt_opencode2", stop_then_cancel)
+        result = hw_run.run_task("glm-5.3", "hi", task_mode="implementation", workdir=env,
+                                 timeout_s=20, start_timeout_s=5)
+        assert result["reason"] == "cancelled"
+        assert read(Path(result["job_dir"]), "status.json").get("survivors_unverified", False) is alive
 
     def test_cancel_under_final_lock_removes_stalled_idle(self, env, monkeypatch):
         fake(env, "pi", _pi_says("ok"))

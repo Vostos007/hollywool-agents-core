@@ -186,11 +186,14 @@ class TestRecollectProof:
         (job / "result.json").write_text(json.dumps(receipt), encoding="utf-8")
         return job
 
-    def test_recollect_collects_proof_from_retained_stdout(self, env, real_registry, tmp_path, capsys):
+    def test_recollect_collects_proof_from_retained_stdout(self, env, real_registry, tmp_path, capsys, monkeypatch):
         """Разовый пересбор собирает наблюдённые модели из сохранившегося stdout и записывает
         пометку recollected; hw-review после пересбора принимает; повторный пересбор отказ."""
         job = self._cancelled_job(env, tmp_path)
+        written = []
+        monkeypatch.setattr(hw_run.hw_events, "append_event", lambda result: written.append(result) or True)
         assert hw_run.main(["result", job.name, "--recollect-proof"]) == 1  # задание failed — код 1
+        assert written == []  # итоговое событие уже есть: второе посчитало бы задание дважды (#982)
         out = json.loads(capsys.readouterr().out)
         proof = out["runtime_proof"]
         assert proof["observed_models"] == ["glm-5.3-flash"] and proof["recollected"] is True

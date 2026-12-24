@@ -5018,6 +5018,8 @@ def _write_job_status(job: Path, status: dict, selection: dict | None = None) ->
             request = read_json(job / "request.json")
             if isinstance(request, dict) and isinstance(request.get("selection"), dict):
                 selection = request["selection"]
+    if status.get("state") == "cancelled" and _earlier_stop_unconfirmed(job):
+        status = {**status, "survivors_unverified": True}
     write_json(job / "status.json", {**status, **({"selection": selection} if isinstance(selection, dict) else {})})
 
 
@@ -5038,6 +5040,15 @@ def _move_attempt(job: Path, n: int, retry_prompt: str) -> None:
             source.replace(attempt / name)  # archived status.json переехал при публикации running
     with private_file(attempt / "retry_prompt.md") as handle:
         handle.write(retry_prompt.encode("utf-8"))
+
+
+def _earlier_stop_unconfirmed(job: Path) -> bool:
+    """Сессия какой-то из прошлых попыток не подтвердила остановку: после отмены она ещё может писать (#527)."""
+    for path in job.glob("attempt-*/result.json"):
+        with contextlib.suppress(OSError, ValueError, TypeError):
+            if "stop_unconfirmed" in read_json(path):
+                return True
+    return False
 
 
 def _finish_first_attempt(job: Path, result: dict, attempts: list, *, cancelled: bool) -> dict:
@@ -5070,6 +5081,10 @@ def _finish_first_attempt(job: Path, result: dict, attempts: list, *, cancelled:
         if cancelled:
             result = {**result, "status": "failed", "reason": "cancelled"}
             receipt.update(state="cancelled", reason="cancelled")
+        if "stop_unconfirmed" in result:  # только для статуса: в квитанцию признак не идёт
+            result = dict(result)
+            if result.pop("stop_unconfirmed") or cancelled:
+                receipt["survivors_unverified"] = True
         with contextlib.suppress(OSError):
             status_path = job / "status.json"
             existing_terminal = False
@@ -5278,6 +5293,8 @@ def _rate_limit_1302_replacement_plan(result: dict, *, records: list[dict] | Non
         raise HwRunError("rate_limit 1302: сбой входа (auth) у замены")
     if hw_scores.catalog_gone(plan["cli"], plan.get("provider"), (plan["resolved_model_id"],), now):
         raise HwRunError(f"rate_limit 1302: у замены {hw_scores.CATALOG_GONE}")
+    if _monthly_quota_block_reason(plan) is not None:  # тот же месячный блок, что у обычного плана (#733)
+        raise HwRunError("rate_limit 1302: у замены исчерпана месячная квота")
     return plan
 
 
@@ -5550,9 +5567,11 @@ def _run_task(agent_id: str, prompt: str, **kwargs) -> dict:
         # status.json, задание не висит в running; причина отказа — в заметках итога.
         result = {**result, "notes": sorted({*result.get("notes", []), f"повтор не начался: {exc}"})}
         return _finish_first_attempt(job, result, attempts, cancelled=False)
-    except (HwRunError, OSError, ValueError):
+    except (HwRunError, OSError, ValueError) as exc:
         # Повтор не начался: квитанция первой попытки возвращается целиком —
         # result.json и терминальный status.json.
+        if isinstance(exc, HwRunError):
+            result = {**result, "retry_refused": str(exc)}
         return _finish_first_attempt(job, result, attempts, cancelled=False)
 
 
@@ -6285,6 +6304,9 @@ def _run_task_once(
             if not plan_only and (reason := hw_scores._reviewer_quota_refusal(plan)):
                 raise HwRunError(reason)
     else:
+        # блок мог появиться между выбором замены и её запуском (#733)
+        if replacement_plan is not None and (reason := _monthly_quota_block_reason(replacement_plan)):
+            raise HwRunError(f"замена не запущена: {reason}")
         plan = (_live_plan(replacement_plan, task_type, task_mode, review=review_check,
                            auth_records=auth_records, auth_now=auth_now) if replacement_plan is not None
                 else _task_plan(agent_id, model, effort, task_type, task_mode, fast_ok, effort_reason,
@@ -6673,6 +6695,7 @@ def _run_task_once(
                     cancelled_result = None
                     if not new_job and _cancelled(job):
                         cancelled_result = read_json(job / "attempt-1" / "result.json")
+                        cancelled_result.pop("stop_unconfirmed", None)
                         cancelled_result.update(status="failed", reason="cancelled", attempts=prior_attempts,
                                                 **_school_fields(cancelled_result))
                     elif new_job and _launch_cancelled(job):
@@ -6950,13 +6973,14 @@ def _run_task_once(
             # пустые образцы по своему правилу. Полный stderr/stdout остаются в файлах
             # задания, а исходный stdout не замещается: им же пользуется остановка opencode2.
             sample_out = sample_err = ""
-        interrupted_session = False
+        interrupted_session, session_alive, stop_failed = False, False, False
         # FAIL-06 holds for implementation only: a review runs `--standalone`, its private server lives in
         # the sandbox's PID namespace and ends with the run, so the shared service has no session to stop.
         shared_service = exe == "opencode2" and "--standalone" not in argv
         if shared_service and (kill_reason or proc.returncode != 0):
             failure = _interrupt_opencode2(stdout, argv[0], launch_environment, cwd)
-            interrupted_session = True
+            interrupted_session, stop_failed = True, bool(failure)
+            session_alive = stop_failed and bool(kill_reason)
             if failure:
                 notes.append(failure)
         if final_path is not None:
@@ -7214,12 +7238,15 @@ def _run_task_once(
                 result = {**result, "status": "failed", "reason": "cancelled"}
                 if shared_service and not interrupted_session:
                     failure = _interrupt_opencode2(stdout, argv[0], launch_environment, cwd)
+                    stop_failed = bool(failure)
                     if failure:
                         result.setdefault("notes", []).append(failure)
+                session_alive = stop_failed
             if result["reason"] != "stalled":
                 result.pop("idle_s", None)
             if defer_premature and _deferred_receipt(result):
-                return result
+                # отложенный итог пишет _finish_first_attempt: ему нужен и признак остановки (#527)
+                return {**result, "stop_unconfirmed": session_alive} if stop_failed else result
             if reviewed_job_id and task_mode == "review":
                 result = {**result, **hw_scores.record_review_verdict(reviewed_job_id, result)}
             result = write_result(job, result)
@@ -7244,6 +7271,8 @@ def _run_task_once(
                     "branch": result.get("branch"),
                     "label": result.get("label"),
                     **({"idle_s": result["idle_s"]} if "idle_s" in result else {}),
+                    # сессия общего сервиса opencode2 не подтвердила остановку: она ещё может писать (#527)
+                    **({"survivors_unverified": True} if session_alive else {}),
                     **({"attempts": attempts} if attempts else {}),
                     **({"model_key": final_plan["model_key"], "switches": switches} if switches else {}),
                     **({"auto_continues": auto_continues} if auto_continues else {}),
@@ -8364,9 +8393,8 @@ def _recollect_proof(job: Path) -> dict:
         if not proof:
             raise HwRunError("recollect-proof: в сохранившемся stdout задания нет наблюдений модели — отказ")
         proof["recollected"] = True  # аудит: доказательство пересобрано после окончания задания
-        result = write_result(job, {**result, "runtime_proof": proof})
-        append_job_event(job, result)
-        return result
+        # Итоговое событие задания уже записал раннер: второе посчитало бы задание дважды (#982)
+        return write_result(job, {**result, "runtime_proof": proof})
 
 
 def job_result(job: Path, *, recollect_proof: bool = False) -> dict:

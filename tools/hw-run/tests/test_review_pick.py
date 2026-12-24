@@ -1672,6 +1672,29 @@ def test_gpt_high_risk_neon_model_needs_the_dedicated_gemini_4_neon_entry(source
     plan = hw_run.resolve_plan("agy", "gemini-4-neon-high", task_mode="review")
     assert hw_scores.reviewer_refusal("agy", "terra-pi", ["security"], plan=plan) is not None
     assert hw_scores.reviewer_refusal("gemini-4-neon", "terra-pi", ["security"]) is None
-    hw_scores.check_reviewer("gemini-4-neon", "terra-pi", ["security"])
+    with pytest.raises(hw_scores.ScoresError, match="пока он доступен"):  # #733: Opus доступен — Neon ждёт
+        hw_scores.check_reviewer("gemini-4-neon", "terra-pi", ["security"])
     for opus in ("opus-claude", "opus-agy", "opus-cursor"):  # опус-маршруты не задеты
         assert hw_scores.reviewer_refusal(opus, "terra-pi", ["security"]) is None
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_neon_reviews_risky_gpt_changes_only_without_opus(source, quiet_limits, monkeypatch, available):
+    """#733: обычный путь (в том числе --reviews JOB) согласован с подбором ревьюера."""
+    real = hw_scores._reviewer_quota_refusal
+    monkeypatch.setattr(hw_scores, "_reviewer_quota_refusal", lambda plan: (
+        "квота" if not available and "opus" in plan["resolved_model_id"] else real(plan)))
+    if available:
+        with pytest.raises(hw_scores.ScoresError, match="Claude Opus"):
+            hw_scores.check_reviewer("gemini-4-neon", "terra-pi", ["security"])
+    else:
+        hw_scores.check_reviewer("gemini-4-neon", "terra-pi", ["security"])
+
+
+def test_neon_is_refused_when_the_pick_itself_fails(source, quiet_limits, monkeypatch):
+    """Нечитаемый журнал не доказывает, что Opus недоступен (#733)."""
+    def broken(*args, **kwargs):
+        raise hw_scores.ScoresError("хранилище оценок не читается")
+    monkeypatch.setattr(hw_scores, "read_records", broken)
+    with pytest.raises(hw_scores.ScoresError, match="не читается"):
+        hw_scores.check_reviewer("gemini-4-neon", "terra-pi", ["security"])
