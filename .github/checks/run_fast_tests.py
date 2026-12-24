@@ -16,12 +16,16 @@
 """
 from __future__ import annotations
 
+import contextlib
 import argparse
+import hashlib
+import json
 import os
 import pathlib
 import re
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -345,6 +349,109 @@ def select_fast_targets(
     return chosen, note
 
 
+MAX_SKIPPED_BYTES = 32768  # список идёт через переменную среды и квитанцию
+
+
+def _batches(targets: list[str]) -> list[list[str]]:
+    """Одноимённые файлы — в разные запуски pytest; тесты одного файла — в один."""
+    batches: list[list[str]] = []
+    place: dict[str, int] = {}
+    seen: dict[str, int] = {}
+    for target in targets:
+        path = target.split("::", 1)[0]
+        if path not in place:
+            name = pathlib.Path(path).name
+            place[path] = seen.get(name, 0)
+            seen[name] = place[path] + 1
+        while place[path] >= len(batches):
+            batches.append([])
+        batches[place[path]].append(target)
+    return batches
+
+
+def _selection(targets: list[str]) -> str:
+    """Отпечаток того, что этот прогон обязан проверить: на одном дереве выбор зависит и от настроек git."""
+    facts = [sorted(targets), os.environ.get("HW_NIGHTLY_COMPANION") or ""]
+    return hashlib.sha256(json.dumps(facts).encode()).hexdigest()
+
+
+def _only_from_receipt(raw: str, targets: list[str]) -> dict | None:
+    """Что собрано и пропущено в прогоне PR на этом же дереве. Запись чужая: берётся, только если PR выбрал
+    те же файлы и каждый названный тест — из них. Иначе None — идёт весь выбор."""
+    try:
+        receipt = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(receipt, dict) or receipt.get("selection") != _selection(targets):
+        return None
+    ids = receipt.get("tests")
+    if not isinstance(ids, list) or not all(isinstance(i, str) and i.split("::", 1)[0] in set(targets) for i in ids):
+        return None
+    collected = receipt.get("collected")
+    if (not isinstance(collected, list) or len(collected) != len(_batches(targets))
+            or not all(isinstance(c, str) and c for c in collected)):
+        return None
+    return {"collected": collected, "tests": ids}
+
+
+def _run_batches(targets: list[str], deadline: float, before: dict | None = None) -> tuple[int, dict | None]:
+    """(код, что собрано и пропущено); None — какой-то запуск этого не записал. before — такая же запись PR:
+    запуск, собравший то же самое, повторяет только пропущенное там."""
+    result, skipped, collected = 0, set(), []
+    known = True
+    # Вывод шага пишет только этот прогон: тесты сами запускают его код и дописали бы свой список.
+    # Чужие ключи pytest с раннера сузили бы прогон незаметно для квитанции.
+    env = {name: value for name, value in os.environ.items() if name not in ("GITHUB_OUTPUT", "PYTEST_ADDOPTS")}
+    try:
+        scratch = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+    except OSError:  # нет места под список — тесты идут без него, квитанции не будет
+        scratch = contextlib.nullcontext()
+    with scratch as tmp:
+        for number, batch in enumerate(_batches(targets)):
+            out = pathlib.Path(tmp, f"{number}.json") if tmp else pathlib.Path(os.devnull)
+            only = ""
+            if before and tmp:
+                try:
+                    receipt = pathlib.Path(tmp, f"{number}.before.json")
+                    receipt.write_text(json.dumps({"collected": before["collected"][number], "tests": [
+                        name for name in before["tests"] if name.split("::", 1)[0] in batch]}),
+                                       encoding="utf-8")
+                    only = str(receipt)
+                except OSError:  # не записать квитанцию — идёт весь запуск
+                    print("warning: квитанция PR не записана, идут все тесты", file=sys.stderr)
+            proc = subprocess.run(
+                [sys.executable, str(pathlib.Path(__file__).with_name("pytest_skips.py")), str(out), only,
+                 # confcutdir: с -c /dev/null pytest считает границей /dev и обходит все папки выше дерева
+                 # (17 с вместо 0,01 с на TMPDIR с десятками тысяч записей, замер 23.12.2026).
+                 "-c", os.devnull, "--rootdir", str(ROOT), "--confcutdir", str(ROOT), *batch, "-o", "faulthandler_timeout=180", "-q"],
+                cwd=ROOT,
+                env=env,
+                timeout=max(0, deadline - time.monotonic()),
+            )
+            if result in (0, 4, 5) and proc.returncode:  # упавший тест важнее, чем «тестов не нашлось»
+                result = proc.returncode if proc.returncode not in (4, 5) else result or proc.returncode
+            try:
+                seen = json.loads(out.read_text(encoding="utf-8"))
+                skipped.update(seen["tests"])
+                collected.append(seen["collected"])
+            except (OSError, ValueError):
+                known = False
+    return result, {"collected": collected, "tests": sorted(skipped)} if known else None
+
+
+def _publish_skipped(seen: dict | None, targets: list[str]) -> None:
+    """Вывод шага для квитанции. Не записан — квитанции не будет, main повторит весь выбор."""
+    path = os.environ.get("GITHUB_OUTPUT")
+    text = json.dumps({"selection": _selection(targets), **(seen or {})})
+    if not path or seen is None or len(text) > MAX_SKIPPED_BYTES:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(f"skipped={text}\n")
+    except OSError:
+        print("warning: список пропущенных тестов не записан", file=sys.stderr)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Быстрый дневной прогон тестов (core smoke + затронутые).")
     ap.add_argument("--base", default=os.environ.get("HW_CI_BASE_SHA", ""), help="Базовый SHA для git diff.")
@@ -390,29 +497,17 @@ def main(argv: list[str] | None = None) -> int:
         os.environ["HW_NIGHTLY_COMPANION"] = "1"
     # Быстрый дневной прогон (единицы файлов, < 100 МБ RAM) не занимает тяжёлый слот hw_permit,
     # чтобы не стоять в очереди за чужими долгими прогонами.
-    # Multiple packages may ship identically named tests. Keep all of them.
-    batches = []
-    occurrences = {}
-    for target in targets:
-        name = pathlib.Path(target).name
-        index = occurrences.get(name, 0)
-        if index == len(batches):
-            batches.append([])
-        batches[index].append(target)
-        occurrences[name] = index + 1
-    if not batches:
+    if not targets:
         return 2
     deadline = time.monotonic() + 600
-    result = 0
+    only = _only_from_receipt(os.environ.get("HW_CI_ONLY") or "null", targets)
     try:
-        for batch in batches:
-            proc = subprocess.run(
-                [sys.executable, "-m", "pytest", "-c", os.devnull, "--rootdir", str(ROOT),
-                 *batch, "-o", "faulthandler_timeout=180", "-q"],
-                cwd=ROOT,
-                timeout=max(0, deadline - time.monotonic()),
-            )
-            result = result or proc.returncode
+        if only is not None:
+            print("::notice title=Fast CI::PR проверил это же дерево; если собраны те же тесты, "
+                  f"повторяются только пропущенные там: {len(only['tests'])}")
+        result, seen = _run_batches(targets, deadline, only)
+        if only is None:
+            _publish_skipped(seen, targets)
         return result
     except subprocess.TimeoutExpired:
         print("::error title=Fast CI timeout::быстрый прогон превысил 600с", file=sys.stderr)

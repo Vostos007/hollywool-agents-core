@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Квитанция «полный набор уже прошёл на этом дереве» для job tests репозитория hollywool-agents.
+"""Квитанция «те же тесты уже прошли на этом дереве» для job tests репозитория hollywool-agents.
 
 Квитанцию пишет НЕ это задание и НЕ этот файл: её пишет отдельное задание
 tested-receipt без checkout, с пустыми правами, из значений GitHub (номер PR,
@@ -48,10 +48,13 @@ MEMBER = "receipt.json"
 JOB_NAME = "tests"
 RECEIPT_JOB = "tested-receipt"
 PYTEST_STEP = "pytest"
-FIELDS = {"pr", "head", "merge", "env_sha256", "python", "runner", "verdict"}
+FIELDS = {"pr", "head", "base", "merge", "env_sha256", "python", "runner", "verdict", "skipped"}
+SPLIT_CONF = ".github/repo-split.conf"
 # merge-коммит PR при слиянии заменяется коммитом main, поэтому его дерево берётся из API
 # и сравнивается с деревом push отдельно (`_merge_is_this_pr`); дерево включает и файл workflow.
-COMPARED = {"pr", "head", "env_sha256", "python", "runner"}
+# base — от чего отобраны быстрые тесты: у PR его база, у push прежняя вершина main.
+COMPARED = {"pr", "head", "base", "env_sha256", "python", "runner", "verdict"}
+VERDICTS = ("fast", "full")  # режим набора: квитанция другого режима не подходит
 
 
 def decide(data: bytes, expected: dict, conclusion: str | None) -> str:
@@ -72,14 +75,21 @@ def decide(data: bytes, expected: dict, conclusion: str | None) -> str:
             return "full"
         if type(receipt["pr"]) is not int or receipt["pr"] <= 0:
             return "full"
-        for field in ("head", "merge"):
+        for field in ("head", "base", "merge"):
             if not isinstance(receipt[field], str) or not re.fullmatch(r"[0-9a-f]{40}", receipt[field]):
                 return "full"
         if not isinstance(receipt["env_sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", receipt["env_sha256"]):
             return "full"
         if any(not isinstance(receipt[f], str) or not receipt[f] for f in ("python", "runner")):
             return "full"
-        if receipt["verdict"] != "full":
+        if receipt["verdict"] not in VERDICTS:
+            return "full"
+        skipped = receipt["skipped"]  # пишет и сверяет с выбором push run_fast_tests.py
+        if not isinstance(skipped, dict) or set(skipped) != {"selection", "collected", "tests"}:
+            return "full"
+        if not isinstance(skipped["selection"], str) or not all(isinstance(skipped[k], list) for k in ("collected", "tests")):
+            return "full"
+        if not all(isinstance(i, str) for i in skipped["collected"] + skipped["tests"]):
             return "full"
         if any(receipt[field] != expected[field] for field in COMPARED):
             return "full"
@@ -136,12 +146,14 @@ def _pytest_really_passed(api, repo: str, run_id: int) -> bool:
     return len(steps) == 1 and steps[0].get("conclusion") == "success"
 
 
-def _merge_is_this_pr(api, repo: str, merge: str, head: str, tree: str) -> bool:
-    """Дерево берётся из API: у merge-коммита два родителя, второй равен head PR."""
+def _merge_is_this_pr(api, repo: str, merge: str, head: str, tree: str, before: str) -> bool:
+    """Дерево берётся из API: у merge-коммита два родителя, второй равен head PR, первый — прежняя
+    вершина main: быстрый набор отобран по отличиям от базы, другая база — другой набор."""
     commit = api.get_json(f"/repos/{repo}/commits/{merge}")
     parents = commit.get("parents")
     return (
         isinstance(parents, list) and len(parents) == 2 and parents[1].get("sha") == head
+        and parents[0].get("sha") == before
         and ((commit.get("commit") or {}).get("tree") or {}).get("sha") == tree
     )
 
@@ -150,22 +162,22 @@ def _full(reason: str, pr=None, run=None) -> dict:
     return {"decision": "full", "pr": pr, "run": run, "reason": reason}
 
 
-def _check_run(api, repo: str, run: dict, number: int, head: str, want: dict, tree: str):
-    """Вернуть None, если прогон подходит для пропуска, иначе название сработавшего барьера."""
+def _check_run(api, repo: str, run: dict, number: int, head: str, want: dict, tree: str, before: str):
+    """(None, пропущенные в PR тесты), если прогон подходит, иначе (название барьера, None)."""
     if not _run_belongs_to_pr(run, repo, number, head):
-        return "run does not belong to the PR (event, head, workflow path, repository or fork)"
+        return "run does not belong to the PR (event, head, workflow path, repository or fork)", None
     artifacts = api.get_json(f"/repos/{repo}/actions/runs/{run['id']}/artifacts?name={ARTIFACT}")["artifacts"]
     live = [a for a in artifacts if a.get("name") == ARTIFACT and not a.get("expired")]
     if len(live) != 1:
-        return "receipt artifact missing, expired or duplicated"
+        return "receipt artifact missing, expired or duplicated", None
     data = _read_member(api.get_bytes(f"/repos/{repo}/actions/artifacts/{live[0]['id']}/zip"))
     if decide(data, want, run.get("conclusion")) != "skip":
-        return "receipt incomplete or environment/python/runner/head/pr differ"
+        return "receipt incomplete or environment/python/runner/verdict/base/head/pr differ", None
     if not _pytest_really_passed(api, repo, run["id"]):
-        return "pytest, tests or tested-receipt job did not succeed exactly once"
-    if not _merge_is_this_pr(api, repo, json.loads(data)["merge"], head, tree):
-        return "receipt merge commit is not a two-parent merge of the PR head or its tree differs from the pushed tree"
-    return None
+        return "pytest, tests or tested-receipt job did not succeed exactly once", None
+    if not _merge_is_this_pr(api, repo, json.loads(data)["merge"], head, tree, before):
+        return "receipt merge commit is not a two-parent merge of the PR head into the previous main or its tree differs from the pushed tree", None
+    return None, json.loads(data)["skipped"]
 
 
 def decide_push(api, repo: str, sha: str, expected: dict) -> dict:
@@ -179,6 +191,8 @@ def decide_push(api, repo: str, sha: str, expected: dict) -> dict:
     Результат всегда несёт `reason`: какой барьер сработал.
     """
     try:
+        if expected["split_changed"]:  # PR читает границу из базы, push — из HEAD: набор другой
+            return _full(f"{SPLIT_CONF} changed: the push selects a different set of tests")
         pulls = api.get_json(f"/repos/{repo}/commits/{sha}/pulls")
         merged = [p for p in pulls if p.get("merged_at") and p.get("merge_commit_sha") == sha
                   and (p.get("base") or {}).get("ref") == "main"]
@@ -195,12 +209,12 @@ def decide_push(api, repo: str, sha: str, expected: dict) -> dict:
         )["workflow_runs"]
         if not runs:
             return _full("no successful pull_request run of ci.yml for the PR head", pr=number)
-        want = {k: v for k, v in expected.items() if k != "tree"} | {"pr": number, "head": head}
+        want = {k: v for k, v in expected.items() if k not in ("tree", "split_changed")} | {"pr": number, "head": head}
         reasons = []
         for run in runs[:5]:
-            reason = _check_run(api, repo, run, number, head, want, expected["tree"])
+            reason, skipped = _check_run(api, repo, run, number, head, want, expected["tree"], expected["base"])
             if reason is None:
-                return {"decision": "skip", "pr": number, "run": run["id"],
+                return {"decision": "skip", "pr": number, "run": run["id"], "skipped": skipped,
                         "reason": "all barriers matched"}
             reasons.append(f"run {run.get('id')}: {reason}")
         return _full("; ".join(reasons), pr=number)
@@ -246,11 +260,15 @@ def _git(*args: str) -> str:
 
 def local_facts(runner: str) -> dict:
     """Дерево из git; хэш окружения и python - вывод шага workflow (пустое значение даёт full)."""
+    base = os.environ["PUSH_BEFORE"]
     return {
         "tree": _git("rev-parse", "HEAD^{tree}"),
         "env_sha256": os.environ["ENV_SHA256"],
         "python": os.environ["ENV_PYTHON"],
         "runner": runner,
+        "verdict": os.environ["VERDICT"],
+        "base": base,
+        "split_changed": _git("rev-parse", f"{base}:{SPLIT_CONF}") != _git("rev-parse", f"HEAD:{SPLIT_CONF}"),
     }
 
 
@@ -282,12 +300,15 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if skip:
             _append("GITHUB_STEP_SUMMARY",
-                    f"pytest пропущен: то же дерево уже прошло полный набор в PR #{verdict['pr']}, прогон {verdict['run']}. Причина: {reason}")
+                    f"то же дерево уже прошло те же тесты в PR #{verdict['pr']}, прогон {verdict['run']}; "
+                    f"pytest повторяет только пропущенные там: {len(verdict['skipped']['tests'])}. Причина: {reason}")
         else:
-            _append("GITHUB_STEP_SUMMARY", f"pytest идёт полным набором. Причина: {reason}")
+            _append("GITHUB_STEP_SUMMARY", f"pytest идёт. Причина: {reason}")
     except OSError as error:  # без записи в summary пропуск не объявляется
         print(f"summary write failed, full suite: {type(error).__name__}")
         skip = False
+    if skip:
+        _append("GITHUB_OUTPUT", f"only={json.dumps(verdict['skipped'])}")
     # Запись решения - последняя операция: сбой раньше не оставит skip=true.
     _append("GITHUB_OUTPUT", f"skip={'true' if skip else 'false'}")
     return 0

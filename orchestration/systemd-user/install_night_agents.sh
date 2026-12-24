@@ -26,7 +26,8 @@ install_unit hw-nightly-dispatch-ru.timer
 install_unit hw-night-verdict.service
 install_unit hw-night-verdict.timer
 systemctl --user daemon-reload
-systemctl --user enable --now hw-nightly-dispatch.timer
+# hw-nightly-dispatch.timer (этот репозиторий) не включается: репозиторий разделён, полный набор идёт
+# в облаке на каждый PR и push (ci-flow.md, 21.12.2026); nightly.yml — только вручную.
 systemctl --user enable --now hw-nightly-dispatch-shopware.timer
 systemctl --user enable --now hw-nightly-dispatch-ru.timer
 systemctl --user enable --now hw-night-verdict.timer

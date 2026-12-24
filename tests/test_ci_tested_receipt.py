@@ -21,31 +21,31 @@ REPO = "owner/repo"
 SHA = "b" * 40
 
 
-@pytest.fixture
-def receipt():
+@pytest.fixture(params=["fast", "full"])
+def receipt(request):
     return {
-        "pr": 123, "head": "a" * 40, "merge": "f" * 40,
+        "pr": 123, "head": "a" * 40, "base": "1" * 40, "merge": "f" * 40,
         "env_sha256": "e" * 64, "python": "3.13.12", "runner": "pool",
-        "verdict": "full",
+        "verdict": request.param, "skipped": {"selection": "5" * 64, "collected": ["6"], "tests": ["tests/test_a.py::test_pids"]},
     }
 
 
 @pytest.fixture
 def expected(receipt):
     """Факты push: дерево берётся из git и в квитанцию не входит, остальное сверяется с ней."""
-    return {k: v for k, v in receipt.items() if k not in ("merge", "verdict")} | {"tree": "c" * 40}
+    return {k: v for k, v in receipt.items() if k not in ("merge", "skipped")} | {"tree": "c" * 40, "split_changed": False}
 
 
 @pytest.fixture
 def compared(expected):
-    return {k: v for k, v in expected.items() if k != "tree"}
+    return {k: v for k, v in expected.items() if k not in ("tree", "split_changed")}
 
 
 def test_matching_receipt_skips(receipt, compared):
     assert decide(json.dumps(receipt).encode(), compared, "success") == "skip"
 
 
-@pytest.mark.parametrize("field", ["pr", "head", "env_sha256", "python", "runner"])
+@pytest.mark.parametrize("field", ["pr", "head", "base", "env_sha256", "python", "runner", "verdict"])
 def test_mismatch_runs_full(receipt, compared, field):
     changed = compared | {field: 456 if field == "pr" else "different"}
     assert decide(json.dumps(receipt).encode(), changed, "success") == "full"
@@ -58,6 +58,11 @@ def test_bad_receipt_runs_full(compared, data):
 
 def test_extra_missing_and_bad_fields_run_full(receipt, compared):
     broken = [receipt | {"extra": 1}, receipt | {"verdict": "docs-only"}, receipt | {"merge": "zz"},
+              receipt | {"skipped": None}, receipt | {"skipped": []}, receipt | {"skipped": {"tests": []}},
+              receipt | {"skipped": {"selection": "5", "tests": []}},
+              receipt | {"skipped": {"selection": "5", "collected": [], "tests": [1]}},
+              receipt | {"skipped": {"selection": "5", "collected": [6], "tests": []}},
+              receipt | {"skipped": {"selection": 5, "collected": [], "tests": []}},
               receipt | {"tree": "c" * 40}, receipt | {"workflow": "d" * 40}]
     broken.append({k: v for k, v in receipt.items() if k != "merge"})
     for changed in broken:
@@ -150,6 +155,7 @@ def test_push_end_to_end_skips_and_names_pr_and_run(receipt, expected):
     api = FakeApi(receipt)
     verdict = decide_push(api, REPO, SHA, expected)
     assert (verdict["decision"], verdict["pr"], verdict["run"]) == ("skip", 123, 77)
+    assert verdict["skipped"] == receipt["skipped"]
     assert all(not call.startswith("POST") for call in api.calls)
 
 
@@ -208,6 +214,20 @@ def test_push_fork_pr_runs_full(receipt, expected):
     assert decide_push(FakeApi(receipt, pr=pr), REPO, SHA, expected)["decision"] == "full"
 
 
+@pytest.mark.parametrize("receipt_base, before", [("1", "2"), ("2", "1"), ("2", "2")])
+def test_push_tested_against_another_base_runs_full(receipt, expected, receipt_base, before):
+    """Дерево то же, а набор отобран иначе: PR проверяли поверх другой ветки или отставшей базы;
+    первый родитель merge-коммита в API — всегда 1111…"""
+    api = FakeApi(receipt | {"base": receipt_base * 40})
+    assert decide_push(api, REPO, SHA, expected | {"base": before * 40})["decision"] == "full"
+
+
+def test_push_that_moves_the_split_border_runs_full(receipt, expected):
+    """PR отбирает закрытые тесты по границе базы, push — по своей: набор другой при том же дереве."""
+    verdict = decide_push(FakeApi(receipt), REPO, SHA, expected | {"split_changed": True})
+    assert verdict["decision"] == "full" and "repo-split.conf" in verdict["reason"]
+
+
 def test_push_skip_needs_tree_from_api_not_from_receipt(receipt, expected):
     """Квитанция с правильным деревом, но коммит merge в API с другим деревом: full."""
     commit = {"sha": receipt["merge"], "parents": [{"sha": "1" * 40}, {"sha": receipt["head"]}],
@@ -243,37 +263,46 @@ def _run_main(monkeypatch, tmp_path, verdict, *, summary_fails=False):
 
 
 def test_summary_oserror_never_leaves_skip_true(monkeypatch, tmp_path):
-    verdict = {"decision": "skip", "pr": 123, "run": 77}
+    verdict = {"decision": "skip", "pr": 123, "run": 77, "skipped": {"selection": "5", "collected": ["6"], "tests": ["tests/test_a.py::test_x[а b]"]}}
     _, output = _run_main(monkeypatch, tmp_path, verdict, summary_fails=True)
     assert "skip=true" not in output
 
 
 def test_skip_output_is_the_last_write(monkeypatch, tmp_path):
-    verdict = {"decision": "skip", "pr": 123, "run": 77}
+    verdict = {"decision": "skip", "pr": 123, "run": 77, "skipped": {"selection": "5", "collected": ["6"], "tests": ["tests/test_a.py::test_x[а b]"]}}
     code, output = _run_main(monkeypatch, tmp_path, verdict)
-    assert code == 0 and output.strip() == "skip=true"
+    only, skip = output.splitlines()  # имя с пробелом и кириллицей не рвёт строку вывода
+    assert code == 0 and skip == "skip=true"
+    assert json.loads(only.removeprefix("only=")) == verdict["skipped"] and only.isascii()
     assert (tmp_path / "summary").read_text().count("PR #123") == 1
 
 
-def test_local_facts_take_environment_hash_and_python_from_the_workflow_step(monkeypatch):
-    monkeypatch.setattr(module, "_git", lambda *a: "c" * 40)
+@pytest.mark.parametrize("border, changed", [("d" * 40, False), ("9" * 40, True)])
+def test_local_facts_take_environment_hash_and_python_from_the_workflow_step(monkeypatch, border, changed):
+    blobs = {f"{'1' * 40}:{module.SPLIT_CONF}": border, "HEAD^{tree}": "c" * 40}
+    monkeypatch.setattr(module, "_git", lambda _cmd, what: blobs.get(what, "d" * 40))
     monkeypatch.setenv("ENV_SHA256", "e" * 64)
     monkeypatch.setenv("ENV_PYTHON", "3.13.12")
+    monkeypatch.setenv("VERDICT", "fast")
+    monkeypatch.setenv("PUSH_BEFORE", "1" * 40)
     assert module.local_facts("pool") == {
-        "tree": "c" * 40, "env_sha256": "e" * 64, "python": "3.13.12", "runner": "pool"}
+        "tree": "c" * 40, "env_sha256": "e" * 64, "python": "3.13.12", "runner": "pool", "verdict": "fast",
+        "base": "1" * 40, "split_changed": changed}
 
 
-@pytest.mark.parametrize("missing", ["ENV_SHA256", "ENV_PYTHON"])
+@pytest.mark.parametrize("missing", ["ENV_SHA256", "ENV_PYTHON", "VERDICT", "PUSH_BEFORE"])
 def test_missing_step_facts_run_full_and_never_skip(monkeypatch, tmp_path, missing):
     out = tmp_path / "out"
     monkeypatch.setenv("GITHUB_OUTPUT", str(out))
     monkeypatch.setenv("GITHUB_TOKEN", "x")
     monkeypatch.setenv("ENV_SHA256", "e" * 64)
     monkeypatch.setenv("ENV_PYTHON", "3.13.12")
+    monkeypatch.setenv("VERDICT", "fast")
+    monkeypatch.setenv("PUSH_BEFORE", "1" * 40)
     monkeypatch.delenv(missing)
     monkeypatch.setattr(module, "_git", lambda *a: "c" * 40)
     monkeypatch.setattr(module, "GitHubApi", lambda *a, **k: object())
-    monkeypatch.setattr(module, "decide_push", lambda *a, **k: {"decision": "skip", "pr": 1, "run": 2})
+    monkeypatch.setattr(module, "decide_push", lambda *a, **k: {"decision": "skip", "pr": 1, "run": 2, "skipped": {"selection": "5", "collected": ["6"], "tests": []}})
     assert module.main(["check", "--repo", REPO, "--sha", SHA, "--runner", "pool"]) == 0
     assert out.read_text().strip() == "skip=false"
 

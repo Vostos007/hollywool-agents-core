@@ -51,6 +51,7 @@ from __future__ import annotations
 import argparse
 import ast
 import collections
+import contextlib
 import fnmatch
 import functools
 import hashlib
@@ -60,7 +61,6 @@ import math
 import os
 import posixpath
 import re
-import shutil
 import struct
 import subprocess
 import sys
@@ -290,6 +290,19 @@ def unpack(name: str, data: bytes, budget: list[int]):
 
 EMBEDDED = re.compile(rb"PK\x03\x04|PK\x05\x06|PK\x07\x08|\x1f\x8b\x08|BZh[1-9]1AY&SY|\xfd7zXZ\x00|7z\xbc\xaf\x27\x1c|Rar!\x1a\x07")
 ARCHIVE = re.compile(r"\.(gz|bz2|xz|zip|tgz|tar|jar|whl|nupkg|apk|aab|ipa|docx|xlsx|pptx|odt)$", re.IGNORECASE)
+
+
+@contextlib.contextmanager
+def memory_file(data: bytes):
+    """A path other programs can read while this process lives; nothing reaches the disk, so no
+    signal or crash can leave a copy of the private deny list behind."""
+    fd = os.memfd_create("repo-split")
+    try:
+        with open(fd, "wb", closefd=False) as handle:
+            handle.write(data)
+        yield Path(f"/proc/{os.getpid()}/fd/{fd}")
+    finally:
+        os.close(fd)
 
 
 def deny_hit(deny: Path | None, data: bytes) -> bool:
@@ -961,30 +974,26 @@ def main(argv: list[str] | None = None) -> int:
         except UnicodeDecodeError:
             fail(f"{sig_name} is not UTF-8")
 
-    with tempfile.TemporaryDirectory() as d:
-        conf, deny = Path(d, "conf"), Path(d, "deny")
+    with tempfile.TemporaryDirectory() as d, memory_file(deny_b) as deny:
+        conf = Path(d, "conf")
         conf.write_bytes(conf_b)
-        deny.write_bytes(deny_b)
         pub, prefix = public_set(repo, rev, conf, deny)
 
+    markers = [l for l in deny_b.split(b"\n") if not re.fullmatch(rb"\s*(#.*)?", l)]
     with subprocess.Popen(["git", "-C", str(repo), "cat-file", "--batch"],
-                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=GIT_ENV) as process:
-        return scan(a, repo, rev, pub, prefix, domain_rx, deny_b, private_rules,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=GIT_ENV) as process, \
+            memory_file(b"\n".join(markers) + b"\n") as deny:
+        return scan(a, repo, rev, pub, prefix, domain_rx, deny if markers else None, private_rules,
                     decided, accepted_depends, BlobReader(process))
 
 
-def scan(a, repo, rev, pub, prefix, domain_rx, deny_b, private_rules,
+def scan(a, repo, rev, pub, prefix, domain_rx, deny_arg, private_rules,
          decided, accepted_depends, reader):
     entries = tree(repo, rev)
     files = set(entries)
     pub_src = set(pub.values())
     rx = {k: re.compile(v) for k, v in SIGNALS.items()}
     rx.update(domain_rx)
-    markers = [l for l in deny_b.split(b"\n") if not re.fullmatch(rb"\s*(#.*)?", l)]
-    work = Path(tempfile.mkdtemp(prefix="repo-split-audit-"))
-    deny_file = work / "deny"
-    deny_file.write_bytes(b"\n".join(markers) + b"\n")
-    deny_arg = deny_file if markers else None
     deny_hit(deny_arg, b"")  # a broken pattern is a configuration error (exit 2), not "no match"
 
     findings, pending = [], []
@@ -1157,7 +1166,6 @@ def scan(a, repo, rev, pub, prefix, domain_rx, deny_b, private_rules,
     print(f"files {len(files)}, public {len(pub)}, private {len(private_files)} ({share:.1f}%)", file=sys.stderr)
     print(f"findings: {counts or 'none'}; could open: {len(could_open)} files, {len(tests_could_open)} tests",
           file=sys.stderr)
-    shutil.rmtree(work, ignore_errors=True)
     return 1 if findings else 0
 
 

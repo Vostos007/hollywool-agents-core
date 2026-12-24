@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import gzip
 import json
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -408,10 +410,29 @@ def test_deny_markers_use_posix_ere_like_the_export(repo):
     assert {f["path"] for f in checks(rep)["signal"] if "deny_marker" in f["signals"]} == {"src/x.txt", "src/y.json.gz"}
 
 
-def test_broken_deny_pattern_is_a_configuration_error(repo):
+def test_broken_deny_pattern_is_a_configuration_error(repo, tmp_path, monkeypatch):
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setenv("TMPDIR", str(scratch))
     repo.write(".github/repo-split.deny", "[\n")
     code, _, err = repo.audit()
     assert code == 2, err
+    assert list(scratch.iterdir()) == []
+
+
+def test_private_deny_list_never_reaches_the_disk(repo, tmp_path, monkeypatch):
+    """A killed audit cleans nothing up, so no program it starts may be given a copy on disk."""
+    real, seen = shutil.which("grep"), tmp_path / "seen"
+    fake = tmp_path / "bin" / "grep"
+    fake.parent.mkdir()
+    fake.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >> {seen}\nexec {real} "$@"\n')
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake.parent}:{os.environ['PATH']}")
+    repo.write(".github/repo-split.deny", "internal-[[:digit:]]+\n")
+    code, _, err = repo.audit("--max-private", "100")
+    assert code in (0, 1), err
+    lists = [line for line in seen.read_text().splitlines() if "/fd/" in line or line.endswith("deny")]
+    assert lists and all(line.startswith("/proc/") for line in lists)
 
 
 def test_reference_to_a_private_root_file_depends(repo):
