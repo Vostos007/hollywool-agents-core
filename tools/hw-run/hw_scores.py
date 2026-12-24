@@ -956,6 +956,58 @@ def auth_excluded(agent: str, records: list[dict] | None, now: float) -> bool:
     return records is not None and auth_failed_without_success(records, agent, now)
 
 
+CATALOG_GONE = "модели нет в свежем каталоге программы; явный --agent разрешён"
+
+
+def catalog_gone(cli, provider, ids, now: float) -> bool:
+    """Модель пропала у провайдера: программа прочитала свой каталог без ошибки, он свежий, и ни
+    одного из ids в нём нет. Как auth_excluded — только для автоматических выборов. Каталога нет,
+    он старый, с ошибкой или пуст — False: незнание не повод отсекать маршрут."""
+    import hw_run
+
+    state = hw_run.model_registry().discovered()[0]
+    if state is None or not isinstance(cli, str) or state.error(cli) is not None:
+        return False
+    catalog = state.catalog(cli, now)
+    names = {name for mid in ids if isinstance(mid, str) for name in (mid, f"{provider}/{mid}")}
+    return bool(catalog) and bool(names) and names.isdisjoint(catalog)
+
+
+def entry_catalog_gone(entry: dict, model, task_type: str, now: float, launch_id=None) -> bool:
+    """catalog_gone для имени, которое запуск и отдаст программе (как в hw_run._resolve_plan): у agy и
+    cursor-agent это имя выбранного уровня усилия, у остальных — id модели. Живой соседний уровень
+    пропавшую модель не спасает. launch_id(entry, model) — имя из плана вызывающего, если уровень
+    выбирает он, а не подбор; None от него — плана нет, причину назовёт сам запуск."""
+    import hw_run
+
+    block = entry.get("hw_run") or {}
+    if launch_id is not None:
+        name = launch_id(entry, model)
+        return name is not None and catalog_gone(block.get("cli"), block.get("provider"), (name,), now)
+    spec = (block.get("models") or {}).get(model) or {}
+    name = spec.get("id", model)
+    if block.get("cli") in hw_run.model_registry().LEVELED_RUNTIMES:
+        name = (spec.get("efforts") or {}).get(_entry_effort(entry, model, task_type)) or name
+    return catalog_gone(block.get("cli"), block.get("provider"), (name,), now)
+
+
+def _entry_effort(entry: dict, model, task_type: str) -> str | None:
+    """Уровень усилия автоматического выбора для модели записи; None — уровней нет."""
+    spec = entry["hw_run"]["models"].get(model) or {}
+    efforts = spec.get("efforts") or {}
+    if task_type in ("code", "large", "review"):
+        # Тот же выбор, что у запуска (_resolve_plan): у agy и hermes умолчание ростера сильнее общего
+        # правила; иначе ревью — medium, если он есть, остальное — #664.
+        roster_default = spec.get("default_effort")
+        if entry["hw_run"].get("cli") in ("agy", "hermes") and isinstance(roster_default, str) \
+                and roster_default in efforts:
+            return roster_default
+        return _default_effort(efforts, "review" if task_type == "review" else None)[0]
+    order = _effort_order()
+    levels = [level for level in order if level in efforts and level not in ("max", "ultra")]
+    return levels[0] if levels else None
+
+
 # --- конфиг scoring из roster.yaml ----------------------------------------------------------------
 
 def roster_path() -> Path:
@@ -4518,7 +4570,8 @@ def pick_agent_and_effort(entries: list[dict], model: str, task_type: str,
                           records: list[dict] | None = None,
                           skips: list[str] | None = None,
                           now: float | None = None,
-                          auth_records: list[dict] | None = None) -> tuple[str | None, str | None]:
+                          auth_records: list[dict] | None = None,
+                          launch_id=None) -> tuple[str | None, str | None]:
     """Агент с этой моделью в hw_run.models и наименьшим priority по роли типа (worker для
     code/large, reviewer для check/review); уровень для code/large/review — как у запуска: у agy
     default_effort ростера, для review — medium, если есть, иначе default_effort_level (#664:
@@ -4527,7 +4580,9 @@ def pick_agent_and_effort(entries: list[dict], model: str, task_type: str,
     Без кандидата — (None, None).
     skips — список для причин отсечения (авто-выбор `--agent auto`, hw_run): модель без
     агента дописывает строку «модель: агент — причина» на каждый фильтр; None — не собирать.
-    now — время для окна сбоя входа (auth, AUTH_EXCLUSION_S; None — текущее время)."""
+    now — время для окна сбоя входа (auth, AUTH_EXCLUSION_S; None — текущее время).
+    launch_id — см. entry_catalog_gone. Платный Hermes подбор не берёт никогда: автоматически он
+    только заменяет агентов из replaces своей записи (_fallback_plan в hw_run)."""
     role = "reviewer" if task_type in ("check", "review") else "worker"
     now = time.time() if now is None else now
     order = _effort_order()
@@ -4550,6 +4605,10 @@ def pick_agent_and_effort(entries: list[dict], model: str, task_type: str,
             continue
         if spec is None:
             continue
+        if block.get("cli") == "hermes":
+            if skips is not None:
+                skips.append(f"{model}: {entry['id']} — {PAID_REPLACEMENT_ONLY}")
+            continue
         live_reason = live_limits.reason(block.get('quota'), quotas)
         if live_reason:
             print(f"skip {entry['id']}: {live_reason}", file=sys.stderr)
@@ -4569,6 +4628,10 @@ def pick_agent_and_effort(entries: list[dict], model: str, task_type: str,
             if skips is not None:
                 skips.append(f"{model}: {entry['id']} — отказ confinement без первого успеха (FAIL-03)")
             continue  # FAIL-03: после отказа confinement маршрут не советуется до первого успеха
+        if entry_catalog_gone(entry, model, task_type, now, launch_id):
+            if skips is not None:
+                skips.append(f"{model}: {entry['id']} — {CATALOG_GONE}")
+            continue
         # Сбой входа (auth) без успешного запуска после него (инцидент 14.12): агент не
         # советуется, пока окно не истечёт или не случится успех; явный --agent не блокируется.
         # Единая точка для всех автоматических маршрутов — auth_excluded (алиасы ростера
@@ -4586,29 +4649,11 @@ def pick_agent_and_effort(entries: list[dict], model: str, task_type: str,
         if skips is not None and not listed:
             skips.append(f"{model}: модели нет ни у одного агента roster")
         return None, None
-    spec = best_entry["hw_run"]["models"][model] or {}
-    efforts = spec.get("efforts") or {}
-    if task_type in ("code", "large", "review"):
-        # Тот же выбор, что у запуска (_resolve_plan): у agy и hermes умолчание ростера сильнее общего
-        # правила; иначе ревью — medium, если он есть, остальное — #664.
-        roster_default = spec.get("default_effort")
-        if best_entry["hw_run"].get("cli") in ("agy", "hermes") and isinstance(roster_default, str) \
-                and roster_default in efforts:
-            return best_entry["id"], roster_default
-        mode = "review" if task_type == "review" else None
-        return best_entry["id"], _default_effort(efforts, mode)[0]
-    levels = sorted(
-        (level for level in efforts
-         if isinstance(level, str) and level in order and level not in ("max", "ultra")),
-        key=order.index,
-    )
-    if not levels:
-        return best_entry["id"], None
-    return best_entry["id"], levels[0]
+    return best_entry["id"], _entry_effort(best_entry, model, task_type)
 
 
 def _speed_choice(ladder: list[str], entries: list[dict], records: list[dict], task_type: str, scoring: dict,
-                  now: float | None = None, auth_records: list[dict] | None = None):
+                  now: float | None = None, auth_records: list[dict] | None = None, launch_id=None):
     """(--prefer-speed) Лучшая по баллу связка лестницы или None, если кандидатов нет.
     now — то же время, что у suggest (окно сбоя входа считается по нему, не по системным часам).
     Кандидат: связка (агент, модель, уровень, тип) с долей ПРИНЯТО (по verdict) ≥
@@ -4624,7 +4669,7 @@ def _speed_choice(ladder: list[str], entries: list[dict], records: list[dict], t
     candidates = []
     for model in ladder:
         agent, effort = pick_agent_and_effort(entries, model, task_type, records=records, now=now,
-                                             auth_records=auth_records)
+                                             auth_records=auth_records, launch_id=launch_id)
         if agent is None:
             continue
         items = by_key.get((agent, model, effort, task_type), [])
@@ -5047,6 +5092,9 @@ def _reviewer_priority(entry: dict, order: int) -> tuple[int, int]:
     return (int(priority) if isinstance(priority, int) and not isinstance(priority, bool) else 999, order)
 
 
+PAID_REPLACEMENT_ONLY = "платный: только замена названным агентам или явный --agent"  # решение владельца 23.12
+
+
 def pick_reviewer(author: str, risks=(), kind: str | None = None, *, codex_limit: bool = False,
                   author_model: str | Sequence[str] | None = None, author_switched: bool = False,
                   author_entries: Sequence[tuple[str, str | Sequence[str] | None, bool]] | None = None,
@@ -5055,6 +5103,8 @@ def pick_reviewer(author: str, risks=(), kind: str | None = None, *, codex_limit
     """Ядро «hw-run review-pick» без печати: ((маршрут, агент|None), причина, отклонённые).
     Записи заданий с нечитаемым файлом решения (#754) отфильтрованы: их вердикты не
     доводят статистику вида до выбора ревьюера."""
+    import hw_run
+
     gates = review_risk_gates(risks)
     if kind is not None and kind not in WORK_KINDS:
         raise ScoresError("неизвестный вид работы; допустимы: " + ", ".join(WORK_KINDS))
@@ -5075,6 +5125,7 @@ def pick_reviewer(author: str, risks=(), kind: str | None = None, *, codex_limit
     # каждый маршрут — один раз: устаревший алиас не второй кандидат того же маршрута
     candidates = [e for e in data.get("models") or []
                   if isinstance(e, dict) and isinstance(e.get("hw_run"), dict)
+                  and e["hw_run"].get("cli") != "hermes"  # PAID_REPLACEMENT_ONLY
                   and (e.get("id") not in aliases or aliases[e["id"]] == e["id"])]
     viable: list[tuple] = []  # (маршрут, агент|None)
     rejected: list[dict] = []
@@ -5110,7 +5161,14 @@ def pick_reviewer(author: str, risks=(), kind: str | None = None, *, codex_limit
                 rejected.append({"route": route, "agent": agent,
                                  "reason": "сбой входа (auth) без успешного запуска после него"})
                 continue
-            reason = reviewer_refusal(agent, author, gates, author_model=author_model,
+            try:  # план запуска: при риске confirmed_only выбирает другой уровень, а с ним и имя модели
+                plan = hw_run.resolve_plan(agent, task_mode="review", confirmed_only=bool(gates))
+            except hw_run.HwRunError:
+                plan = None  # причину назовёт reviewer_refusal
+            if plan and catalog_gone(plan["cli"], plan.get("provider"), (plan["resolved_model_id"],), now):
+                rejected.append({"route": route, "agent": agent, "reason": CATALOG_GONE})
+                continue
+            reason = reviewer_refusal(agent, author, gates, plan=plan, author_model=author_model,
                                       author_switched=author_switched, author_entries=author_entries,
                                       index=index, vendor_index=vendor_index, check_quota=True)
             if reason:
@@ -5159,8 +5217,7 @@ def pick_reviewer(author: str, risks=(), kind: str | None = None, *, codex_limit
 def suggest_choice(task_type: str, scoring: dict | None = None, entries: list[dict] | None = None,
                    records: list[dict] | None = None, returns: int = 0,
                    prefer_speed: bool = False, now: float | None = None,
-                   detail: dict | None = None
-                   ) -> tuple[tuple[str, str, str | None], str]:
+                   detail: dict | None = None, launch_id=None) -> tuple[tuple[str, str, str | None], str]:
     """Ядро выбора «hw-run suggest» без печати: ((агент, модель, уровень), причина).
     Единственный источник выбора для CLI suggest и для строки «первая ступень сейчас»
     в stats --report (возврат Codex: первая ступень лестницы — не то, что выбирает
@@ -5200,7 +5257,7 @@ def suggest_choice(task_type: str, scoring: dict | None = None, entries: list[di
     now = time.time() if now is None else now
     if prefer_speed:
         picked = _speed_choice(ladder[1:] if returns >= 2 else ladder, entries, records, task_type, scoring,
-                               now=now, auth_records=auth_records)
+                               now=now, auth_records=auth_records, launch_id=launch_id)
         if picked is not None:
             return _with_effort_reason(entries, *picked)
     by_key: dict = {}
@@ -5217,7 +5274,7 @@ def suggest_choice(task_type: str, scoring: dict | None = None, entries: list[di
         у четвёрки мало данных — подстраховка оценкой модели в этом типе, пометка в причине.
         Последний элемент — считается ли оценка по модели в целом, а не по связке."""
         agent, effort = pick_agent_and_effort(entries, model, task_type, records=records, skips=skips,
-                                             now=now, auth_records=auth_records)
+                                             now=now, auth_records=auth_records, launch_id=launch_id)
         if agent is None:
             return agent, effort, None, 0, False
         score, n = key_score(by_key.get((agent, model, effort, task_type), []),

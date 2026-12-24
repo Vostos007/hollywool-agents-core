@@ -710,7 +710,8 @@ models:
       cli: hermes
       provider: openai-api
       paid_route: openai-api   # узкий денежный допуск (issue #1124): реестр пускает платные записи только этому маршруту
-      paid_auto: true          # подбор и замена берут сами; у hermes-terra метки нет — только по имени
+      paid_auto: true          # замена берёт сама, подбор — никогда; у hermes-terra метки нет — только по имени
+      replaces: [glm-pi]       # платная замена только этим агентам (владелец 23.12); нет строки — никому
       quota: none              # аккаунта нет в Orca: деньги держит потолок spend_cap
       quota_pool: openai-api   # лимит подписки на ту же модель платный API не выключает
       family: luna
@@ -803,7 +804,8 @@ scoring:
   fallback:               # агент[:модель], только для датированного блока квоты; без модели — умолчание агента
     # Воркеры claude — всегда последними и только здесь (ADR 0004): исчерпание замены и есть
     # «последний резерв», запуск дополнительно проходит долю ≤10% (hw_scores.check_claude_worker_share).
-    # hermes — первым для code/large (issue #1124): платный API OpenAI под потолком месяца;
+    # hermes — первым для code/large, но только вместо glm-pi (replaces в его записи, issue #1124):
+    # платный API OpenAI под потолком месяца; у остальных агентов он пропускается;
     # нет цены/ключа или потолок — кандидат пропускается с причиной, идёт следующий.
     code: [hermes, hydrogen-agy, composer-cursor, terra-pi, sol-pi, haiku-claude, sonnet-claude]
     large: [hermes, orch-argon-agy, terra-pi, sol-pi, composer-cursor, haiku-claude, sonnet-claude]

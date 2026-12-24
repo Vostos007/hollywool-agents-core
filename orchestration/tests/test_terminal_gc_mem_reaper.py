@@ -177,3 +177,14 @@ def unit_run_line(text: str) -> str:
     """Только ExecStart-строки юнита; комментарии не считаются."""
     return "\n".join(l for l in text.splitlines()
                      if l.startswith("ExecStart") or l.startswith("# ExecStart"))
+
+
+def test_survived_reads_the_state_once(monkeypatch):
+    """Два вопроса подряд дают щель: процесс, ставший зомби между ними, выглядел бы выжившим."""
+    states = {b"S": True, b"D": True, b"Z": False, b"X": False}
+    for state, alive in states.items():
+        reads = []
+        monkeypatch.setattr(tg, "_read", lambda path: reads.append(path) or b"1 (a) b) " + state + b" 1 1")
+        assert tg._survived(1) is alive and len(reads) == 1
+    monkeypatch.setattr(tg, "_read", lambda path: b"")
+    assert tg._survived(1) is False

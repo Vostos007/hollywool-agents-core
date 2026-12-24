@@ -1444,8 +1444,8 @@ def test_monthly_reset_date_window_includes_today(days, valid):
 
 
 def test_preblocked_task_substitutes_receipts_and_scores(fleet, tmp_path, clock, capsys, monkeypatch):
-    # hermes — первая замена (#1124); есть ли на машине ключ, тест не решает
-    monkeypatch.setattr(hw_run, "_hermes_fallback_reason", lambda _plan: "нет ключа")
+    # hermes стоит первым, но платный: заменяет только glm-pi (#1124), даже когда ключ и деньги есть
+    monkeypatch.setattr(hw_run, "_hermes_fallback_reason", lambda _plan: None)
     block(clock)
     configure(fleet, failures=0)
     requested = hw_run.resolve_plan("sonnet-cursor")["model_key"]
@@ -1461,10 +1461,11 @@ def test_preblocked_task_substitutes_receipts_and_scores(fleet, tmp_path, clock,
     request = hw_run.read_json(Path(result["job_dir"]) / "request.json")
     for key in ("requested_model", "substituted_from", "substitution_reason", "model_key"):
         assert request[key] == result[key]
-    assert capsys.readouterr().err == ("skip hermes: нет ключа\nlimits: unavailable\n"
+    assert capsys.readouterr().err == ("skip hermes: платная замена не для sonnet-cursor\nlimits: unavailable\n"
                                        "hw-run: sonnet-cursor недоступна (лимит cursor-premium до 25.11.2026), "
                                        "запускаю composer-cursor\n")
-    assert (Path(result['job_dir']) / 'limits.log').read_text() == 'skip hermes: нет ключа\nlimits: unavailable\n'
+    assert (Path(result['job_dir']) / 'limits.log').read_text() == (
+        'skip hermes: платная замена не для sonnet-cursor\nlimits: unavailable\n')
     assert hw_scores.read_records()[-1]["model"] == composer["model_key"]
     assert hw_scores.cmd_score(result["job_id"], "accept")["model"] == composer["model_key"]
     events = [json.loads(line) for line in (clock.path().parent / "events/events.jsonl").read_text().splitlines()]
@@ -1847,7 +1848,10 @@ def test_monthly_retry_skips_hermes_refused_under_the_lock(fleet, tmp_path, cloc
         raise hw_run.spend_cap.SpendError("потолок месяца")
     monkeypatch.setattr(hw_run.spend_cap, "admission", admission)
     configure(fleet, failures=1)
-    change_roster(fleet, lambda d: d["scoring"]["fallback"].update(code=["hermes", "glm-pi"]))
+    def setup(data):
+        data["scoring"]["fallback"].update(code=["hermes", "glm-pi"])
+        next(m for m in data["models"] if m["id"] == "hermes")["hw_run"]["replaces"] = ["sonnet-cursor"]
+    change_roster(fleet, setup)
     result = run(fleet, tmp_path, workdir=committed_repo(tmp_path / "repo"))
     assert (result["agent"], result["status"]) == ("glm-pi", "ok"), result
     assert refused == [result["job_id"]] and len(result["attempts"]) == 1

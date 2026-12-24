@@ -502,6 +502,7 @@ models:
       provider: openai-api
       paid_route: openai-api
       paid_auto: true
+      replaces: [glm-pi]
       quota: none
       quota_pool: openai-api
       family: luna

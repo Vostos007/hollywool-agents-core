@@ -977,11 +977,12 @@ def _alive(pid: int) -> bool:
     return True
 
 
-def _is_zombie(pid: int) -> bool:
-    """Зомби мёртв по сути: ждёт wait() от родителя, убивать его поздно."""
+def _survived(pid: int) -> bool:
+    """Жив и не зомби (тот мёртв по сути: ждёт wait() от родителя, убивать его поздно). Состояние
+    берётся одним чтением /proc: два вопроса подряд дают щель, где процесс успевает умереть."""
     stat = _read(f"/proc/{pid}/stat").decode("utf-8", "replace")
     tail = stat.rsplit(")", 1)[-1].split()
-    return bool(tail) and tail[0] == "Z"
+    return bool(tail) and tail[0] not in ("Z", "X", "x")
 
 
 def kill_by_pids(pids: set[int]) -> list[int]:
@@ -998,14 +999,14 @@ def kill_by_pids(pids: set[int]) -> list[int]:
         except OSError:
             pass
     time.sleep(1)
-    survivors = [pid for pid in targets if _alive(pid) and not _is_zombie(pid)]
+    survivors = [pid for pid in targets if _survived(pid)]
     for pid in survivors:
         try:
             os.kill(pid, signal.SIGKILL)
         except OSError:
             pass
     time.sleep(0.3)  # ядру пора забрать зомби
-    return [pid for pid in survivors if _alive(pid) and not _is_zombie(pid)]
+    return [pid for pid in survivors if _survived(pid)]
 
 
 def _proc_argv(pid: int) -> list[str]:

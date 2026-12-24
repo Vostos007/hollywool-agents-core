@@ -1643,6 +1643,10 @@ def _fallback_plan(original: dict, task_type: str, task_mode: str, reason: str, 
             if plan["resolved_model_id"].endswith(("-fast", "-ultrafast")):
                 continue
             if plan["cli"] == "hermes":
+                named = (roster_entry(agent).get("hw_run") or {}).get("replaces")
+                if not isinstance(named, list) or original["agent"] not in named:  # строка дала бы поиск подстроки
+                    skipped.append(f"skip {agent}: платная замена не для {original['agent']}")
+                    continue
                 # предфильтр замены (issue #1124): нет цены, потолок месяца, повреждённый
                 # журнал или нет ключа — кандидат пропускается с причиной, идёт следующий
                 refusal = _hermes_fallback_reason(plan)
@@ -1653,6 +1657,9 @@ def _fallback_plan(original: dict, task_type: str, task_mode: str, reason: str, 
             continue  # registry enforces paid/disabled/runtime gates on every candidate
         if hw_scores.auth_excluded(agent, records, now):
             skipped.append(f"skip {agent}: сбой входа (auth) без успешного запуска после него")
+            continue
+        if hw_scores.catalog_gone(plan["cli"], plan.get("provider"), (plan["resolved_model_id"],), now):
+            skipped.append(f"skip {agent}: {hw_scores.CATALOG_GONE}")
             continue
         # тот же предикат, что у прямого запуска итогового плана (_check_route): роль запускаемой модели
         if not _substitute_allowed(agent, task_type, task_mode, model=plan["resolved_model_id"]):
@@ -1691,7 +1698,26 @@ def _premature_step_up(result: dict) -> str | None:
         return None
     choice = effort_choice(result.get("human_effort"), result.get("effort_reason_in"),
                            efforts, proposed=step)
-    return step if choice["level"] == step else None
+    if choice["level"] != step:
+        return None
+    try:
+        raised = resolve_plan(result["agent"], result.get("model_key"), result.get("human_effort"),
+                              effort_reason=result.get("effort_reason_in"), proposed=step)
+    except (HwRunError, OSError, ValueError):
+        return None
+    # у agy и cursor-agent уровень — часть имени модели: его может не быть в каталоге
+    gone = hw_scores.catalog_gone(raised["cli"], raised.get("provider"), (raised["resolved_model_id"],), time.time())
+    return None if gone else step
+
+
+def _launch_id(planned):
+    """Для подбора: имя модели из плана planned(агент, модель); запуск отказал бы — None."""
+    def name(entry: dict, model: str) -> str | None:
+        try:
+            return planned(str(entry["id"]), model)["resolved_model_id"]
+        except HwRunError:
+            return None
+    return name
 
 
 def _premature_ladder_plan(result: dict, task_type: str, task_mode: str,
@@ -1723,19 +1749,23 @@ def _premature_ladder_plan(result: dict, task_type: str, task_mode: str,
     except (HwRunError, hw_scores.ScoresError, OSError, TypeError, ValueError,
             model_registry().RegistryError):
         return None
+
+    def planned(agent: str, model: str) -> dict:
+        # уровень считает effort_choice из исходного запроса и этой модели
+        return _adopt_plan(agent, model, result.get("human_effort"),
+                           effort_reason=result.get("effort_reason_in"), task_mode=task_mode,
+                           confirmed_only=_risk_review(review))
+
     for model in tail:
         skips: list[str] = []
-        agent, _effort = hw_scores.pick_agent_and_effort(entries, model, task_type, records=records,
-                                                        now=now, skips=skips)
+        agent, _effort = hw_scores.pick_agent_and_effort(entries, model, task_type, records=records, now=now,
+                                                        skips=skips, launch_id=_launch_id(planned))
         for line in skips:
             print(line, file=sys.stderr)  # причины отсечения видны, как у живых лимитов
         if agent is None or (agent, model) == (result.get("agent"), result.get("model_key")):
             continue
         try:
-            # уровень считает effort_choice из исходного запроса и этой модели
-            plan = _adopt_plan(agent, model, result.get("human_effort"),
-                               effort_reason=result.get("effort_reason_in"), task_mode=task_mode,
-                               confirmed_only=_risk_review(review))
+            plan = planned(agent, model)
             if _monthly_quota_block_reason(plan, blocks):
                 continue
         except HwRunError:
@@ -3137,6 +3167,15 @@ def _hermes_key_rest(argv: list[str], reason: str | None, job_id: str) -> None:
     if reason in ("limit", "auth") and "--source" in argv:
         folder = argv[argv.index("--source") + 1].rpartition(":")[0]
         hw_limits.remember(_hermes_key_mark(folder), hw_limits.now() + HERMES_KEY_REST, job_id)
+
+
+def _hermes_key_refresh(argv: list[str]) -> None:
+    """Команда собрана до очереди на слот. Если за это время соседнее задание поставило её ключ на
+    паузу, запуск берёт следующую папку; свободной нет — HermesRefused."""
+    at = argv.index("--source") + 1
+    folder, _, key = argv[at].rpartition(":")
+    if hw_limits.reason(_hermes_key_mark(folder), hw_limits.active()) is not None:
+        argv[at] = f"{hermes_key_folder(spend_cap.settings())}:{key}"
 
 
 def hermes_key_prefix() -> list[str]:
@@ -5034,9 +5073,14 @@ def _resolve_auto_agent(kwargs: dict) -> tuple[str, dict]:
                          "не сочетаются с --write и --task-mode implementation")
     task_type = hw_scores.normalize_task_type(task_type, "implementation")
     detail: dict = {}
+    named = kwargs.get("effort")  # явный уровень сильнее подсказки: каталог сверяется с ним
+    launch_id = None if named is None else _launch_id(
+        lambda agent, model: resolve_plan(agent, model, named, effort_reason=kwargs.get("effort_reason"),
+                                          task_mode="implementation"))
     try:
         (agent, model, effort), why = hw_scores.suggest_choice(
-            task_type, detail=detail, records=kwargs.get("auth_records"), now=kwargs.get("auth_now"))
+            task_type, detail=detail, records=kwargs.get("auth_records"), now=kwargs.get("auth_now"),
+            launch_id=launch_id)
     except hw_scores.ScoresError as exc:
         raise HwRunError(f"--agent auto: {exc}") from exc
     if effort is None and kwargs.get("effort") is None and _model_has_levels(agent, model):
@@ -5137,6 +5181,8 @@ def _rate_limit_1302_replacement_plan(result: dict, *, records: list[dict] | Non
     )
     if hw_scores.auth_excluded(plan["agent"], records, now):
         raise HwRunError("rate_limit 1302: сбой входа (auth) у замены")
+    if hw_scores.catalog_gone(plan["cli"], plan.get("provider"), (plan["resolved_model_id"],), now):
+        raise HwRunError(f"rate_limit 1302: у замены {hw_scores.CATALOG_GONE}")
     return plan
 
 
@@ -6592,6 +6638,13 @@ def _run_task_once(
                             if _CLI_TERMINATED:
                                 raise HwRunError("hw-run останавливают: платный запуск не начат")
                             try:
+                                planned_argv = list(argv)
+                                _hermes_key_refresh(argv)
+                                if argv != planned_argv:  # запись о запуске называет ту папку ключа, что в деле
+                                    at = argv.index("--source") + 1
+                                    record = read_json(job / "command.json")
+                                    record["argv"][at] = argv[at]
+                                    write_json(job / "command.json", record)
                                 spend_guard = _HermesSpendGuard(job, plan["resolved_model_id"], launch["hermes_limits"])
                                 spend_watch = _SpendWatch(spend_guard)
                             except (spend_cap.SpendError, RuntimeError) as exc:
@@ -9217,7 +9270,13 @@ def pick_advisor(
             reasons.append(f"{cand}: сбой входа (auth) без успешного запуска")
             continue
         try:
-            return _validate(str(cand))
+            found = _validate(str(cand))
+            plan = found["plan"]
+            if plan["cli"] == "hermes":
+                raise HwRunError(hw_scores.PAID_REPLACEMENT_ONLY)
+            if hw_scores.catalog_gone(plan["cli"], plan.get("provider"), (plan["resolved_model_id"],), now):
+                raise HwRunError(hw_scores.CATALOG_GONE)
+            return found
         except HwRunError as exc:
             reasons.append(f"{cand}: {exc}")
     raise HwRunError("нет доступного кросс-семейного советника для Оболочки " + src

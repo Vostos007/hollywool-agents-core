@@ -73,7 +73,8 @@ opus-claude, не считаются). Отказ — код 2, JSON с точн
 
 ## Программа hermes: платный API OpenAI (#1124)
 
-`hermes` — первая замена `glm-pi` для кода (`scoring.fallback`: code, large); `hermes-terra` включают
+`hermes` — первая замена `glm-pi` для кода (`scoring.fallback`: code, large) и только его: других
+агентов платный Hermes не заменяет (`replaces: [glm-pi]` в его записи, владелец 23.12); `hermes-terra` включают
 только по имени, когда luna не тянет: без метки `paid_auto: true` подбор и замена платный маршрут не берут.
 Обе — только исполнители. Вся настройка — блок `hermes:` в `roster.yaml`:
 

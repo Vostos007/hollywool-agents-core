@@ -71,6 +71,7 @@ models:
       provider: openai-api
       paid_route: openai-api
       paid_auto: true
+      replaces: [glm-pi]
       quota: none
       quota_pool: openai-api
       family: luna
@@ -620,6 +621,33 @@ class TestMoneyGate:
             {"id": "ds-flash-pi", "cost": "paid", "hw_run": {"cli": "pi", "provider": "deepseek"}},
             "code", "implementation")
 
+    def test_automatic_pick_never_takes_the_paid_route(self, hermes_env):
+        """Лестница с моделью luna не повод платить: Hermes только заменяет агентов из replaces."""
+        raw, skips = {**hw_run.roster_entry("hermes"), "id": "hermes"}, []
+        entry = hw_run.model_registry().expand_roster({"models": [raw]})["models"][0]
+        assert entry["hw_run"]["models"]
+        for model in entry["hw_run"]["models"]:
+            assert hw_scores.pick_agent_and_effort([entry], model, "code", records=[], skips=skips) == (None, None)
+        assert skips and all("платный" in line for line in skips)
+
+    def test_advisor_and_reviewer_never_take_the_paid_route(self, hermes_env, monkeypatch, tmp_path):
+        """Роль reviewer и место в списке советников ростера тоже не повод платить."""
+        roster = yaml.safe_load(Path(os.environ["HW_RUN_ROSTER"]).read_text(encoding="utf-8"))
+        for entry in roster["models"]:
+            if entry["id"] == "hermes":
+                entry["can"] = ["worker", "reviewer"]
+                del entry["hw_run"]["replaces"]
+        roster["scoring"] = {"advisor": {"agy": {"source_vendor": "google", "candidates": ["hermes"]}}}
+        path = tmp_path / "advisor-roster.yaml"
+        path.write_text(yaml.safe_dump(roster, allow_unicode=True), encoding="utf-8")
+        monkeypatch.setenv("HW_RUN_ROSTER", str(path))
+        monkeypatch.setattr(hw_run, "_check_advisor_route", lambda *a: None)  # семейство подходит
+        with pytest.raises(hw_run.HwRunError, match="платный"):
+            hw_run.pick_advisor("agy", records=[])
+        with pytest.raises(hw_scores.ScoresError) as refused:
+            hw_scores.pick_reviewer("glm-pi", records=[], codex_limit=True)
+        assert "hermes" not in str(refused.value)
+
 
 class TestArgv:
     def test_argv_shape(self, hermes_env):
@@ -987,6 +1015,23 @@ class TestRun:
         assert (job / "limits.log").is_file()
         assert "skip hermes" in (job / "limits.log").read_text(encoding="utf-8")
 
+    @pytest.mark.parametrize("agent, line, expected", [
+        ("glm-pi", "replaces: [glm-pi]", "hermes"), ("glm-pi", "", "spare"), ("other-pi", "replaces: [glm-pi]", "spare"),
+        ("glm-pi", "replaces: my-glm-pi", "spare"), ("glm-pi", "replaces: glm-pi", "spare")])  # строка — не список
+    def test_paid_replacement_only_for_the_named_agent(self, hermes_env, agent, line, expected):
+        """Владелец 23.12: Hermes — замена glm-pi; исчерпанный лимит других денег не тратит."""
+        roster = Path(os.environ["HW_RUN_ROSTER"])
+        roster.write_text(roster.read_text(encoding="utf-8").replace("replaces: [glm-pi]", line), encoding="utf-8")
+        original = {**hw_run.resolve_plan("glm-pi"), "requested_model": None, "agent": agent}
+        plan = hw_run._fallback_plan(original, "code", "implementation", "лимит")
+        assert plan["agent"] == expected
+        assert expected == "hermes" or any("платная замена" in s for s in plan["limit_skips"])
+
+    def test_live_roster_lets_hermes_replace_only_glm_pi(self):
+        data = yaml.safe_load((Path(hw_run.__file__).parents[2] / "roster.yaml").read_text(encoding="utf-8"))
+        assert {m["id"]: m["hw_run"].get("replaces") for m in data["models"]
+                if (m.get("hw_run") or {}).get("cli") == "hermes"} == {"hermes": ["glm-pi"], "hermes-terra": None}
+
     def test_spend_cap_moves_the_fallback_to_the_next_agent(self, hermes_env, monkeypatch):
         spend_cap.admission("gpt-6-luna", "job-other")
         monkeypatch.setattr(hw_run.hw_limits, "active",
@@ -1044,6 +1089,30 @@ class TestKeyRotation:
         launches = [line for line in (tmp_path / "fake-log" / "hw-secrets.calls").read_text(encoding="utf-8").splitlines()
                     if line.startswith("run ")]
         assert ["/hermes-worker-2:" in line for line in launches] == [False, True]
+
+    @pytest.mark.parametrize("resting", [["/hermes-worker"], ["/hermes-worker", "/hermes-worker-2"]])
+    def test_key_refused_while_the_job_was_waiting_is_not_used(self, hermes_env, tmp_path, monkeypatch, resting):
+        """Команда уже собрана с первым ключом, а соседнее задание получило по нему отказ."""
+        real = hw_run._hermes_job_env
+
+        def neighbour(*args):
+            for folder in resting:
+                hw_run._hermes_key_rest(["--source", f"{folder}:OPENAI_API_KEY"], "auth", "job-x")
+            return real(*args)
+
+        monkeypatch.setattr(hw_run, "_hermes_job_env", neighbour)
+        calls = tmp_path / "fake-log" / "hw-secrets.calls"
+        if len(resting) == 2:
+            with pytest.raises(hw_run.HwRunError, match="на паузе"):
+                run("hermes", timeout_s=30, start_timeout_s=5)
+            assert journal() == [] and not (tmp_path / "fake-log" / "hermes.argv").exists()
+        else:
+            result = run("hermes", timeout_s=30, start_timeout_s=5)
+            assert result["status"] == "ok"
+            argv = read(Path(result["job_dir"]), "command.json")["argv"]
+            assert argv[argv.index("--source") + 1] == "/hermes-worker-2:OPENAI_API_KEY"
+            launches = [line for line in calls.read_text(encoding="utf-8").splitlines() if line.startswith("run ")]
+            assert ["/hermes-worker-2:" in line for line in launches] == [True]
 
     def test_reset_date_rests_the_key_and_not_the_model(self):
         """Дата сброса в отказе Hermes закрыла бы модель целиком и второй ключ вместе с ней."""

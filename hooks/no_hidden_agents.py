@@ -61,12 +61,27 @@ AGENT_EXECUTABLES = frozenset({
     "agy",
     "antigravity",
     "opencode",
+    "opencode2",
     "pi",
     "gemini",
     "kimi",
     "grok",
     "cursor-agent",
 })
+# Hermes — и агент, и служба (gateway, config): запрещены только его сессии. Платный API мимо hw-run
+# шёл бы мимо потолка расхода (#1124).
+_HERMES_INFO = ("-h", "--help", "--version", "-V")
+_HERMES_VALUE = ("-m", "--model", "--provider", "--reasoning", "-t", "--toolsets", "-s", "--skills",
+                 "--usage-file", "--in", "-p", "--profile")  # ключ со значением: оно не подкоманда
+_HERMES_QUESTION = ("-q", "--query", "-z", "--oneshot")
+_HERMES_CHAT_VALUE = ("-r", "--resume", "--query-file", "--image", "--max-turns", "--run-budget", "--source")
+_HERMES_SERVICE = frozenset(
+    "approvals auth backup bundles checkpoints completion config cron curator dashboard debug doctor dump "
+    "fallback gateway hooks import insights login logout logs mcp memory migrate model monitoring pairing pause "
+    "plugins profile secrets security sessions setup skills skin slack status sync tools uninstall update "
+    "verify version webhook whatsapp".split())
+# Имена для грубого поиска в тексте, который разбор не осилил: один список на все проверки.
+_AGENT_NAMES_RE = "|".join(sorted((re.escape(name) for name in AGENT_EXECUTABLES | {"hermes"}), key=len, reverse=True))
 _ORCA_EXECUTABLES = frozenset({"orca", "orca-ide", "orca-dev"})
 _ORCA_GLOBAL_VAL_FLAGS = frozenset({
     "--environment", "--pairing-code", "--host", "--cwd", "--config", "--socket",
@@ -86,8 +101,8 @@ _SHELL_INTERPRETERS = frozenset({
     "sh", "bash", "zsh", "ksh", "dash", "ash", "fish", "mksh", "yash", "csh", "tcsh",
 })
 _OPAQUE_SUBST_RE = re.compile(r"\$\(|`")
-_REDIR_ONLY_RE = re.compile(r"^(?:\d+)?(?:<<<|<<-?|<>|>>|>&|<&|>\||[<>])|^&>>?$")
-_REDIR_WITH_TARGET_RE = re.compile(r"^(?:\d+)?(?:<<<|<<-?|<>|>>|>&|<&|>\||[<>]).+|^&>>?.+")
+_REDIR_ONLY_RE = re.compile(r"^(?:[0-9]+)?(?:<<<|<<-?|<>|>>|>&|<&|>\||[<>])|^&>>?$")
+_REDIR_WITH_TARGET_RE = re.compile(r"^(?:[0-9]+)?(?:<<<|<<-?|<>|>>|>&|<&|>\||[<>]).+|^&>>?.+")
 
 # Инструменты правки файлов кладут ТЕКСТ ПАТЧА в поле команды и ничего не запускают
 # (Codex `apply_patch`).
@@ -531,6 +546,9 @@ def _exec_head_index(words: list[str]) -> int:
                 else:
                     pos += 1
             continue
+        if base == "hw-secrets" and "--" in words[pos + 1:]:  # hw-secrets run … -- команда
+            pos = words.index("--", pos + 1) + 1
+            continue
         if base in _SHELL_WRAPPERS_NO_VAL:
             pos += 1
             while pos < n and base in ("exec", "xargs") and words[pos].startswith("-"):
@@ -840,6 +858,22 @@ def _at_brace_cmd_pos(words: list[str], words_quoted: list[bool]) -> bool:
     return True
 
 
+class _Quoted(str):
+    """Слово, где были кавычки или `\\`: `'>x'` — аргумент, а не перенаправление."""
+
+    splits = False  # вне кавычек есть символ из _SPLITTING или в двойных — `$@`
+    near_cr = False  # рядом CR или слитно `<(`: для bash граница слова не здесь
+
+
+_SPLITTING = "$`*?[{"  # подстановка, шаблон имён и {a,b}: bash может сделать из слова несколько
+
+
+def _splits(word: str) -> bool:
+    if not isinstance(word, _Quoted):
+        return any(ch in word for ch in _SPLITTING)
+    return word.splits
+
+
 def _tokenize_shell(command: str) -> tuple[list[tuple[list[str], bool]], list[str]] | None:
     """POSIX-подобный разбор: сегменты `(words, piped_from_prev)` и подстановки.
 
@@ -853,15 +887,21 @@ def _tokenize_shell(command: str) -> tuple[list[tuple[list[str], bool]], list[st
     buf: list[str] = []
     in_word = False
     word_quoted = False
+    word_splits = False
+    near_cr = False
     in_dbl_bracket = False
     piped = False
     i = 0
     n = len(command)
 
     def end_word() -> None:
-        nonlocal in_word, word_quoted, in_dbl_bracket
+        nonlocal in_word, word_quoted, word_splits, near_cr, in_dbl_bracket
         if in_word:
             tok = "".join(buf)
+            if word_quoted or near_cr:
+                tok = _Quoted(tok)
+                tok.splits, tok.near_cr = word_splits or near_cr, near_cr
+            near_cr = False
             words.append(tok)
             words_quoted.append(word_quoted)
             if not word_quoted:
@@ -872,10 +912,12 @@ def _tokenize_shell(command: str) -> tuple[list[tuple[list[str], bool]], list[st
             buf.clear()
             in_word = False
             word_quoted = False
+            word_splits = False
 
     def end_segment(next_piped: bool = False) -> None:
-        nonlocal piped, in_dbl_bracket
+        nonlocal piped, in_dbl_bracket, near_cr
         end_word()
+        near_cr = False
         if words:
             segments.append((list(words), piped))
             words.clear()
@@ -885,8 +927,14 @@ def _tokenize_shell(command: str) -> tuple[list[tuple[list[str], bool]], list[st
 
     while i < n:
         ch = command[i]
+        if ch in "<>&":  # `\` с переводом строки bash убирает и внутри оператора: `<\⏎(` — это `<(`
+            while joined := re.compile(r"[<>&|-]+(?=(?:\\\n)+)").match(command, i):
+                command = command[:joined.end()] + command[joined.end() + 2:]
+            n = len(command)
         if ch in " \t\r":
-            end_word()
+            near_cr = near_cr or ch == "\r"  # для bash CR — часть слова: границы соседних слов не здесь
+            end_word()  # слово забирает отметку; одинокий CR (`-m \r -q`) помечает следующее слово
+            near_cr = near_cr or ch == "\r"
             i += 1
             continue
         if ch == "#" and not in_word:
@@ -936,9 +984,14 @@ def _tokenize_shell(command: str) -> tuple[list[tuple[list[str], bool]], list[st
             while j < n:
                 c = command[j]
                 if c == "\\" and j + 1 < n:
-                    buf.append(command[j + 1])
+                    if command[j + 1] in '$`"\\':
+                        buf.append(command[j + 1])
+                    elif command[j + 1] != "\n":  # перед прочими знаками косая в "…" остаётся
+                        buf.append(command[j:j + 2])
                     j += 2
                     continue
+                if re.compile(r"\$(?:\\\n)*(?:@|\{[^}]*@)").match(command, j):
+                    word_splits = True  # "$@" и "${a[@]}" — несколько слов и в кавычках
                 if c == '"':
                     closed = True
                     j += 1
@@ -981,6 +1034,8 @@ def _tokenize_shell(command: str) -> tuple[list[tuple[list[str], bool]], list[st
             word_quoted = True
             i = j
             continue
+        if ch in _SPLITTING:
+            word_splits = True
         if command.startswith("$(", i):
             ext = _extract_dollar_subst(command, i)
             if ext is None:
@@ -1021,7 +1076,9 @@ def _tokenize_shell(command: str) -> tuple[list[tuple[list[str], bool]], list[st
             i += step
             continue
         if ch in "<>":
-            if in_word and not word_quoted and buf and "".join(buf).isdigit():
+            if in_word and command.startswith("(", i + 1):
+                near_cr = True  # `status>(cat)`: для bash это одно слово `status/dev/fd/63`
+            if in_word and not word_quoted and buf and re.fullmatch("[0-9]+", "".join(buf)):
                 fd_prefix = "".join(buf)
                 buf.clear()
                 in_word = False
@@ -1132,6 +1189,53 @@ def _shell_c_payloads(words: list[str], pos: int) -> list[str]:
     return out
 
 
+def _without_redirects(words: list[str]) -> list[int]:
+    """Номера слов команды без перенаправлений: те стоят где угодно, в том числе между ключом и значением."""
+    kept, pos = [], 0
+    while pos < len(words):
+        quoted = isinstance(words[pos], _Quoted)
+        if not quoted and _REDIR_ONLY_RE.fullmatch(words[pos]):
+            # `<<<\r -z x`: цель — сам CR, а `-z` уже аргумент; помеченное слово целью не считаем
+            pos += 1 if getattr(words[pos + 1:pos + 2] and words[pos + 1], "near_cr", False) else 2
+            continue
+        if quoted or not _REDIR_WITH_TARGET_RE.fullmatch(words[pos]):
+            kept.append(pos)
+        pos += 1
+    return kept
+
+
+def _hermes_session(args: list[str]) -> bool:
+    """Аргументы запускают сессию Hermes. Мимо запрета идут только справка, версия и известная
+    служебная подкоманда; `chat`, вызов без подкоманды, разовый вопрос и всё непонятное
+    (подстановка, сокращённый ключ, новая подкоманда) — сессия. Ключи после служебной
+    подкоманды — её собственные (gateway run -q)."""
+    words, pos = [args[i] for i in _without_redirects(args)], 0
+    for i, word in enumerate(words):  # справка среди любых ключей: Hermes печатает её и выходит
+        if _splits(word):
+            break  # среди развёрнутых слов бывает и `--`: за ним `--help` — уже текст
+        if i and words[i - 1] in _HERMES_VALUE + _HERMES_QUESTION + _HERMES_CHAT_VALUE:
+            continue  # значение ключа
+        if re.match(r"--[\w-]+=|-[A-Za-z]=", word):
+            continue  # `--model=$MODEL`, `-q='$5'`: подстановка внутри значения, `--` тут не выйдет
+        if word == "--" or "$" in word or "`" in word:
+            break
+        if word in ("-h", "--help"):
+            return False
+    while pos < len(words) and words[pos].startswith("-"):
+        key, joined, _ = words[pos].partition("=")
+        if _splits(words[pos]):
+            return True
+        if words[pos] in _HERMES_INFO:  # целиком: `--help=x` программа справкой не считает
+            return False
+        if key not in _HERMES_VALUE:  # разовый вопрос или ключ, смысл которого не известен
+            return True
+        if any(_splits(word) for word in words[pos:pos + (1 if joined else 2)]):  # `-m $M`: в M бывает и `x -q`
+            return True
+        pos += 1 if joined else 2  # `--model=` с пустым значением следующее слово не забирает
+    rest = words[pos:]
+    return not rest or _splits(rest[0]) or rest[0] not in _HERMES_SERVICE
+
+
 def _orca_segment_is_forbidden(
     words: list[str],
     depth: int,
@@ -1152,7 +1256,7 @@ def _orca_segment_is_forbidden(
     if pos >= len(words):
         return False
     head = os.path.basename(words[pos].strip("'\"();{}\\").rstrip("/"))
-    if head in AGENT_EXECUTABLES:
+    if head in AGENT_EXECUTABLES or (head == "hermes" and _hermes_session(words[pos + 1:])):
         return True
     _is_exec_pipe_sink = head in _SHELL_INTERPRETERS
     if not _is_exec_pipe_sink and piped_from:
@@ -1300,7 +1404,7 @@ def _orca_segment_is_forbidden(
 
 _UNQUOTED_HEREDOC_RISK_RE = re.compile(
     r"\b(?:eval|sh|bash|zsh|ksh|dash|ash|fish|mksh|yash|csh|tcsh|orca|orca-ide|orca-dev|"
-    r"claude|codex|agy|antigravity|opencode|pi|gemini|kimi|grok|cursor-agent)\b"
+    + _AGENT_NAMES_RE + r")\b"
 )
 _INERT_HEREDOC_CONSUMERS = frozenset({
     "cat", "tee", "grep", "rg", "head", "tail", "wc", "sort", "uniq", "tr", "cut",
@@ -1319,14 +1423,14 @@ _PYTHON_LAUNCH_RE = re.compile(
 # Команда, которую разбор не осилил: отказ, только если в ней есть имя агента, `eval`
 # или символы, записанные кодами (`$'\x63'`), — за ними имя не видно.
 _UNPARSED_RISK_RE = re.compile(
-    r"(?<![\w.])(?<!\w-)(?:claude|codex|agy|antigravity|opencode|pi|gemini|kimi|grok|cursor-agent|"
+    r"(?<![\w.])(?<!\w-)(?:" + _AGENT_NAMES_RE + "|"
     r"orca|orca-ide|orca-dev|eval)(?![\w/.-])"
 )
 _ANSI_C_CODE_RE = re.compile(r"\$'(?:[^'\\]|\\.)*?\\[xuU0-7c]", re.DOTALL)
 
 
 _POSIX_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
-_RAW_REDIR_PREFIX_RE = re.compile(r"(?:\d+)?(?:<>|>>|>&|<&|>\||[<>])|&>>?")
+_RAW_REDIR_PREFIX_RE = re.compile(r"(?:[0-9]+)?(?:<>|>>|>&|<&|>\||[<>])|&>>?")
 
 
 def _has_shell_substitution(s: str) -> bool:
@@ -1757,6 +1861,9 @@ def _reads_program_from_stdin(rest: str) -> bool:
     return True
 
 
+_PATH_WRAPPERS = ("Path", "PurePath", "PosixPath", "str", "fspath", "expanduser")
+
+
 def _python_launches_agent(body: str, depth: int) -> bool | None:
     """True, если вызов запуска в программе получает команду, запрещённую и в оболочке;
     None, если тело не разбирается как Python.
@@ -1799,6 +1906,27 @@ def _python_launches_agent(body: str, depth: int) -> bool | None:
                             next(iter(words(v)), "_") for v in node.values)]
         return [w for child in ast.iter_child_nodes(node) for w in words(child)]
 
+    def hermes_args(node: ast.AST, seen: tuple[str, ...] = ()) -> list[str]:
+        """Как words, но слово, известное только при запуске, видно: на его месте `$_`."""
+        if isinstance(node, (ast.List, ast.Tuple)):
+            return [w for item in node.elts for w in hermes_args(item, seen)]
+        if isinstance(node, ast.BinOp):
+            return hermes_args(node.left, seen) + hermes_args(node.right, seen)
+        if isinstance(node, ast.Starred):
+            return hermes_args(node.value, seen)
+        if isinstance(node, ast.Name) and len(assigned.get(node.id, ())) == 1 and node.id not in seen and len(seen) < 3:
+            return hermes_args(assigned[node.id][0], (*seen, node.id))
+        if isinstance(node, ast.JoinedStr):
+            return ["".join(str(v.value) if isinstance(v, ast.Constant) else " ".join(hermes_args(v.value, seen))
+                            for v in node.values)]
+        if isinstance(node, ast.Constant):
+            return words(node) or ["$_"]
+        if (isinstance(node, ast.Call) and len(node.args) == 1 and not node.keywords
+                and (getattr(node.func, "attr", None) or getattr(node.func, "id", "")) in _PATH_WRAPPERS):
+            return hermes_args(node.args[0], seen)
+        # переменная с несколькими значениями: видно только имя агента
+        return [w for w in words(node) if os.path.basename(w) in AGENT_EXECUTABLES | {"hermes"}][:1] or ["$_"]
+
     commands: list[str] = []
     separate = dict(assigned)
     for node in nodes:
@@ -1817,13 +1945,35 @@ def _python_launches_agent(body: str, depth: int) -> bool | None:
             variants.append(node.args[1:])
         elif name.startswith("spawn"):
             variants.append(node.args[2:])
+        if name.startswith(("exec", "posix_spawn", "spawn")):
+            path = 1 if name.startswith("spawn") else 0  # что запустить, решает путь; первое слово argv — лишь имя
+            program = [w for part in node.args[path:path + 1] for w in words(part)]
+            if program and os.path.basename(program[0]) == "hermes":
+                argv = [w for part in node.args[path + 1:] for w in hermes_args(part)]
+                commands.append(shlex.join(["hermes", *argv[1:]]))
+                continue
         for arg in args:  # переменной присваивали несколько раз: каждое значение отдельно
             if isinstance(arg, ast.Name):
                 variants += [[v] for v in separate.pop(arg.id, ())]
         for variant in variants:
             found = [w for part in variant for w in words(part)]
             if found:
-                commands += [found[0], shlex.join(found)]
+                if any("hermes" in w for w in found):  # у Hermes решают аргументы
+                    if len(found) == 1 and len(node.args) > 1 and variant == node.args[:1]:
+                        continue  # f(программа, слово, слово): вызов целиком — среди следующих вариантов
+                    if any(name in w for w in found for name in AGENT_EXECUTABLES):
+                        # другой агент ищется, как и без Hermes рядом
+                        commands += [w for w in found[:1] if os.path.basename(w) != "hermes"] + [shlex.join(found)]
+                    found = [w for part in variant for w in hermes_args(part)]
+                    if any(k.arg == "shell" and not (isinstance(k.value, ast.Constant) and not k.value.value)
+                           for k in node.keywords):
+                        del found[1:]  # shell=True: из списка оболочка выполняет только первое слово
+                    if found[0] == "$_":  # неизвестная программа может быть обёрткой: Hermes проверяется сам
+                        at = next((i for i, w in enumerate(found) if os.path.basename(w) == "hermes"), 0)
+                        found = found[at:]
+                if os.path.basename(found[0]) != "hermes":
+                    commands.append(found[0])
+                commands.append(shlex.join(found))
     # Без имени агента строка не опасна, даже если это не команда (SQL, шаблон).
     return any(
         _UNPARSED_RISK_RE.search(re.sub(r"['\"\\]", "", c)) and spawns_external_agent(c, depth=depth + 1)

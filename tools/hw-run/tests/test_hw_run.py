@@ -383,8 +383,9 @@ class TestRun:
         assert hw_run.run_task("glm-pi", "hi", timeout_s=5, start_timeout_s=3)["status"] == "ok"
 
     def test_no_output_within_start_timeout_is_no_start(self, env):
+        # своя папка: чужая запись в общей (соседний набор тестов) сошла бы за признак жизни агента
         fake(env, "pi", "sleep 30\n")
-        result = hw_run.run_task("glm-pi", "hi", timeout_s=20, start_timeout_s=1)
+        result = hw_run.run_task("glm-pi", "hi", workdir=env, timeout_s=20, start_timeout_s=1)
         assert result["status"] == "failed" and result["reason"] == "no_start"
         assert not hw_run.pid_alive(read(Path(result["job_dir"]), "status.json")["pid"])
 
@@ -402,7 +403,7 @@ class TestRun:
             sleep 30
         """,
         )
-        result = hw_run.run_task("glm-pi", "hi", timeout_s=20, start_timeout_s=1)
+        result = hw_run.run_task("glm-pi", "hi", workdir=env, timeout_s=20, start_timeout_s=1)
         assert result["status"] == "failed" and result["reason"] == "no_start"
         assert result["rc"] == 1
         assert result["stderr_tail"] == ""

@@ -147,7 +147,7 @@ hooks:
     kind: own
     source: hollywool-agents
     version: "8"
-    sha256: "b798a2132e63754c3b4598c44cade9f4e195939966ff22c697804c26dcf05cf1"
+    sha256: "423711cbe9ed5390b2cda5facf3c0a4e63ee2b0ab97efa0626ff8753e0e63da9"
     output: json
 
   - name: subagent-code-cap
@@ -294,7 +294,7 @@ orchestration:
     kind: own
     source: hollywool-agents
     version: "12"
-    sha256: "ee470f7f265b13058c7bc9644dba1eae97738f47c246ab802351394dd90ff7cc"
+    sha256: "2a7e778a90d563e6c1e9aee5dbcdaa3085cef29624d9dd02043a8426b844b8f4"
 
   - name: worktree-gc
     path: orchestration/worktree_gc.py
@@ -436,14 +436,14 @@ orchestration:
     kind: own
     source: hollywool-agents
     version: "5"
-    sha256: "910cdbda2417930aa7beb4f8536080b4af952710594458913601fc3d81acc647"
+    sha256: "e617c109a4af5465227ae65f2d28714cba80d00e9c58e1158249c0ee4a7fec32"
 
   - name: hw-run-scores
     path: tools/hw-run/hw_scores.py
     kind: own
     source: hollywool-agents
     version: "2"
-    sha256: "8f5f64eafa16f5ab4cfd6bfd41abc74c65942f06ebc448f4cf81c13e12135f17"
+    sha256: "64422a4ca10df1dd75ff6ad89fed958141ccc8b3b1f304181c8335839d506308"
 
   - name: hw-run-work-stats
     path: tools/hw-run/hw_work_stats.py
