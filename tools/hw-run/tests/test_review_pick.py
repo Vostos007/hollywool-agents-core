@@ -1419,7 +1419,7 @@ def test_implementation_launch_of_a_model_without_the_worker_role_goes_with_a_wa
         workdir = tmp_path / f"wt-{agent}"
         workdir.mkdir()
         assert hw_run.main(["task", "--plan-only", "--json", "--agent", agent, "--task-mode", "implementation",
-                            "--workdir", str(workdir), "prompt"]) == 0
+                            "--workdir", str(workdir), "правь src/app.py"]) == 0
         captured = capsys.readouterr()
         assert json.loads(captured.out)["journal"]["task_mode"] == "implementation"
         assert captured.err == warning.format(agent=agent, model=model, can=can) + "\n"  # ровно одна строка
@@ -1430,7 +1430,7 @@ def test_implementation_launch_of_a_model_without_the_worker_role_goes_with_a_wa
     for agent, model, can in routes:
         assert hw_run.main(["task", "--json", "--agent", agent, "--task-mode", "implementation",
                             "--workdir", str(tmp_path / f"wt-{agent}"), "--timeout", "10", "--start-timeout", "5",
-                            "prompt"]) == 0
+                            "правь src/app.py"]) == 0
         captured = capsys.readouterr()
         out = json.loads(captured.out)
         assert out["status"] == "ok" and out["agent"] == agent and "substituted_from" not in out, out

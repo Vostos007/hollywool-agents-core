@@ -105,7 +105,9 @@ class TestEccIsTheDefault:
         plan = json.loads(capsys.readouterr().out)
         assert plan["argv"][0] == cli and plan["journal"]["school"] == "ecc"
         assert plan["preamble"].startswith("ecc-mode skill, vendored as ") and "ub-mode" not in plan["preamble"]
-        assert plan["argv"][-1] == plan["preamble"] + "T"
+        # у правки (opencode2) к заданию едет граница ответа (владелец 24.12.2026)
+        task = "T" + ("\n\n" + hw_run.ANSWER_LIMIT_NOTE if mode else "")
+        assert plan["argv"][-1] == plan["preamble"] + task
 
     @pytest.mark.parametrize("school", SCHOOLS)
     def test_priority_line_and_gbrain_rule_stay_in_every_school(self, plain_env, capsys, school):

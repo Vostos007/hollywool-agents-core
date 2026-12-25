@@ -297,7 +297,8 @@ def test_auto_plan_only_shows_selection_without_job_or_quota(auto_env, tmp_path,
                         "--plan-only", "--json", "--workdir", str(repo), "TASK-TEXT"])
     assert code == 0
     plan = json.loads(capsys.readouterr().out)
-    assert plan["argv"][0] == "pi" and plan["argv"][-1].endswith("TASK-TEXT")
+    assert plan["argv"][0] == "pi" and plan["argv"][-1].endswith(
+        hw_run.worker_task_text("TASK-TEXT", "implementation"))
     selection = plan["journal"]["selection"]
     assert selection["source"] == "auto"
     assert selection["candidate"] == {"agent": "a1", "model": "m1", "effort": "high"}

@@ -170,7 +170,7 @@ AGY_PRINT_TIMEOUT_MARGIN_S = 5
 # This is agy's own finite limit, not the hw-run stall threshold.
 AGY_NO_LIMIT_S = 30 * 24 * 3600
 # One argv string is capped at 128 KiB (MAX_ARG_STRLEN). MAX_PROMPT_BYTES caps a prompt file;
-# MAX_FINAL_PROMPT_BYTES caps the string actually passed to the CLI (skill preamble included).
+# MAX_FINAL_PROMPT_BYTES caps the preamble plus the task; ANSWER_LIMIT_NOTE is added on top.
 MAX_PROMPT_BYTES = 100_000
 MAX_FINAL_PROMPT_BYTES = 125_000
 # Option values are never echoed into refusals or logs: a mistyped option may be a pasted secret.
@@ -753,6 +753,31 @@ PRIOR_ART_NA = re.compile(r"(?:не применимо|n/a)[*_ ]*:(.*)", re.IGNO
 PRIOR_ART_HELP = ("в задании на правку нет раздела «## Готовые решения» с результатом поиска: дай ссылку "
                   "на найденное решение, или «не найдено» и запросы в кавычках, или «не применимо: причина». "
                   "Искать: свой код и gbrain, Context7, WebSearch, Tavily basic (бюджет — docs/tavily.md в каноне)")
+
+# Решение владельца 24.12.2026: задание на правку называет файлы и границы, ответ исполнителя —
+# до 1500 знаков. Предупреждение не отклоняет запуск; граница ответа — часть задания исполнителя
+# (по строке на попытку), у review и check ничего не добавляется: их вердикт читают программы.
+ANSWER_LIMIT_NOTE = "Ответ — до 1500 знаков; длинное клади в файл в рабочей папке и дай путь."
+TASK_FILES_HELP = "предупреждение: в задании не назван ни один файл или папка — назови файлы и границы"
+# Путь в задании: ASCII-знак перед разделителем каталогов (tools/hw_run.py, src/, ~/x)
+# или имя файла с расширением (hw_run.py). Без повторителей в начале: поиск линейный. URL вырезается заранее: ссылка — не файл задания.
+TASK_URL = re.compile(r"https?://\S+", re.IGNORECASE)
+TASK_PATH_HINT = re.compile(r"[A-Za-z0-9_~.-][/\\]")
+TASK_FILE_HINT = re.compile(r"[A-Za-z0-9_-]\.[A-Za-z][A-Za-z0-9]{0,6}\b")
+
+
+def task_names_no_path(prompt: str) -> bool:
+    """True, когда в задании не назван ни один путь к файлу или папке (для предупреждения)."""
+    text = TASK_URL.sub(" ", prompt)
+    return TASK_PATH_HINT.search(text) is None and TASK_FILE_HINT.search(text) is None
+
+
+def worker_task_text(prompt: str, task_mode: str) -> str:
+    """Задание как его видит исполнитель: у правки — граница ответа. Текст не разбирается:
+    в повторе лежит прошлый ответ, слова из него границу не отменяют."""
+    if task_mode != "implementation":
+        return prompt
+    return prompt.rstrip() + "\n\n" + ANSWER_LIMIT_NOTE
 
 
 def prior_art_problem(prompt: str) -> str | None:
@@ -3922,8 +3947,9 @@ def plan_launch(
         if note not in warnings:
             warnings.append(note)
     preamble = _attach_runtime_context(preamble, timeout_s, stall_timeout_s)
-    full_prompt = preamble + prompt
-    if len(full_prompt.encode("utf-8")) > MAX_FINAL_PROMPT_BYTES:
+    full_prompt = preamble + worker_task_text(prompt, task_mode)  # граница ответа — только у правки
+    # Предел — для задания с преамбулой; своя строка (127 байт) его не съедает: до 128 КиБ ещё 6 КБ.
+    if len((preamble + prompt).encode("utf-8")) > MAX_FINAL_PROMPT_BYTES:
         raise HwRunError(f"prompt with the skill preamble is over {MAX_FINAL_PROMPT_BYTES} B")
     confinement = FULL_ACCESS if write else REVIEW_CONFINEMENT
     journal = {
@@ -6428,7 +6454,7 @@ def _run_task_once(
     effort = launch["journal"]["requested_effort"]
     effort_source = launch["journal"]["effort_source"]
     chosen_reason = launch["journal"].get("effort_reason")
-    full_prompt = launch["preamble"] + prompt  # RPC не использует защиту позиционного argv
+    full_prompt = launch["preamble"] + worker_task_text(prompt, task_mode)  # RPC не использует защиту позиционного argv
     if not cwd.is_dir():
         raise HwRunError("workdir is not a folder")
     child_env = dict(launch["env_overlay"])
@@ -9557,6 +9583,8 @@ def _run_command(args: argparse.Namespace, *, check_interrupt=None) -> int:
                 problem = prior_art_problem(prompt)
                 if problem is not None:
                     raise HwRunError(problem)
+                if task_names_no_path(prompt):  # решение владельца 24.12.2026: не отклоняет запуск
+                    print(TASK_FILES_HELP, file=sys.stderr)
             task_options = dict(
                 effort=args.effort, effort_reason=args.effort_reason, model=args.model, timeout_s=args.timeout,
                 stall_timeout_s=args.stall_timeout, start_timeout_s=args.start_timeout,

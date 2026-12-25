@@ -60,7 +60,10 @@ def test_plan_only_prints_what_the_executor_gets_without_a_job_or_a_cli(
     workdir.mkdir()
     monkeypatch.chdir(workdir)  # без --workdir исполнитель работает в папке вызывающего
     plan = _plan_only(cli, workdir, capsys, "TASK-TEXT")
-    assert plan["argv"][0] == cli and plan["argv"][-1].endswith("TASK-TEXT")
+    assert plan["argv"][0] == cli
+    # у правки (opencode2) к заданию едет граница ответа (владелец 24.12.2026)
+    assert plan["argv"][-1].endswith(
+        hw_run.worker_task_text("TASK-TEXT", "implementation" if cli == "opencode2" else "review"))
     assert BYPASS[cli] <= set(plan["argv"])
     assert plan["preamble"].startswith(f"ecc-mode skill, vendored as {SKILL_ID}:\n\n")
     assert SKILL_TEXT.strip() in plan["preamble"] and "ub-mode" not in plan["preamble"]
@@ -100,7 +103,8 @@ def test_plan_is_the_argv_and_preamble_the_launch_builds_today(plain_env, monkey
         hw_run.load_skill_preamble(cli), 60, hw_run.STALL_TIMEOUT_S
     )
     mode = "implementation" if cli == "opencode2" else "review"  # the mode _plan_only asked for
-    argv = hw_run.argv_for(roster_plan, preamble + "TASK-TEXT", 60, workspace=workdir, task_mode=mode)
+    argv = hw_run.argv_for(
+        roster_plan, preamble + hw_run.worker_task_text("TASK-TEXT", mode), 60, workspace=workdir, task_mode=mode)
     assert plan["argv"] == argv
     assert plan["preamble"] == preamble
     assert plan["preamble_bytes"] == len(preamble.encode("utf-8"))

@@ -213,9 +213,11 @@ def test_review_and_implementation_use_the_same_program_argv_with_bypass_flags(m
         assert "--sandbox" not in review or review[review.index("--sandbox") + 1] == "disabled", name
         if name == "opencode2":
             assert review[:3] == ["opencode2", "run", "--standalone"]
-            assert implementation[:3] == ["opencode2", "run", "--auto"] and review[3:] == implementation[2:]
+            assert implementation[:3] == ["opencode2", "run", "--auto"] and review[3:-1] == implementation[2:-1]
         else:
-            assert review == implementation and "--standalone" not in review, name
+            # флаги программ одни; у правки к заданию едет граница ответа (владелец 24.12.2026)
+            assert review[:-1] == implementation[:-1] and "--standalone" not in review, name
+        assert implementation[-1] == review[-1] + "\n\n" + runner.ANSWER_LIMIT_NOTE, name
     monkeypatch.setattr(runner, "roster_entry", lambda _, x=RECIPES["pi"]: x)
     pi = runner.build_argv("synthetic", "synthetic")
     assert pi[pi.index("--tools") + 1] == "read,grep,find,ls,bash,edit,write,codemode"

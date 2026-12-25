@@ -178,7 +178,9 @@ def test_full_preamble_carries_the_guardrails(kit_registry, capsys, tmp_path, cl
         assert hw_run.KIT_GUARDRAILS_ID in plan["preamble"]  # тот же блок, что у bare
         narrow = {"--no-context-files", "--no-skills", "--no-mcp", "--skill"}
         assert not narrow.intersection(plan["argv"]), (cli, task_mode)  # argv прежний
-        assert plan["argv"][-1] == plan["preamble"] + "TASK-TEXT"
+        # у правки к заданию едет граница ответа (владелец 24.12.2026), review без изменений
+        task = "TASK-TEXT" + ("" if task_mode == "review" else "\n\n" + hw_run.ANSWER_LIMIT_NOTE)
+        assert plan["argv"][-1] == plan["preamble"] + task
 
 
 # --- голый комплект у pi: флаги сужения, --skill, гардрейлы и ponytail в промпте -----------------
@@ -460,7 +462,8 @@ def test_code_pi_plan_carries_serena_codegraph_and_tdd(kit_registry, capsys, tmp
     assert hw_run.KIT_GUARDRAILS.read_text(encoding="utf-8").strip() in preamble
     assert hw_run.PONYTAIL_SKILL.read_text(encoding="utf-8").strip() in preamble
     assert hw_run.TDD_SKILL.read_text(encoding="utf-8").strip() in preamble
-    assert preamble.endswith("---\n\n") and argv[-1] == preamble + "TASK-TEXT"
+    task = "TASK-TEXT" + ("" if task_mode == "review" else "\n\n" + hw_run.ANSWER_LIMIT_NOTE)
+    assert preamble.endswith("---\n\n") and argv[-1] == plan["preamble"] + task
     assert plan["preamble_bytes"] == len(preamble.encode("utf-8"))
     journal = plan["journal"]
     assert journal["kit"] == "code" and journal["kit_reason"] == "правки кода"
@@ -494,7 +497,8 @@ def test_research_pi_plan_has_no_mcp_servers(kit_registry, capsys, tmp_path):
         assert hw_run.KIT_GUARDRAILS.read_text(encoding="utf-8").strip() in preamble
         assert hw_run.PONYTAIL_SKILL.read_text(encoding="utf-8").strip() in preamble
         assert hw_run.TDD_SKILL.read_text(encoding="utf-8").strip() not in preamble
-        assert argv[-1] == preamble + "TASK-TEXT"
+        task = "TASK-TEXT" + ("" if task_mode == "review" else "\n\n" + hw_run.ANSWER_LIMIT_NOTE)
+        assert argv[-1] == preamble + task
         assert plan["journal"]["skills"] == [hw_run._school_skill("ecc")[1], hw_run.PONYTAIL_SKILL_ID]
 
 
