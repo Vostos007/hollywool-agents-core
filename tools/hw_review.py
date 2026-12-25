@@ -13,7 +13,13 @@ refuses before the reviewer (exit code 2); every ВОЗВРАТ receipt also lea
 canonical ~/.local/state/hw-review/<repo>/returns (the account's home from pwd, never the
 HOME variable), written just before the receipt and withdrawn if that write fails; the day count reads
 only those marks (a substituted --state hides nothing); a missing origin/main refuses the
-same way, and so does a shallow checkout. The day limit guards against an accidental third
+same way, and so does a shallow checkout. After the second return the rounds stop at night too
+(owner decision 24.12.2026): a night launch with two or more return marks refuses before the
+reviewer until the coordinator records the choice — --round-choice "narrow: <текст>" (правка
+уменьшена) or --round-choice "fix: <текст>" (закрывается одна настоящая ошибка); a night
+--owner-request or a qualifying --day-override lifts the refusal too, a risk alone does not;
+the recorded choice lands in the receipt as the round_choice field, and receipts without the
+field are read as before. The day limit guards against an accidental third
 round in the ordinary flow; a deliberate bypass (another clone under a different directory
 name, deleted marks) is out of scope like forged receipts above. While a review runs, the checkout's git directory carries hw-review.lock held by
 an exclusive flock on an open file until the review ends or the process dies (#866). The
@@ -203,6 +209,13 @@ DAY_RETURN_LIMIT = 2
 DAY_OVERRIDE_RISKS = ("prod", "money", "customer_data")
 # Метка в поле day_override квитанции: основание — прямая просьба владельца, а не риск.
 OWNER_REQUEST_PREFIX = "просьба владельца: "
+# Выбор координатора после второго возврата (решение владельца 24.12.2026): круги ревью
+# остановлены и ночью, дальше координатор записывает выбор. Виды выбора и общий текст отказа
+# с третьим путём — отложить задачу.
+ROUND_CHOICE_KINDS = ("narrow", "fix")
+ROUND_CHOICE_TEXT = ("--round-choice 'narrow: <текст>' (правка уменьшена) или "
+                     "--round-choice 'fix: <текст>' (закрывается одна настоящая ошибка); "
+                     "третий путь — отложить задачу")
 NIGHT_WINDOW_TEXT = "23:00–07:00 Paris"
 NO_ORIGIN_MAIN_TEXT = "нет origin/main: дневной предел не определить, сделай git fetch origin"
 SHALLOW_TEXT = "копия неполная (shallow): дневной предел не определить, сделай git fetch --unshallow"
@@ -273,8 +286,8 @@ def count_branch_returns(repo: Path) -> int:
     канонической папке ~/.local/state/hw-review/<repo>/returns (домашний каталог учётной
     записи из pwd, не HOME): счёт не зависит от переданной папки квитанций (--state /
     HW_REVIEW_STATE) — подмена её ничего не прячет (#869, круг 2). Нет origin/main
-    (rev-list падает) — DayGateRefusal: дневной предел не определён (#869-2);
-    ночью count не вызывается."""
+    (rev-list падает) — DayGateRefusal: дневной предел не определён (#869-2); ночью счёт
+    тоже читается (решение владельца 24.12.2026), отказ тот же."""
     # Переменные GIT_* (GIT_SHALLOW_FILE, GIT_DIR, GIT_OBJECT_DIRECTORY…) не наследуются:
     # они сократили бы диапазон без ошибки (#869, круг 5, находка 1).
     local = repo_local_git_env()
@@ -302,18 +315,34 @@ def count_branch_returns(repo: Path) -> int:
                for sha in branch if (marks / sha).is_dir())
 
 
+def parse_round_choice(value: str) -> tuple[str, str] | None:
+    """(вид, текст) выбора --round-choice или None при неизвестном виде. Текст может
+    оказаться пустым — это проверяет вызывающий: текст обязателен и непустой."""
+    stripped = value.strip()
+    for kind in ROUND_CHOICE_KINDS:
+        if stripped.startswith(kind + ":"):
+            return kind, stripped[len(kind) + 1:].strip()
+    return None
+
+
 def daytime_return_problem(repo: Path, *, risks=(), day_override: str | None = None,
-                           owner_request: str | None = None,
+                           owner_request: str | None = None, round_choice: str | None = None,
                            now: datetime | None = None) -> str | None:
     """Почему ревью нельзя запускать сейчас (#866, п. 2; #869-2; #869, круг 2), или None.
     Днём [07:00, 23:00) Europe/Paris третий и следующие круги ревью ветки не запускаются:
     после двух отметок возврата в канонической папке на коммитах origin/main..HEAD запуск
     отказывает до вызова ревьюера; нет origin/main — тот же отказ (DayGateRefusal,
-    код 2): предел не определён. Ночью предела нет. --day-override ПРИЧИНА снимает предел
-    только вместе с --review-risk из prod/money/customer_data; причина затем пишется
-    в квитанцию (поле day_override). --owner-request СЛОВА снимает предел при любом риске:
-    владелец сам попросил дневной круг (решение владельца 21.12.2026); слова пишутся туда же
-    с меткой OWNER_REQUEST_PREFIX. Подлинность слов здесь не проверяется."""
+    код 2): предел не определён. Ночью после двух и более отметок возврата запуск тоже
+    отказывает (решение владельца 24.12.2026), пока координатор не запишет выбор
+    --round-choice 'narrow: <текст>' (правка уменьшена) или 'fix: <текст>' (закрывается
+    одна настоящая ошибка); --owner-request и допустимый --day-override снимают и ночной
+    отказ, риск сам по себе — нет; не удалось посчитать возвраты — ночью тот же отказ,
+    что днём. --day-override ПРИЧИНА снимает дневной предел только вместе с --review-risk
+    из prod/money/customer_data; причина затем пишется в квитанцию (поле day_override).
+    --owner-request СЛОВА снимает предел при любом риске: владелец сам попросил дневной круг
+    (решение владельца 21.12.2026); слова пишутся туда же с меткой OWNER_REQUEST_PREFIX.
+    --round-choice дневной предел не снимает; выбор пишется в квитанцию отдельным полем
+    round_choice. Подлинность слов здесь не проверяется."""
     if owner_request is not None and day_override is not None:
         return "--owner-request и --day-override вместе не задаются: назови одно основание"
     if owner_request is not None and not owner_request.strip():
@@ -325,8 +354,18 @@ def daytime_return_problem(repo: Path, *, risks=(), day_override: str | None = N
     if day_override is not None and not any(risk in DAY_OVERRIDE_RISKS for risk in risks):
         return ("--day-override разрешён только вместе с --review-risk, содержащим "
                 + ", ".join(DAY_OVERRIDE_RISKS))
+    if round_choice is not None:
+        parsed = parse_round_choice(round_choice)
+        if parsed is None or not parsed[1]:
+            return "--round-choice: назови выбор — " + ROUND_CHOICE_TEXT
     if not is_daytime(now):
-        return None
+        returns = count_branch_returns(repo)
+        if returns < DAY_RETURN_LIMIT or day_override is not None or owner_request is not None \
+                or round_choice is not None:
+            return None
+        word = "возврата" if returns % 10 in (2, 3, 4) and returns % 100 not in (12, 13, 14) else "возвратов"
+        return (f"круги ревью после второго возврата остановлены и ночью ({NIGHT_WINDOW_TEXT}): "
+                f"на ветке уже {returns} {word} — запиши выбор: {ROUND_CHOICE_TEXT}")
     returns = count_branch_returns(repo)
     if returns < DAY_RETURN_LIMIT or day_override is not None or owner_request is not None:
         return None
@@ -1466,7 +1505,8 @@ def _claude_real_runner(argv, cwd, stdin, env):
 
 def run_claude_review(repo: Path, *, runner, state_dir: Path, head: str, text: str,
                       brief_sha256: str, context: dict,
-                      day_override: str | None = None) -> tuple[dict | None, list[str]]:
+                      day_override: str | None = None,
+                      round_choice: str | None = None) -> tuple[dict | None, list[str]]:
     """Claude Opus read-only review with a receipt (ADR 0006)."""
     try:
         diff, base = branch_diff(repo, head)
@@ -1516,6 +1556,8 @@ def run_claude_review(repo: Path, *, runner, state_dir: Path, head: str, text: s
             }
             if day_override is not None:
                 receipt["day_override"] = day_override
+            if round_choice is not None:
+                receipt["round_choice"] = round_choice
             problem = _stream_facts_problem(facts, reviewer, answer)
             if not problem:
                 problem = receipt_problem(receipt)  # the validator hw-merge applies must accept what we wrote
@@ -2582,7 +2624,8 @@ def _evidence_bytes(evidence: dict) -> bytes | None:
 
 def run_confined_review(repo: Path, *, state_dir: Path, head: str, text: str, brief_sha256: str,
                         kind: str, context: dict, exact_authors=(),
-                        day_override: str | None = None) -> tuple[dict | None, list[str]]:
+                        day_override: str | None = None,
+                        round_choice: str | None = None) -> tuple[dict | None, list[str]]:
     agent, cli = HW_RUN_REVIEWERS[kind]
     head_file = head_identity(repo)
     common = git_common_dir(repo)
@@ -2651,6 +2694,8 @@ def run_confined_review(repo: Path, *, state_dir: Path, head: str, text: str, br
                "reviewed_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     if day_override is not None:
         receipt["day_override"] = day_override
+    if round_choice is not None:
+        receipt["round_choice"] = round_choice
     if problem := receipt_problem(receipt):
         return None, [problem]
     path = receipt_path(state_dir, repo, head)
@@ -2902,11 +2947,12 @@ def m1_hint(repo: Path, head: str, *, script: Path | None = None, timeout: float
 
 def run_review(repo: Path, brief: Path, *, runner, state_dir: Path, sessions_dir: Path | None = None,
                reviewer: str = CODEX_REVIEWER, day_override: str | None = None,
-               owner_request: str | None = None, author_repo: Path | None = None,
+               owner_request: str | None = None, round_choice: str | None = None,
+               author_repo: Path | None = None,
                **authorship) -> tuple[dict | None, list[str]]:
-    """Ревью одного чекаута. Дневной предел кругей и неверное --day-override поднимают
-    DayGateRefusal (main() отвечает кодом 2, #866, п. 2); на время ревью в git-каталоге
-    копии стоит hw-review.lock (#866, п. 3)."""
+    """Ревью одного чекаута. Дневной предел кругей, ночной отказ без --round-choice и
+    неверное --day-override поднимают DayGateRefusal (main() отвечает кодом 2, #866,
+    п. 2); на время ревью в git-каталоге копии стоит hw-review.lock (#866, п. 3)."""
     if reviewer not in REVIEWERS:
         raise ReviewError(f"unknown reviewer: one of {', '.join(REVIEWERS)}")
     # Ревью идёт по --repo, а не по окружению: локальные для репозитория переменные git
@@ -2940,27 +2986,31 @@ def run_review(repo: Path, brief: Path, *, runner, state_dir: Path, sessions_dir
         # счёт возвратов — под замком: возврат, опубликованный соседним ревью этой копии
         # между проверкой и захватом, не проходит мимо предела (#869, круг 4, находка 3)
         if problem := daytime_return_problem(repo, risks=context["declared_risks"],
-                                             day_override=day_override, owner_request=owner_request):
+                                             day_override=day_override, owner_request=owner_request,
+                                             round_choice=round_choice):
             raise DayGateRefusal(problem)
         if owner_request is not None:
             day_override = OWNER_REQUEST_PREFIX + owner_request.strip()
         if reviewer == CLAUDE_REVIEWER:
             return run_claude_review(repo, runner=runner, state_dir=state_dir, head=head, text=text,
-                                     brief_sha256=brief_sha256, context=context, day_override=day_override)
+                                     brief_sha256=brief_sha256, context=context, day_override=day_override,
+                                     round_choice=round_choice)
         if reviewer in HW_RUN_REVIEWERS:
             return run_confined_review(repo, state_dir=state_dir, head=head, text=text,
                                        brief_sha256=brief_sha256, kind=reviewer, context=context,
-                                       exact_authors=exact_authors, day_override=day_override)
+                                       exact_authors=exact_authors, day_override=day_override,
+                                       round_choice=round_choice)
         return _run_codex_review(repo, runner=runner, state_dir=state_dir, sessions_dir=sessions_dir,
                                  head=head, text=text, brief_sha256=brief_sha256, context=context,
-                                 day_override=day_override)
+                                 day_override=day_override, round_choice=round_choice)
     finally:
         lock.close()
 
 
 def _run_codex_review(repo: Path, *, runner, state_dir: Path, sessions_dir: Path | None,
                       head: str, text: str, brief_sha256: str, context: dict,
-                      day_override: str | None) -> tuple[dict | None, list[str]]:
+                      day_override: str | None = None,
+                      round_choice: str | None = None) -> tuple[dict | None, list[str]]:
     """Прямой запуск Codex (exec, read-only): квитанция по родному журналу и машинному stdout."""
     head_file = head_identity(repo)
     with tempfile.TemporaryDirectory(prefix="hwr-") as directory:
@@ -3032,6 +3082,8 @@ def _run_codex_review(repo: Path, *, runner, state_dir: Path, sessions_dir: Path
         }
         if day_override is not None:
             receipt["day_override"] = day_override
+        if round_choice is not None:
+            receipt["round_choice"] = round_choice
         if problem := receipt_problem(receipt):
             return None, [problem]
         if sessions_dir is None:
@@ -3183,6 +3235,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--owner-request", metavar="WORDS", default=None,
                         help="дословная просьба владельца провести этот круг днём (любой риск); "
                              "только если владелец попросил сам; пишется в квитанцию")
+    parser.add_argument("--round-choice", metavar="CHOICE", default=None,
+                        help="выбор координатора после второго возврата (снимает только ночной "
+                             "отказ): 'narrow: <текст>' (правка уменьшена) или "
+                             "'fix: <текст>' (закрывается одна настоящая ошибка); "
+                             "пишется в квитанцию отдельным полем round_choice")
     add_author_args(parser)
     args = parser.parse_args(argv)
     state = args.state or default_state_dir()
@@ -3191,6 +3248,7 @@ def main(argv: list[str] | None = None) -> int:
         receipt, reasons = run_isolated_review(args.repo, args.brief, runner=runner, state_dir=state,
                                                reviewer=args.reviewer, day_override=args.day_override,
                                                owner_request=args.owner_request,
+                                               round_choice=args.round_choice,
                                                **context_args(args))
     except DayGateRefusal as exc:
         print(f"квитанция не записана:\n- {exc}")

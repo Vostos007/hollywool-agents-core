@@ -1593,6 +1593,124 @@ def _branch_with_returns(world: World, returns: int = 2) -> list[str]:
     return shas
 
 
+class TestNightRoundChoice:
+    """Решение владельца 24.12.2026: после второго возврата круги остановлены и ночью;
+    запуск отказывает до вызова ревьюера, пока координатор не запишет выбор
+    --round-choice (или не даст --owner-request / допустимый --day-override)."""
+
+    def test_night_without_a_choice_refuses_before_the_reviewer(self, world, monkeypatch):
+        _branch_with_returns(world)
+        problem = hw_review.daytime_return_problem(world.repo, risks=[], now=NIGHT)
+        assert problem is not None
+        for word in ("narrow", "fix", "отложить"):
+            assert word in problem
+        monkeypatch.setattr(hw_review, "is_daytime", lambda now=None: False)
+        with pytest.raises(hw_review.DayGateRefusal) as caught:
+            world.run()
+        assert world.calls == [] and "narrow" in str(caught.value) and "fix" in str(caught.value)
+
+    def test_night_runs_with_each_choice_and_records_it_in_the_receipt(self, world, monkeypatch):
+        _branch_with_returns(world)
+        monkeypatch.setattr(hw_review, "is_daytime", lambda now=None: False)
+        for choice in ("narrow: убрал вторую половину правки", "fix: закрыл одну настоящую ошибку"):
+            receipt, reasons = hw_review.run_review(world.repo, world.brief, runner=world.runner,
+                                                    state_dir=world.state, sessions_dir=world.sessions,
+                                                    author_families=["glm"], round_choice=choice)
+            assert receipt is not None and reasons == []
+            assert receipt["round_choice"] == choice and "day_override" not in receipt
+            assert len(world.calls) == 1
+            world.calls.clear()
+
+    def test_night_empty_choice_text_refuses(self, world, monkeypatch):
+        _branch_with_returns(world)
+        monkeypatch.setattr(hw_review, "is_daytime", lambda now=None: False)
+        for choice in ("narrow:", "narrow:   ", "fix:", "fix: \t"):
+            problem = hw_review.daytime_return_problem(world.repo, risks=[],
+                                                       round_choice=choice, now=NIGHT)
+            assert problem is not None and "narrow" in problem and "fix" in problem and "отложить" in problem
+        with pytest.raises(hw_review.DayGateRefusal) as caught:
+            hw_review.run_review(world.repo, world.brief, runner=world.runner,
+                                 state_dir=world.state, sessions_dir=world.sessions,
+                                 author_families=["glm"], round_choice="fix:")
+        assert world.calls == [] and "narrow" in str(caught.value) and "отложить" in str(caught.value)
+
+    def test_night_unknown_choice_value_refuses(self, world, monkeypatch):
+        _branch_with_returns(world)
+        monkeypatch.setattr(hw_review, "is_daytime", lambda now=None: False)
+        for choice in ("другое: текст", "narrow без двоеточия", "fix", "   ", "NARROW: текст"):
+            problem = hw_review.daytime_return_problem(world.repo, risks=[],
+                                                       round_choice=choice, now=NIGHT)
+            assert problem is not None and "narrow" in problem and "fix" in problem and "отложить" in problem
+        with pytest.raises(hw_review.DayGateRefusal):
+            hw_review.run_review(world.repo, world.brief, runner=world.runner,
+                                 state_dir=world.state, sessions_dir=world.sessions,
+                                 author_families=["glm"], round_choice="расширить: ещё правок")
+        assert world.calls == []
+
+    def test_night_owner_request_and_day_override_lift_the_refusal_a_risk_alone_does_not(self, world):
+        _branch_with_returns(world)
+        assert hw_review.daytime_return_problem(world.repo, risks=["prod"], now=NIGHT) is not None
+        assert hw_review.daytime_return_problem(world.repo, risks=[], owner_request="владелец просил",
+                                                now=NIGHT) is None
+        assert hw_review.daytime_return_problem(world.repo, risks=["prod"], day_override="прод",
+                                                now=NIGHT) is None
+
+    def test_night_count_failure_refuses_the_same_way_as_day(self, world, monkeypatch):
+        """Требование 5: не удалось посчитать возвраты (DayGateRefusal) — ночью тот же
+        отказ, что днём; выбор его не снимает."""
+        _branch_with_returns(world)
+        world.git("update-ref", "-d", "refs/remotes/origin/main")
+        monkeypatch.setattr(hw_review, "is_daytime", lambda now=None: False)
+        with pytest.raises(hw_review.DayGateRefusal) as caught:
+            hw_review.run_review(world.repo, world.brief, runner=world.runner,
+                                 state_dir=world.state, sessions_dir=world.sessions,
+                                 author_families=["glm"], round_choice="fix: одна ошибка")
+        assert world.calls == [] and "origin/main" in str(caught.value)
+
+    def test_day_round_choice_does_not_lift_the_limit(self, world, monkeypatch):
+        _branch_with_returns(world)
+        problem = hw_review.daytime_return_problem(world.repo, risks=[],
+                                                   round_choice="fix: одна ошибка", now=DAY)
+        assert problem is not None and "третий и следующие круги" in problem
+        monkeypatch.setattr(hw_review, "is_daytime", lambda now=None: True)
+        with pytest.raises(hw_review.DayGateRefusal):
+            hw_review.run_review(world.repo, world.brief, runner=world.runner,
+                                 state_dir=world.state, sessions_dir=world.sessions,
+                                 author_families=["glm"], round_choice="fix: одна ошибка")
+        assert world.calls == []
+
+    def test_cli_night_round_choice_runs_and_writes_the_field(self, world, capsys, monkeypatch):
+        _branch_with_returns(world)
+        monkeypatch.setattr(hw_review, "is_daytime", lambda now=None: False)
+        monkeypatch.setenv("HW_REVIEW_STATE", str(world.state))
+
+        def fake_runtime(args, cwd, stdin):
+            kind, directory, *argv = args
+            assert kind == "codex"
+            world.journal_cwd = str(cwd)
+            world.sessions = Path(directory) / "overlay" / "0" / "upper" / "sessions"
+            return world.runner(argv, cwd, stdin, Path(directory))
+
+        monkeypatch.setattr(hw_review, "_runtime_call", fake_runtime)
+        code = hw_review.main(["--repo", str(world.repo), "--brief", str(world.brief),
+                               "--author-family", "glm",
+                               "--round-choice", "narrow: убрал вторую половину правки"])
+        assert code == 0 and world.calls != []
+        receipt = json.loads(hw_review.receipt_path(world.state, world.repo, world.head).read_text(
+            encoding="utf-8"))
+        assert receipt["round_choice"] == "narrow: убрал вторую половину правки"
+
+    def test_cli_night_without_a_choice_exits_2(self, world, capsys, monkeypatch):
+        _branch_with_returns(world)
+        monkeypatch.setattr(hw_review, "is_daytime", lambda now=None: False)
+        monkeypatch.setenv("HW_REVIEW_STATE", str(world.state))
+        code = hw_review.main(["--repo", str(world.repo), "--brief", str(world.brief),
+                               "--author-family", "glm"])
+        out = capsys.readouterr().out
+        assert code == 2 and world.calls == []
+        assert "narrow" in out and "fix" in out and "отложить" in out
+
+
 class TestDaytimeReturnLimit:
     def test_daytime_third_return_is_refused_before_the_reviewer(self, world, monkeypatch):
         shas = _branch_with_returns(world)
@@ -1605,8 +1723,17 @@ class TestDaytimeReturnLimit:
             world.run()
         assert world.calls == [] and "третий и следующие круги" in str(caught.value)
 
-    def test_night_has_no_limit(self, world, monkeypatch):
+    def test_night_after_two_returns_refuses_until_a_round_choice(self, world, monkeypatch):
         _branch_with_returns(world)
+        problem = hw_review.daytime_return_problem(world.repo, risks=[], now=NIGHT)
+        assert problem is not None and "narrow" in problem and "fix" in problem and "отложить" in problem
+        monkeypatch.setattr(hw_review, "is_daytime", lambda now=None: False)
+        with pytest.raises(hw_review.DayGateRefusal) as caught:
+            world.run()
+        assert world.calls == [] and "narrow" in str(caught.value) and "fix" in str(caught.value)
+
+    def test_night_with_one_return_has_no_gate(self, world, monkeypatch):
+        _branch_with_returns(world, returns=1)
         assert hw_review.daytime_return_problem(world.repo, risks=[], now=NIGHT) is None
         monkeypatch.setattr(hw_review, "is_daytime", lambda now=None: False)
         receipt, reasons = world.run()
@@ -1660,23 +1787,31 @@ class TestDaytimeReturnLimit:
 
     @staticmethod
     def _check_gate(gate):
-        """Полный перебор входов решения: отказ ровно тогда, когда основание неверно или
-        днём есть предел возвратов без основания. Не доказано: подлинность слов владельца,
-        счёт отметок (подставлен), разбор командной строки."""
+        """Полный перебор входов решения: отказ ровно тогда, когда основание неверно, выбор
+        неверен, или возвратов два и больше без основания (днём --round-choice предела не
+        снимает, ночью — снимает). Не доказано: подлинность слов владельца, счёт отметок
+        (подставлен), разбор командной строки."""
         risks_all = sorted(hw_review.DAY_OVERRIDE_RISKS + ("security", "canon", "large"))
         label = "просьба владельца:"
         texts = (None, "  ", "слова", label + " слова", "  " + label + "другое")
-        for returns, now, day, owner, mask in itertools.product(
-                range(5), (DAY, NIGHT), texts, texts, range(2 ** len(risks_all))):
+        choices = (None, "narrow: меньше", "fix: одна ошибка", "narrow:", "fix:   ",
+                   "другое: текст", "просто слова")
+        for returns, now, day, owner, choice, mask in itertools.product(
+                range(5), (DAY, NIGHT), texts, texts, choices, range(2 ** len(risks_all))):
             risks = [r for i, r in enumerate(risks_all) if mask >> i & 1]
             bad_owner = owner is not None and (day is not None or not owner.strip())
             bad_day = day is not None and (
                 not day.strip() or day.strip().startswith(label)
                 or not set(risks) & {"prod", "money", "customer_data"})
-            limited = now is DAY and returns >= 2 and day is None and owner is None
-            got = gate(returns, risks=risks, day_override=day, owner_request=owner, now=now)
-            assert (got is not None) == (bad_owner or bad_day or limited), (
-                returns, now, day, owner, risks, got)
+            parsed = (hw_review.parse_round_choice(choice)
+                      if choice is not None else ("вид", "текст"))
+            bad_choice = choice is not None and (parsed is None or not parsed[1])
+            limited = (returns >= 2 and day is None and owner is None
+                       and (now is DAY or choice is None))
+            got = gate(returns, risks=risks, day_override=day, owner_request=owner,
+                       round_choice=choice, now=now)
+            assert (got is not None) == (bad_owner or bad_day or bad_choice or limited), (
+                returns, now, day, owner, choice, risks, got)
 
     def test_gate_holds_for_every_input_and_the_check_rejects_broken_gates(self, monkeypatch):
         def real(returns, **kw):
@@ -1692,6 +1827,12 @@ class TestDaytimeReturnLimit:
                 **kw, "day_override": "слова" if (kw["day_override"] or "").startswith("  просьба")
                 else kw["day_override"]}),
             "ночь как день": lambda n, **kw: real(n, **{**kw, "now": DAY}),
+            "выбор не нужен ночью": lambda n, **kw: real(n, **{**kw, "round_choice": None}),
+            "выбор снимает день": lambda n, **kw: real(n, **{**kw, "now": NIGHT}),
+            "неверный выбор принимается": lambda n, **kw: real(n, **{
+                **kw, "round_choice": "fix: подмена" if kw["round_choice"] is not None
+                and not (hw_review.parse_round_choice(kw["round_choice"]) or ("", ""))[1]
+                else kw["round_choice"]}),
         }
         for name, gate in broken.items():
             with pytest.raises(AssertionError):

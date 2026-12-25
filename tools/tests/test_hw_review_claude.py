@@ -939,11 +939,13 @@ class TestLaunch:
 
     def test_missing_origin_main_refuses_before_the_launch(self, world, monkeypatch):
         world.git("update-ref", "-d", "refs/remotes/origin/main")
-        # днём раньше сработал бы дневной предел (#869-2); здесь проверяем отказ Claude-маршрута
+        # ночью счёт возвратов тоже читается (решение владельца 24.12.2026): нет origin/main —
+        # тот же отказ, что днём, до запуска ревьюера
         monkeypatch.setattr(hw_review, "is_daytime", lambda now=None: False)
-        receipt, reasons = world.run()
-        assert receipt is None and world.calls == []
-        assert any("origin/main" in r for r in reasons)
+        with pytest.raises(hw_review.DayGateRefusal) as caught:
+            world.run()
+        assert world.calls == []
+        assert "origin/main" in str(caught.value)
 
     def test_oversized_diff_refuses_before_the_launch(self, world, monkeypatch):
         monkeypatch.setattr(hw_review, "CLAUDE_DIFF_MAX_BYTES", 10)
