@@ -1493,3 +1493,30 @@ def test_real_registry_has_failed_services_duty():
     assert entry in hw_duties.due(reg, state, today)
     assert entry not in hw_duties.due(reg, state, yesterday + HOUR)
     assert (Path(hw_duties.__file__).parents[2] / entry["command"][1]).is_file()
+
+
+def test_report_duty_returns_its_line_without_an_alert(tmp_path):
+    reg = hw_duties.load_registry(write_registry(tmp_path, [duty(report=True), duty(name="beta")]))
+    reg["duties"][0]["command"] = [sys.executable, "-c", "print('удалено 5,\\nзанята 2')"]
+    reg["duties"][1]["command"] = [sys.executable, "-c", "print('не нужно')"]
+    out = hw_duties.run_due(reg, {}, NOON, state_dir=tmp_path / "sd")
+    assert [entry.get("note") for entry in out["ran"]] == ["удалено 5, занята 2", None]
+    assert hw_duties.check(reg, hw_duties.load_state(tmp_path / "sd"), NOON) == []
+
+
+def test_failed_report_duty_has_no_line(tmp_path):
+    reg = hw_duties.load_registry(write_registry(tmp_path, [duty(report=True)]))
+    out = hw_duties.run_due(reg, {}, NOON, state_dir=tmp_path / "sd",
+                            runner=lambda command, timeout_s: {"rc": 1, "stdout": "удалено 5"})
+    assert out["ran"][0]["ok"] is False and "note" not in out["ran"][0]
+
+
+def test_report_must_be_boolean(tmp_path):
+    with pytest.raises(hw_duties.DutiesError, match="report"):
+        hw_duties.load_registry(write_registry(tmp_path, [duty(report="да")]))
+
+
+def test_real_tmp_clean_duty_reports_its_count():
+    root = Path(__file__).resolve().parents[3]
+    reg = hw_duties.load_registry(root / "config" / "regular-duties.yaml")
+    assert [d["report"] for d in reg["duties"] if d["name"] == "tmp-clean"] == [True]

@@ -883,6 +883,7 @@ def _night_loop(
     elif duties.get("ran"):
         lines.append("- регулярные дела: " + ", ".join(
             f"{entry['name']} ({'успех' if entry['ok'] else 'неуспех'})" for entry in duties["ran"]))
+        lines.extend(f"  - {entry['name']}: {entry['note']}" for entry in duties["ran"] if entry.get("note"))
     models_step = _run_models_step(deadline)
     if models_step is None:
         lines.append("- обзор моделей: шаг не удался; цикл продолжен")

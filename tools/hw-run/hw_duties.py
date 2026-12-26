@@ -81,6 +81,7 @@ MAX_EVERY_S = 365 * SPAN_UNITS["d"]
 OVERDUE_GRACE_S = SPAN_UNITS["d"]     # запас сверх every: один пропущенный ночной цикл не тревожит
 DEFAULT_TIMEOUT_S = 900.0
 FINDING_MAX = 6000                    # знаков находки в тревоге (карточка держит 10000)
+REPORT_NOTE_MAX = 500                 # знаков вывода дела с report: true в ночном отчёте
 FINDING_READ_MAX = 1024 * 1024        # байт stdout, по которым считается ключ находки
 MAX_TIMEOUT_S = 6 * 3600
 SINK_TIMEOUT_S = 60.0
@@ -96,7 +97,7 @@ NIGHT_START_HOUR, NIGHT_END_HOUR = 22, 7
 ALERTS_FILE = "alerts.json"
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 DUTY_KEYS = {"name", "every", "command", "expect", "output", "consumer", "limit", "timeout_s",
-             "prod", "once_per_night", "findings"}
+             "prod", "once_per_night", "findings", "report"}
 EXPECT_KEYS = {"rc", "receipt"}
 SINK_KEYS = {"cmd", "worktree"}
 LIMIT_KEYS = {"path", "max_bytes", "max_files"}
@@ -196,6 +197,9 @@ def _load_duty(raw, index: int) -> dict:
     findings = raw.get("findings", False)
     if not isinstance(findings, bool):
         raise DutiesError(f"{where}: findings — булево")
+    report = raw.get("report", False)
+    if not isinstance(report, bool):
+        raise DutiesError(f"{where}: report — булево")
     limit = raw.get("limit")
     if limit is not None:
         if not isinstance(limit, dict):
@@ -228,6 +232,7 @@ def _load_duty(raw, index: int) -> dict:
         "prod": prod,
         "once_per_night": once_per_night,
         "findings": findings,
+        "report": report,
     }
 
 
@@ -621,7 +626,7 @@ def _execute(duty: dict, runner=None) -> dict:
         # Своя группа процессов: по таймауту гасится всё дерево дела, а не только прямой
         # потомок (внук не переживает таймаут).
         # Файл, а не канал: болтливое дело не встанет на заполненном канале.
-        with tempfile.TemporaryFile() if duty.get("findings") else contextlib.nullcontext() as out:
+        with tempfile.TemporaryFile() if duty.get("findings") or duty.get("report") else contextlib.nullcontext() as out:
             proc = subprocess.Popen(duty["command"], cwd=str(REPO_ROOT), stdin=subprocess.DEVNULL,
                                     stdout=out or subprocess.DEVNULL,
                                     stderr=subprocess.DEVNULL, start_new_session=True)
@@ -723,6 +728,9 @@ def run_due(registry: dict, state: dict, now: float, *, state_dir: Path, runner=
         _save_duty_state(state_dir, duty["name"], record)
         ran.append({"name": duty["name"], "ok": ok, "rc": result.get("rc"),
                     "timeout": bool(result.get("timeout"))})
+        note = _one_line(result.get("stdout") or "") if ok and duty.get("report") else ""
+        if note:
+            ran[-1]["note"] = _cut_finding(note, REPORT_NOTE_MAX)
     skipped = [duty["name"] for duty in registry["duties"] if duty["name"] not in taken]
     return {"ran": ran, "skipped": skipped, "total": len(registry["duties"])}
 
