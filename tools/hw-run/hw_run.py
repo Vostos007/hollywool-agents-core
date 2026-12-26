@@ -2091,6 +2091,7 @@ SERENA_FROM_RE = re.compile(r"git\+https://github\.com/oraios/serena@[0-9a-f]{40
 # then the same chain under `.opencode/`.
 PROJECT_MCP_FILES = (".mcp.json", ".cursor/mcp.json", ".pi/mcp.json", ".gemini/settings.json",
                      "opencode.json", "opencode.jsonc", ".opencode/opencode.json", ".opencode/opencode.jsonc")
+PROJECT_MCP_DIRS = frozenset(rel.split("/")[0] for rel in PROJECT_MCP_FILES if "/" in rel)
 # Files each program itself loads MCP servers from: the field mcp_servers_configured counts only
 # these (a config the program never reads must not promise a server). The pi 1.7.0 loader reads
 # exactly the home one under HOME and the project one in its working folder only (never in the
@@ -2390,16 +2391,45 @@ def _etc_secret(path: Path, root: Path) -> bool:
     return path == root / "environment" or name.endswith(".env") or "secret" in name
 
 
-def _hidden_files(root: Path, object_stores: tuple[Path, ...] = (), skip: tuple[Path, ...] = ()) -> list[Path]:
+def _folder_closed(path: Path) -> bool:
+    """True only when listing or entering the folder is denied to us; any other failure is raised."""
+    if os.access(path, os.R_OK | os.X_OK):
+        return False
+    if stat.S_ISLNK(path.lstat().st_mode):  # not walked anyway
+        return False
+    try:  # access() answers False for every error: ask the folder itself
+        os.scandir(path).close()
+        os.stat(os.path.join(path, "."))
+    except PermissionError:
+        return True
+    return False
+
+
+def _hidden_files(root: Path, object_stores: tuple[Path, ...] = (), skip: tuple[Path, ...] = (),
+                  cover_closed: bool = False, config_dirs: tuple[Path, ...] = ()) -> list[Path]:
     """What the reviewer must not use inside the visible tree: every `.env*` (also `.envrc`,
     `node_modules` included) and every unix socket (a read-only mount still allows connect()).
-    `skip`: folders the review gets empty (REVIEW_HIDDEN): nothing of them is seen, so they are not walked."""
+    `skip`: folders the review gets empty (REVIEW_HIDDEN): nothing of them is seen, so they are not walked.
+    `cover_closed`: a folder we may not list and enter (another user's artifacts) is returned whole and not
+    walked; the caller must put an empty tmpfs over it. Not for the root itself, `config_dirs` (we read
+    them ourselves), nor inside any `.git`; any scan error still refuses the launch."""
     def scan_error(exc: OSError, path: Path | None = None) -> None:
         raise HwRunError(f"review refused (confinement: refused): не удалось проверить {path if path is not None else exc.filename}: {exc.errno}") from exc
 
-    found = []
+    found, closed = [], []
     for here, dirs, files in os.walk(root, onerror=scan_error):
         dirs[:] = [d for d in dirs if Path(here) / d not in skip]  # a hidden folder: no walk, no blanking
+        if cover_closed and ".git" not in Path(here).relative_to(root).parts:
+            for name in [d for d in dirs if d != ".git" and Path(here) / d not in config_dirs]:
+                path = Path(here) / name
+                try:
+                    if not _folder_closed(path):
+                        continue
+                except OSError as exc:
+                    scan_error(exc, path)
+                closed.append(path)
+                dirs.remove(name)
+                print(f"review: папка без доступа скрыта от ревьюера: {path}", file=sys.stderr)
         if Path(here) in object_stores:  # only the known git dirs: packs are big and hold no sockets or .env
             dirs[:] = [d for d in dirs if d != "objects"]
         for name in (*dirs, *files):
@@ -2409,7 +2439,9 @@ def _hidden_files(root: Path, object_stores: tuple[Path, ...] = (), skip: tuple[
                     found.append(path)
             except OSError as exc:
                 scan_error(exc, path)
-    return found
+    if closed:  # a link into a closed folder leads nowhere once it is covered, and we may not stat its target
+        found = [p for p in found if not set(closed) & set(p.resolve().parents)]
+    return [*closed, *found]
 
 
 def _mcp_command_trusted(command: str) -> bool:
@@ -2858,9 +2890,10 @@ def bwrap_prefix(tools: tuple[str, str], exe: str, cwd: Path, job: Path, extra_e
                 args += ["--ro-bind", str(empty), str(inc)]
     exported = [home / rel for rel in home_ro if (home / rel).is_dir()]  # a socket there would stay reachable
     system = [Path(x) for x in SYSTEM_RO if Path(x).is_dir() and not Path(x).is_symlink()]  # /etc, /opt: sockets too
+    config_dirs = tuple(folder / rel for folder in folders for rel in PROJECT_MCP_DIRS)
     with stage("hidden_walk"):
         hidden = [*(p for folder in system for p in (*_sockets(folder), *_system_secrets(folder))),
-                  *(p for folder in exported for p in _hidden_files(folder)), *_hidden_files(top, (top / ".git",)), *(_hidden_files(common, (common,)) if common is not None else [])]
+                  *(p for folder in exported for p in _hidden_files(folder)), *_hidden_files(top, (top / ".git",), cover_closed=True, config_dirs=config_dirs), *(_hidden_files(common, (common,)) if common is not None else [])]
     for path in dict.fromkeys(p.resolve() for p in hidden):  # bwrap cannot mount on a symlink
         if path.is_dir():
             args += ["--tmpfs", str(path)]
