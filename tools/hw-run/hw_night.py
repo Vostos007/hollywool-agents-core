@@ -28,13 +28,18 @@ iterations.jsonl каталога состояния) → свежий worktree 
 в остывание как пропуск → бриф с
 одной гипотезой (публикация запрещена: коммит, push, PR — только драйвер) → исполнитель
 (для учений — --worker-cmd) → драйвер сверяет, что исполнитель сам не публиковал ветку
-(ls-remote; локальные коммиты поверх базы считаются и идут дальше) → проверка, не на
+(ls-remote; локальные коммиты поверх базы считаются и складываются драйвером в один коммит) → проверка, не на
 веру: правка только внутри tools/hw-run/ (сверка с базовым SHA), тесты на ветке
 зелёные, а на чистой базе (отдельный worktree на базовом SHA, туда переносятся
 тестовые файлы исполнителя) — красные (red→green); посторонние падения базы —
 отказ. При откате вывод pytest (прогоны с --tb=short) пишется в файлы дня
 pytest-<n>-base.log / pytest-<n>-branch.log, путь — в REPORT.md и iterations.jsonl.
-Перед каждым шагом (каждый pytest, коммит, push, PR) свой гейт времени.
+Перед коммитом драйвер обновляет суммы манифеста: у записей kind: own с изменившимися
+путями sha256 пересчитывается по содержимому индекса (тексты манифестов берутся из
+базы), после коммита и до push готовый коммит сверяется по точным данным Git: это
+ровно один коммит поверх базы, в нём только проверенные пути (точные имена, без
+strip и снятия кавычек) и манифесты с ожидаемыми текстами и неизменным режимом. Перед каждым шагом (каждый pytest, коммит,
+push, PR) свой гейт времени.
 Не прошло — `git worktree remove --force` и запись в iterations.jsonl.
 Прошло и не --dry-run — push ветки night/... и `gh pr create` (слияние и установку
 выпусков делает координатор днём; никогда не push в main и не merge). Остывание
@@ -50,6 +55,7 @@ from __future__ import annotations
 
 import ast
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -249,10 +255,13 @@ def _run(argv, cwd=None, timeout=None) -> tuple[int, str, str]:
             cwd=str(cwd) if cwd else None,
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            text=True,
+            text=argv[0] != "git",
             timeout=timeout,
             check=False,
         )
+        if argv[0] == "git":
+            return (proc.returncode, proc.stdout.decode("utf-8", "surrogateescape"),
+                    proc.stderr.decode("utf-8", "surrogateescape"))
         return proc.returncode, proc.stdout, proc.stderr
     except subprocess.TimeoutExpired:
         return 124, "", "timeout"
@@ -734,20 +743,235 @@ def _changed_files(worktree: str, base: str) -> list[str]:
     """Все файлы, изменённые с базового SHA: закоммиченные, в индексе,
     незакоммиченные и новые. Porcelain один не видит коммитов исполнителя,
     поэтому проверка области идёт от записанного при создании worktree SHA.
-    Пустой список — git не ответил."""
-    rc, out, _err = _run(["git", "-C", worktree, "diff", "--name-only", base], timeout=60)
+    --no-renames: при переименовании видны оба пути, иначе старый путь скрыт
+    детектором переименований. Точные имена: -z (git не экранирует имена), без
+    strip — «имя » с пробелом в конце не превращается в «имя». Пустой список —
+    git не ответил (любая из двух команд)."""
+    rc, out, _err = _run(["git", "-C", worktree, "diff", "--no-renames", "--name-only", "-z", base], timeout=60)
     if rc != 0:
         return []
-    files = {line.strip() for line in out.splitlines() if line.strip()}
-    rc, out, _err = _run(["git", "-C", worktree, "status", "--porcelain", "-uall"], timeout=60)
-    if rc == 0:
-        for line in out.splitlines():
-            text = line[3:].strip()
-            if " -> " in text:  # переименование: обе стороны должны быть в области
-                files.update(part.strip('"').rstrip("/") for part in text.split(" -> "))
-            else:
-                files.add(text.strip('"').rstrip("/"))
-    return sorted({f for f in files if f})
+    files = {name for name in out.split("\0") if name}
+    rc, out, _err = _run(["git", "-C", worktree, "status", "--porcelain", "-z", "-uall",
+                          "--no-renames"], timeout=60)
+    if rc != 0:
+        return []
+    for entry in out.split("\0"):
+        if entry:
+            files.add(entry[3:])  # точное имя: -z без кавычек, без strip; один путь на запись
+    return sorted(f for f in files if f)
+
+
+class _BudgetSpent(Exception):
+    """Общий срок git-команд шага исчерпан: следующая команда не запускается."""
+
+
+def _unquote(value: str) -> str:
+    """Значение поля манифеста: без кавычек либо «...»/'...' целиком (как в manifest_io)."""
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'" and value[0] not in value[1:-1]:
+        return value[1:-1]
+    return value
+
+
+def _manifest_entries(lines: list[str]) -> list[list[int]]:
+    """Номера строк каждой записи: «- name:» с любым отступом начинает запись, строка
+    без отступа закрывает её; пустые строки и комментарии запись не закрывают. Те же
+    правила, что в install/manifest_io.py, — в установленном релизе его нет, поэтому
+    нужный разбор повторён маленькой функцией."""
+    entries: list[list[int]] = []
+    current: list[int] | None = None
+    indent = -1
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        level = len(line) - len(line.lstrip())
+        if s.startswith("- name:"):
+            current = [i]
+            entries.append(current)
+            indent = level
+        elif level > indent:
+            if current is not None:
+                current.append(i)
+        else:  # строка без отступа закрывает запись
+            current = None
+    return entries
+
+
+def _manifest_field(line: str) -> tuple[str, str]:
+    key, sep, value = line.strip().partition(":")
+    return (key.strip(), _unquote(value)) if sep else ("", "")
+
+
+def _display_path(path: str) -> str:
+    """Безопасное отображение имени; сравнение всегда использует исходную строку."""
+    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii") for c in path)
+
+
+def _entry_kind_path(lines: list[str], entry: list[int]) -> tuple[str, str]:
+    """(kind, path) записи по её строкам; кавычки значений снимаются."""
+    kind = path = ""
+    for i in entry[1:]:
+        key, value = _manifest_field(lines[i])
+        if key == "kind" and not kind:
+            kind = value
+        elif key == "path" and not path:
+            path = value
+    return kind, path
+
+
+def _update_own_shas(text: str, hashes: dict[str, str]) -> str:
+    """Новый текст манифеста: заменён только sha256 в записях kind: own с path из
+    hashes. Vendor-записи, порядок, комментарии и состав списка не меняются."""
+    lines = text.splitlines(keepends=True)
+    for entry in _manifest_entries(lines):
+        kind, path = _entry_kind_path(lines, entry)
+        sha = hashes.get(path) if kind == "own" else None
+        if not sha:
+            continue
+        for i in entry[1:]:
+            line = lines[i]
+            body = line.rstrip("\r\n")
+            key, value = _manifest_field(body)
+            if key == "sha256" and value:
+                prefix, _, old_value = body.partition(":")
+                whitespace = old_value[:len(old_value) - len(old_value.lstrip())]
+                lines[i] = prefix + ":" + whitespace + sha + line[len(body):]
+                break
+    return "".join(lines)
+
+
+def _own_paths(text: str) -> set[str]:
+    """path записей kind: own — тем же разбором, что _update_own_shas."""
+    lines = text.splitlines(keepends=True)
+    return {
+        path for entry in _manifest_entries(lines)
+        for kind, path in [_entry_kind_path(lines, entry)]
+        if kind == "own" and path
+    }
+
+
+def _index_shas(worktree: Path, needed: set[str], git) -> tuple[dict[str, str], str | None]:
+    """sha256 содержимого ИНДЕКСА для нужных путей; git — общий бюджетный запуск шага.
+    Байты берутся из блоба индекса через git cat-file. Удалённый из индекса файл
+    и симлинк — мимо: запись манифеста не трогается."""
+    hashes: dict[str, str] = {}
+    for rel in sorted(needed):
+        # --literal-pathspecs: имя может содержать * или [, путь — не шаблон; режим и
+        # блоб — первые два поля строки, имя (хоть с пробелом в конце) на них не влияет
+        rc, out, _err = git("--literal-pathspecs", "ls-files", "-s", "-z", "--", rel)
+        if rc != 0:
+            return {}, f"индекс не прочитан: {_display_path(rel)}"
+        record = out.split("\0", 1)[0]
+        fields = record.partition("\t")[0].split()
+        if len(fields) < 3:
+            continue  # удалён из индекса — запись не трогаем
+        if fields[0] == "120000":
+            continue  # симлинк — запись не трогаем
+        rc, blob, _err = git("cat-file", "blob", fields[1])
+        if rc != 0:
+            return {}, f"блоб индекса не прочитан: {_display_path(rel)}"
+        hashes[rel] = hashlib.sha256(blob.encode("utf-8", "surrogateescape")).hexdigest()
+    return hashes, None
+
+
+def _stage_manifest_shas(worktree: Path, base: str, files: list[str], time_left,
+                         checked: dict[str, str], updated: set[str]) -> str | None:
+    """Суммы манифеста по своим файлам. Тексты манифестов берём из БАЗЫ (объекты Git,
+    не рабочую папку; _run сохраняет байты и окончания строк);
+    в записях kind: own с path из files заменяем только sha256 — на сумму содержимого
+    ИЗ ИНДЕКСА. Изменённый манифест пишется в worktree и закладывается, не меняющийся
+    относительно базы — в индекс не попадает. checked наполняется текстами всех
+    рассмотренных манифестов для сверки готового коммита. None — обновлять нечего
+    или всё обновлено."""
+
+    def git(*argv):
+        """git в общем бюджете шага; срок исчерпан — команда не запускается."""
+        if not time_left():
+            raise _BudgetSpent()
+        return _run(["git", "-C", str(worktree), *argv], timeout=time_left())
+
+    try:
+        texts: dict[str, str] = {}
+        for name in ("manifest.yaml", "manifest.private.yaml"):
+            rc, out, _err = git("ls-tree", base, "--", name)
+            if rc != 0:
+                return f"git не ответил: ls-tree {name}"
+            if not out.strip():
+                continue  # манифеста в базе нет — обновлять нечего
+            rc, out, _err = git("show", f"{base}:{name}")
+            if rc != 0:
+                return f"манифест базы не прочитан: {name}"
+            texts[name] = out
+        if not texts:
+            return None
+        needed: set[str] = set()
+        for text in texts.values():
+            needed |= _own_paths(text)
+        hashes, why = _index_shas(worktree, needed & set(files), git)
+        if why:
+            return why
+        for name, text in texts.items():
+            new_text = _update_own_shas(text, hashes)
+            checked[name] = new_text
+            if new_text == text:
+                continue  # не менялся относительно базы — в индекс не добавляем
+            try:
+                (worktree / name).write_bytes(new_text.encode("utf-8", "surrogateescape"))
+            except OSError:
+                return f"манифест не записан: {name}"
+            rc, _out, _err = git("add", "--", name)
+            if rc != 0:
+                return f"манифест не заложен: {name}"
+            updated.add(name)
+        return None
+    except _BudgetSpent:
+        return "не успел до дедлайна: суммы манифеста"
+
+
+def _verify_commit(worktree: Path, base: str, files: list[str], checked: dict[str, str],
+                   updated: set[str], time_left) -> str | None:
+    """Готовый коммит — ровно один поверх базы (родитель HEAD — base) и содержит
+    только проверенное: точные пути из files и манифесты, обновлённые при подготовке,
+    у манифестов режим до и после одинаков; текст каждого рассмотренного манифеста
+    в HEAD равен рассчитанному (или тексту базы, если не менялся). Разбор diff-tree
+    по NUL, без strip и снятия кавычек: имя с пробелом в конце остаётся собой.
+    Иначе — отказ без push."""
+
+    def git(*argv):
+        if not time_left():
+            raise _BudgetSpent()
+        return _run(["git", "-C", str(worktree), *argv], timeout=time_left())
+
+    try:
+        rc, out, _err = git("rev-list", "--parents", "-n", "1", "HEAD")
+        heads = out.split()
+        if rc != 0 or len(heads) != 2 or heads[1] != base:
+            return "готовый коммит не единственный поверх базы"
+        rc, out, _err = git("diff-tree", "-r", "-z", "--raw", "--no-renames", base, "HEAD")
+        if rc != 0:
+            return "не удалось сверить коммит с базой"
+        fields = out.split("\0")
+        allowed = set(files) | updated
+        for i in range(0, len(fields) - 1, 2):
+            meta, path = fields[i], fields[i + 1]
+            if not meta:
+                break
+            cols = meta[1:].split(" ")  # :стар_режим нов_режим стар_блоб нов_блоб статус
+            if len(cols) != 5 or not path:
+                return "не удалось разобрать diff-tree"
+            if path in checked and cols[0] != cols[1]:
+                return (f"коммит ночи содержит непроверенное: {_display_path(path)} "
+                        f"(режим {cols[0]} → {cols[1]})")
+            if path not in allowed:
+                return "коммит ночи содержит непроверенное: " + _display_path(path)
+        for name, text in sorted(checked.items()):
+            rc, out, _err = git("show", f"HEAD:{name}")
+            if rc != 0 or out != text:
+                return f"коммит ночи содержит непроверенное: {name}"
+        return None
+    except _BudgetSpent:
+        return "не успел до дедлайна: проверка коммита"
 
 
 def _on_branch(worktree: Path, branch: str) -> bool:
@@ -1022,38 +1246,61 @@ def _night_loop(
             iteration["worker_commits"] = worker_commits
         if not remote_ok:
             iteration["remote_check"] = "не удалось"
+        checked: dict[str, str] = {}   # рассмотренные манифесты: имя → рассчитанный текст
+        updated: set[str] = set()      # манифесты, записанные и заложенные в этой итерации
         push_note = ""
         if reason is None:
             if not _on_branch(worktree, branch):
                 reason = "неверная ветка перед add"
-            elif (timeout := _step_timeout(deadline, COMMIT_ESTIMATE_S)) is None:
-                reason = "не успел до дедлайна: add"
-            elif _run(["git", "-C", worktree, "add", "-A", "tools/hw-run"], timeout=timeout)[0] != 0:
-                reason = "git add не выполнен"
-            elif not _on_branch(worktree, branch):
-                reason = "неверная ветка перед коммитом"
-            elif (timeout := _step_timeout(deadline, COMMIT_ESTIMATE_S)) is None:
-                reason = "не успел до дедлайна: коммит"
             else:
-                rc_index, _o, _e = _run(
-                    ["git", "-C", worktree, "diff", "--cached", "--quiet"], timeout=timeout
-                )
-                if rc_index == 0 and not worker_commits:
-                    # код 0 — staged пусто, коммитить нечего, коммитов исполнителя нет:
-                    # прежний откат
-                    reason = "коммит не создан"
-                elif rc_index != 0:
-                    rc_commit, _o, _e = _run(
-                        ["git", "-C", worktree,
-                         "-c", "user.email=hw-run-night@local", "-c", "user.name=hw-run-night",
-                         "commit", "-m", f"night: {candidate['sig']} {candidate.get('reason')}"],
-                        cwd=worktree, timeout=timeout,
+                budget_start = _now()
+                # общий срок на все git-команды шага (add, суммы манифеста, коммит,
+                # проверка готового коммита): бюджет выдаётся один, не каждой заново
+                budget = _step_timeout(deadline, COMMIT_ESTIMATE_S)
+
+                def time_left(budget: int | None = budget,
+                              start: float = budget_start) -> int:  # связываем значения итерации
+                    return max(0, int((budget or 0) - (_now() - start)))
+
+                if budget is None:
+                    reason = "не успел до дедлайна: add"
+                elif _run(["git", "-C", worktree, "reset", "--soft", base],
+                          timeout=time_left())[0] != 0:
+                    # ночь публикует ровно один свой коммит поверх базы: коммиты исполнителя
+                    # складываются в него; ветка возвращается на базу, рабочие файлы и индекс
+                    # не меняются
+                    reason = "git reset не выполнен"
+                elif _run(["git", "-C", worktree, "add", "-A", "tools/hw-run"],
+                          timeout=time_left())[0] != 0:
+                    reason = "git add не выполнен"
+                elif not _on_branch(worktree, branch):
+                    reason = "неверная ветка перед коммитом"
+                elif not time_left():
+                    reason = "не успел до дедлайна: коммит"
+                else:
+                    reason = _stage_manifest_shas(worktree, base, files, time_left, checked, updated)
+                if reason is None and not time_left():
+                    reason = "не успел до дедлайна: коммит"
+                if reason is None:
+                    # после reset --soft базы пустой индекс всегда означает «коммит не создан»,
+                    # коммитил исполнитель или нет: ночь публикует ровно один свой коммит
+                    rc_index, _o, _e = _run(
+                        ["git", "-C", worktree, "diff", "--cached", "--quiet"], timeout=time_left()
                     )
-                    if rc_commit != 0:
+                    if rc_index == 0:
                         reason = "коммит не создан"
-                # rc_index == 0 и worker_commits > 0: нечего коммитить — всё закоммитил
-                # сам исполнитель; его коммиты уже прошли red→green и проверку области,
-                # свой пустой commit не нужен, итерация принимается
+                    else:
+                        rc_commit, _o, _e = _run(
+                            ["git", "-C", worktree,
+                             "-c", "user.email=hw-run-night@local", "-c", "user.name=hw-run-night",
+                             "commit", "-m", f"night: {candidate['sig']} {candidate.get('reason')}"],
+                            cwd=worktree, timeout=time_left(),
+                        )
+                        if rc_commit != 0:
+                            reason = "коммит не создан"
+                if reason is None:
+                    # после коммита и до push: готовый коммит содержит только проверенное
+                    reason = _verify_commit(worktree, base, files, checked, updated, time_left)
         if reason is None:
             pr_created = False
             if not dry_run:

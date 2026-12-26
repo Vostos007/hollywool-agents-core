@@ -8,6 +8,7 @@ push и gh подменяются. Все имена и значения вым�
 import argparse
 import errno
 import fcntl
+import hashlib
 import json
 import re
 import os
@@ -83,6 +84,7 @@ def make_executor(monkeypatch, repo, *, pytest_rc=None, worker=None, clock=None,
     перенесены; green — прогон на ветке. push — исход подменного push (по умолчанию
     успех), gh — исход подменного gh. pytest_advance — сдвиг часов на каждый
     прогон pytest; recorded — сюда пишутся прогоны {argv, cwd, timeout}."""
+    real_run = hw_night._run
     pytest_rc = pytest_rc or {"red": 1, "green": 0}
     gh = gh or (0, "https://gh.invalid/pr/1", "")
     push = push or (0, "", "")
@@ -101,6 +103,8 @@ def make_executor(monkeypatch, repo, *, pytest_rc=None, worker=None, clock=None,
             return gh
         if len(argv) > 2 and argv[1:3] == ["-m", "pytest"]:
             if "--collect-only" in argv:
+                if "collect" in pytest_rc:  # явный исход сбора (например, очередь: 75)
+                    return pytest_rc["collect"], "", ""
                 root = Path(cwd)
                 nodes = []
                 for path in (root / "tools/hw-run/tests").rglob("test_*.py"):
@@ -138,13 +142,18 @@ def make_executor(monkeypatch, repo, *, pytest_rc=None, worker=None, clock=None,
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(text, encoding="utf-8")
             committed = spec.get("files_commit") or {}
+            removed = spec.get("files_rm") or []  # переименование: старые пути долой
+            for rel in removed:
+                target = Path(cwd) / rel
+                if target.exists():
+                    target.unlink()
             for rel, text in committed.items():
                 target = Path(cwd) / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(text, encoding="utf-8")
-            if committed:
-                subprocess.run(["git", "add", *committed.keys()], cwd=str(cwd), check=True,
-                               capture_output=True)
+            if committed or removed:
+                subprocess.run(["git", "add", "-A", "--", *committed.keys(), *removed],
+                               cwd=str(cwd), check=True, capture_output=True)
                 subprocess.run(
                     ["git", "-c", "user.email=w@x.invalid", "-c", "user.name=w",
                      "commit", "-m", "worker"],
@@ -153,9 +162,7 @@ def make_executor(monkeypatch, repo, *, pytest_rc=None, worker=None, clock=None,
             if clock is not None and spec.get("advance"):
                 clock["t"] += spec["advance"]
             return spec.get("rc", 0), "", ""
-        proc = subprocess.run(argv, cwd=str(cwd) if cwd else None, stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=timeout)
-        return proc.returncode, proc.stdout, proc.stderr
+        return real_run(argv, cwd=cwd, timeout=timeout)
 
     monkeypatch.setattr(hw_night, "_run", fake_run)
     return calls
@@ -1380,11 +1387,10 @@ def test_worker_local_commits_are_counted_and_run_continues(workroot, repo, monk
     assert record["remote_check"] == "не удалось"
 
 
-def test_worker_committing_everything_itself_is_accepted_without_driver_commit(workroot, repo, monkeypatch):
-    """Codex: исполнитель закоммитил всё сам — после `git add` коммитить нечего,
-    безусловный `git commit` получает ненулевой код и откатывает прошедшую
-    red→green попытку. Драйвер тогда свой коммит не запускает: коммиты исполнителя
-    уже проверены red→green и областью."""
+def test_worker_committing_everything_itself_is_squashed_into_one_driver_commit(workroot, repo, monkeypatch):
+    """Правило одного коммита: исполнитель закоммитил всё сам — ночь всё равно
+    складывает его коммиты в ровно один свой коммит поверх базы (reset --soft
+    базы делает индекс непустым), а не оставляет его коммит в истории."""
     night_setup(monkeypatch, repo)
     fake_clock(monkeypatch)
     calls = make_executor(
@@ -1396,10 +1402,15 @@ def test_worker_committing_everything_itself_is_accepted_without_driver_commit(w
     add_problem_events("trouble one")
     out = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=True, repo=str(repo))
     assert out["accepted"] == 1 and out["reverted"] == 0
-    assert not any("commit" in argv for argv in calls)  # свой commit драйвер не запускал
+    assert any("commit" in argv for argv in calls)  # свой коммит драйвер создаёт всегда
     record = read_iterations()[-1]
     assert record["accepted"] is False and record["worker_commits"] == 1  # dry-run: PR нет, остывания нет
-    assert worktrees(workroot)  # dry-run: принятая правка остаётся
+    base = subprocess.run(["git", "-C", str(repo), "rev-parse", "origin/main"],
+                          capture_output=True, text=True).stdout.strip()
+    wt = worktrees(workroot)[0]  # dry-run: принятая правка остаётся
+    count = subprocess.run(["git", "-C", str(wt), "rev-list", "--count", f"{base}..HEAD"],
+                           capture_output=True, text=True).stdout.strip()
+    assert count == "1"
 
 
 def test_unrelated_failure_in_changed_test_file_refused(workroot, repo, monkeypatch):
@@ -1862,7 +1873,8 @@ def test_run_passes_whitelisted_env_except_github_calls(monkeypatch):
 
     def fake_run(argv, **kw):
         seen.append((argv[0], argv[1:3], kw.get("env")))
-        return subprocess.CompletedProcess(argv, 0, "", "")
+        empty = "" if kw.get("text") else b""
+        return subprocess.CompletedProcess(argv, 0, empty, empty)
 
     monkeypatch.setattr(hw_night.subprocess, "run", fake_run)
     hw_night._run(["python3", "-m", "pytest"])
@@ -1967,7 +1979,8 @@ def test_failed_push_names_the_check_and_keeps_a_log(workroot, repo, monkeypatch
     assert hw_night._push_failure(124, "") == "не уложился во время"
 
 
-@pytest.mark.parametrize("rcs", [{"basepre": 75}, {"red": 75, "green": 0}, {"red": 1, "green": 75}])
+@pytest.mark.parametrize("rcs", [{"basepre": 75}, {"red": 75, "green": 0}, {"red": 1, "green": 75},
+                                 {"red": 1, "green": 0, "collect": hw_night.CAPACITY_RC}])
 def test_full_queue_is_reported_as_queue_at_every_step(workroot, repo, monkeypatch, rcs):
     fake_clock(monkeypatch)
     make_executor(monkeypatch, repo, pytest_rc=rcs, worker=GOOD_FIX)
@@ -1995,3 +2008,531 @@ def test_duty_line_is_in_the_report_once_named(workroot, repo, monkeypatch):
         {"name": "tmp-clean", "ok": True, "note": "tmp-clean: удалено 5"}, {"name": "other", "ok": True}]})
     out = hw_night.run_night(deadline_in="6h", worker_cmd="w", dry_run=False, repo=str(repo))
     assert "\n  - tmp-clean: удалено 5\n" in Path(out["report"]).read_text(encoding="utf-8")
+
+
+# --- суммы манифеста в готовом коммите -----------------------------------------------------------
+
+
+def _sha_of(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _manifest_repo(repo: Path) -> None:
+    """Манифесты с верными суммами и настоящие копии гейта с его парсером: гейт берёт
+    manifest_io рядом с собой (в установленном релизе каталога install/ нет)."""
+    own = repo / "tools/hw-run/skills/ecc-mode/SKILL.md"
+    own.parent.mkdir(parents=True, exist_ok=True)
+    own.write_text("# ecc\n", encoding="utf-8")
+    vendor = repo / "tools/hw-run/skills/ub-mode/SKILL.md"
+    vendor.parent.mkdir(parents=True, exist_ok=True)
+    vendor.write_text("# ub vendor\n", encoding="utf-8")
+    guard = repo / "tools/hw-run/skills/bare-guardrails.md"
+    guard.write_text("# guardrails\n", encoding="utf-8")
+    events = repo / "tools/hw-run/hw_events.py"
+    (repo / "manifest.yaml").write_text(
+        "skills:\n"
+        "  # комментарий между записями сохраняется\n"
+        "  - name: ub-mode\n"
+        "    path: tools/hw-run/skills/ub-mode/SKILL.md\n"
+        "    kind: vendor\n"
+        f'    sha256: "{_sha_of(vendor)}"\n'
+        "\n"
+        "  - name: ecc-mode\n"
+        "    path: tools/hw-run/skills/ecc-mode/SKILL.md\n"
+        "    kind: own\n"
+        "    # сумма пересчитывается ночным циклом\n"
+        f'    sha256: "{_sha_of(own)}"\n'
+        "\n"
+        "  - name: journal\n"
+        "    path: tools/hw-run/hw_events.py\n"
+        "    kind: own\n"
+        f'    sha256: "{_sha_of(events)}"\n',
+        encoding="utf-8",
+    )
+    (repo / "manifest.private.yaml").write_text(
+        "orchestration:\n"
+        " - name: guardrails\n"
+        "   path: tools/hw-run/skills/bare-guardrails.md\n"
+        "   kind: own\n"
+        f'   sha256: "{_sha_of(guard)}"\n',
+        encoding="utf-8",
+    )
+    root = Path(hw_night.__file__).resolve().parents[2]
+    for src, dst in ((root / ".github/checks/manifest_sha.py", ".github/checks/manifest_sha.py"),
+                     (root / "install/manifest_io.py", "install/manifest_io.py")):
+        (repo / dst).parent.mkdir(parents=True, exist_ok=True)
+        (repo / dst).write_bytes(src.read_bytes())
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "manifests"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "branch", "-f", "origin/main", "HEAD"],
+                   check=True, capture_output=True)
+
+
+def _gate_rc(worktree: Path) -> tuple[int, str]:
+    """Настоящий manifest_sha.py на готовой ветке: (код, вывод)."""
+    proc = subprocess.run([sys.executable, ".github/checks/manifest_sha.py"], cwd=str(worktree),
+                          capture_output=True, text=True)
+    return proc.returncode, proc.stdout + proc.stderr
+
+
+def test_night_updates_manifest_shas_and_gate_passes_on_published_branch(workroot, repo, monkeypatch):
+    """Сквозной: ночь меняет файл из манифеста → суммы манифеста обновлены по содержимому
+    индекса, настоящий manifest_sha.py на опубликованной ветке даёт код 0 (на коде до
+    правки суммы оставались старыми и гейт давал 1); испорченная сумма на той же ветке
+    даёт код 1 — защита работает."""
+    night_setup(monkeypatch, repo)
+    fake_clock(monkeypatch)
+    _manifest_repo(repo)
+    make_executor(monkeypatch, repo, worker={"good-edit": {"files": {
+        "tools/hw-run/tests/test_nightfix.py": "def test_new():\n    assert True\n",
+        "tools/hw-run/skills/ecc-mode/SKILL.md": "# ecc изменён\n",
+    }}})
+    add_problem_events("trouble one")
+    out = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
+    assert out["accepted"] == 1, read_iterations()[-1]
+    wt = worktrees(workroot)[0]
+    rc, text = _gate_rc(wt)
+    assert rc == 0, text
+    # та же ветка, сумма испорчена: гейт её ловит
+    (wt / "tools/hw-run/skills/ecc-mode/SKILL.md").write_text("# ecc изменён +1\n", encoding="utf-8")
+    assert _gate_rc(wt)[0] == 1
+
+
+def test_manifest_sha_update_touches_only_own_entries():
+    """Vendor-запись в другом разделе (отступ в один пробел, тот же path) не меняется;
+    кавычки вокруг path/kind/sha256 допустимы; комментарии, порядок и состав списка
+    сохранены."""
+    text = (
+        "skills:\n"
+        "  # чей-то комментарий\n"
+        "  - name: own-one\n"
+        '    path: "tools/hw-run/own.md"\n'
+        "    kind: 'own'\n"
+        '    sha256: "old"\n'
+        "other:\n"
+        " - name: vendor-mirror\n"
+        "   path: tools/hw-run/own.md\n"
+        "   kind: vendor\n"
+        '   sha256: "vendorsha"\n'
+    )
+    new = hw_night._update_own_shas(text, {"tools/hw-run/own.md": "a" * 64})
+    assert "old" not in new
+    assert "sha256: " + "a" * 64 in new  # own обновлена
+    assert 'sha256: "vendorsha"' in new  # vendor с тем же path не тронут
+    assert "# чей-то комментарий" in new  # комментарий сохранён
+    assert new.index("- name: own-one") < new.index("- name: vendor-mirror")  # порядок
+
+
+def _plant_extra(wt: Path, planted: str) -> None:
+    """Лишнее, подложенное в готовый worktree во время зелёного прогона — после
+    проверки области, до коммита драйвера."""
+    if planted == "manifest-disk":
+        m = wt / "manifest.yaml"
+        m.write_text(m.read_text(encoding="utf-8") + "junk\n", encoding="utf-8")
+    elif planted == "manifest-index":
+        m = wt / "manifest.private.yaml"
+        m.write_text(m.read_text(encoding="utf-8") + "junk\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(wt), "add", "manifest.private.yaml"],
+                       check=True, capture_output=True)
+    elif planted == "foreign-commit":
+        (wt / "README.md").write_text("чужое\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(wt), "add", "README.md"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(wt), "-c", "user.email=f@f.invalid", "-c", "user.name=f",
+                        "commit", "-m", "чужой"], check=True, capture_output=True)
+    else:  # readme
+        (wt / "README.md").write_text("подложенное\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize("planted", ["manifest-disk", "manifest-index", "foreign-commit", "readme"])
+def test_extras_planted_during_green_run_are_never_published(workroot, repo, monkeypatch, planted):
+    """Зелёный прогон подложил лишнее: дописан манифест на диске, правка манифеста
+    только в индексе, чужой коммит, правка README. Ни в одном случае лишнее не
+    опубликовано: его нет в коммите или push не было."""
+    night_setup(monkeypatch, repo)
+    fake_clock(monkeypatch)
+    _manifest_repo(repo)
+    calls = make_executor(monkeypatch, repo, worker={"good-edit": {"files": {
+        "tools/hw-run/tests/test_nightfix.py": "def test_new():\n    assert True\n",
+        "tools/hw-run/hw_events.py": "# журнал исправлен\n",
+    }}})
+    original = hw_night._run
+    branch_pytests = {"n": 0}
+
+    def plant_at_green(argv, cwd=None, timeout=None):
+        argv = [str(a) for a in argv]
+        if (argv[1:3] == ["-m", "pytest"] and cwd
+                and Path(cwd).name.startswith("hollywool-agents-night-")
+                and not Path(cwd).name.endswith("-base")):
+            branch_pytests["n"] += 1
+            if branch_pytests["n"] == 2:  # первый на ветке — basepre, второй — зелёный
+                _plant_extra(Path(cwd), planted)
+        return original(argv, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(hw_night, "_run", plant_at_green)
+    add_problem_events("trouble one")
+    out = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
+    pushed = [argv for argv in calls if "push" in argv]
+    if planted in ("manifest-index", "foreign-commit"):
+        assert out["accepted"] == 0 and not pushed
+        assert "непроверенное" in read_iterations()[-1]["reason"]
+        return
+    assert out["accepted"] == 1 and len(pushed) == 1
+    wt = worktrees(workroot)[0]
+    changed = subprocess.run(["git", "-C", str(wt), "diff", "--no-renames", "--name-only",
+                              "origin/main", "HEAD"], capture_output=True, text=True).stdout.split()
+    assert sorted(changed) == ["manifest.yaml", "tools/hw-run/hw_events.py",
+                               "tools/hw-run/tests/test_nightfix.py"]
+    if planted == "manifest-disk":
+        assert "junk" not in (wt / "manifest.yaml").read_text(encoding="utf-8")
+    rc, text = _gate_rc(wt)
+    assert rc == 0, text
+
+
+def test_intermediate_worker_commit_never_reaches_published_history(workroot, repo, monkeypatch):
+    """Правило одного коммита: коммит исполнителя с правкой README, отменённый его
+    вторым коммитом, не остаётся в истории опубликованной ветки — ночь складывает
+    коммиты исполнителя в ровно один свой коммит поверх базы (reset --soft)."""
+    night_setup(monkeypatch, repo)
+    fake_clock(monkeypatch)
+    calls = make_executor(
+        monkeypatch, repo,
+        worker={"good-edit": {"files_commit": {"README.md": "readme испорчен исполнителем"}}},
+    )
+    original = hw_night._run
+
+    def revert_and_fix(argv, cwd=None, timeout=None):
+        result = original(argv, cwd=cwd, timeout=timeout)
+        if argv[0] == "good-edit":  # второй коммит: README возвращён, разрешённая правка внутри
+            wt = Path(cwd)
+            (wt / "tools/hw-run/tests").mkdir(parents=True, exist_ok=True)
+            (wt / "README.md").write_text("readme", encoding="utf-8")
+            (wt / "tools/hw-run/tests/test_nightfix.py").write_text(
+                "def test_new():\n    assert True\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=str(wt), check=True, capture_output=True)
+            subprocess.run(["git", "-c", "user.email=w@x.invalid", "-c", "user.name=w",
+                            "commit", "-m", "revert and fix"], cwd=str(wt),
+                           check=True, capture_output=True)
+        return result
+
+    monkeypatch.setattr(hw_night, "_run", revert_and_fix)
+    add_problem_events("trouble one")
+    out = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
+    assert out["accepted"] == 1, read_iterations()[-1]
+    assert any("push" in argv for argv in calls)
+    wt = worktrees(workroot)[0]
+    base = subprocess.run(["git", "-C", str(repo), "rev-parse", "origin/main"],
+                          capture_output=True, text=True).stdout.strip()
+    count = subprocess.run(["git", "-C", str(wt), "rev-list", "--count", f"{base}..HEAD"],
+                           capture_output=True, text=True).stdout.strip()
+    assert count == "1"  # ровно один коммит поверх базы
+    changed = subprocess.run(["git", "-C", str(wt), "diff", "--no-renames", "--name-only",
+                              base, "HEAD"], capture_output=True, text=True).stdout.split()
+    assert changed == ["tools/hw-run/tests/test_nightfix.py"]  # README в истории ветки не встречается
+
+
+def test_trailing_space_file_created_during_green_run_is_never_published(workroot, repo, monkeypatch):
+    """Зелёный прогон создал рядом с проверенным файлом «tools/hw-run/имя » с пробелом
+    в конце: точное имя не входит в проверенные, а strip() и экранирование git его
+    не спасают — коммит отвергнут («непроверенное»), push нет."""
+    night_setup(monkeypatch, repo)
+    fake_clock(monkeypatch)
+    calls = make_executor(monkeypatch, repo, worker={"good-edit": {"files": {
+        "tools/hw-run/tests/test_nightfix.py": "def test_new():\n    assert True\n",
+    }}})
+    original = hw_night._run
+    branch_pytests = {"n": 0}
+
+    def plant_at_green(argv, cwd=None, timeout=None):
+        argv = [str(a) for a in argv]
+        if (argv[1:3] == ["-m", "pytest"] and cwd
+                and Path(cwd).name.startswith("hollywool-agents-night-")
+                and not Path(cwd).name.endswith("-base")):
+            branch_pytests["n"] += 1
+            if branch_pytests["n"] == 2:  # первый на ветке — basepre, второй — зелёный
+                (Path(cwd) / "tools/hw-run/имя ").write_text("лишнее\n", encoding="utf-8")
+        return original(argv, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(hw_night, "_run", plant_at_green)
+    add_problem_events("trouble one")
+    out = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
+    assert not any("push" in argv for argv in calls)
+    reason = read_iterations()[-1]["reason"]
+    # имя в причине — точное, без экранирования и кавычек git, без strip() хвоста:
+    # старый разбор выдавал "tools/hw-run/\320..." с кавычками и без пробела
+    assert "непроверенное: tools/hw-run/имя " in reason
+
+
+def test_manifest_mode_change_is_refused(workroot, repo, monkeypatch):
+    """Зелёный прогон сделал manifest.yaml исполняемым: драйвер обновляет в нём сумму,
+    но смена режима 100644 → 100755 в готовом коммите — непроверенное, push нет."""
+    night_setup(monkeypatch, repo)
+    fake_clock(monkeypatch)
+    _manifest_repo(repo)
+    calls = make_executor(monkeypatch, repo, worker={"good-edit": {"files": {
+        "tools/hw-run/tests/test_nightfix.py": "def test_new():\n    assert True\n",
+        "tools/hw-run/hw_events.py": "# журнал исправлен\n",
+    }}})
+    original = hw_night._run
+    branch_pytests = {"n": 0}
+
+    def chmod_at_green(argv, cwd=None, timeout=None):
+        argv = [str(a) for a in argv]
+        if (argv[1:3] == ["-m", "pytest"] and cwd
+                and Path(cwd).name.startswith("hollywool-agents-night-")
+                and not Path(cwd).name.endswith("-base")):
+            branch_pytests["n"] += 1
+            if branch_pytests["n"] == 2:  # первый на ветке — basepre, второй — зелёный
+                os.chmod(Path(cwd) / "manifest.yaml", 0o755)
+        return original(argv, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(hw_night, "_run", chmod_at_green)
+    add_problem_events("trouble one")
+    out = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
+    assert not any("push" in argv for argv in calls)
+    reason = read_iterations()[-1]["reason"]
+    assert "непроверенное" in reason and "manifest.yaml" in reason and "режим" in reason
+
+
+def test_checked_lf_name_does_not_authorize_cr_name(workroot, repo, monkeypatch):
+    fake_clock(monkeypatch)
+    calls = make_executor(monkeypatch, repo, worker={"good-edit": {"files": {
+        "tools/hw-run/a\nb": "checked",
+        "tools/hw-run/tests/test_nightfix.py": "def test_new():\n    assert True\n",
+    }}})
+    original = hw_night._run
+    branch_runs = 0
+
+    def plant(argv, cwd=None, timeout=None):
+        nonlocal branch_runs
+        if argv[1:3] == ["-m", "pytest"] and cwd and Path(cwd).name.startswith("hollywool-agents-night-") and not str(cwd).endswith("-base"):
+            branch_runs += 1
+            if branch_runs == 2:
+                (Path(cwd) / "tools/hw-run/a\rb").write_text("unchecked")
+        return original(argv, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(hw_night, "_run", plant)
+    add_problem_events("trouble one")
+    hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
+    assert not any("push" in argv for argv in calls)
+    reason = read_iterations()[-1]["reason"]
+    assert "непроверенное" in reason and r"a\rb" in reason
+
+
+def test_manifest_crlf_substitution_after_preparation_is_rejected(workroot, repo, monkeypatch):
+    fake_clock(monkeypatch)
+    _manifest_repo(repo)
+    calls = make_executor(monkeypatch, repo, worker={"good-edit": {"files": {
+        "tools/hw-run/hw_events.py": "# fixed\n",
+        "tools/hw-run/tests/test_nightfix.py": "def test_new():\n    assert True\n",
+    }}})
+    original = hw_night._run
+
+    def substitute(argv, cwd=None, timeout=None):
+        if argv[0] == "git" and "commit" in argv and cwd:
+            manifest = Path(cwd) / "manifest.yaml"
+            manifest.write_bytes(manifest.read_bytes().replace(b"\n", b"\r\n"))
+            subprocess.run(["git", "add", "--", "manifest.yaml"], cwd=cwd, check=True, capture_output=True)
+        return original(argv, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(hw_night, "_run", substitute)
+    add_problem_events("trouble one")
+    hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
+    assert not any("push" in argv for argv in calls)
+    assert "непроверенное" in read_iterations()[-1]["reason"]
+
+
+def test_manifest_base_crlf_preserved_after_sha_update(workroot, repo, monkeypatch):
+    fake_clock(monkeypatch)
+    _manifest_repo(repo)
+    manifest = repo / "manifest.yaml"
+    manifest.write_bytes(manifest.read_bytes().replace(b"\n", b"\r\n"))
+    subprocess.run(["git", "-C", str(repo), "add", "manifest.yaml"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "crlf base"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "branch", "-f", "origin/main", "HEAD"], check=True, capture_output=True)
+    make_executor(monkeypatch, repo, worker={"good-edit": {"files": {
+        "tools/hw-run/hw_events.py": "# fixed\n",
+        "tools/hw-run/tests/test_nightfix.py": "def test_new():\n    assert True\n",
+    }}})
+    add_problem_events("trouble one")
+    out = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
+    assert out["accepted"] == 1, read_iterations()[-1]
+    wt = worktrees(workroot)[0]
+    blob = subprocess.run(["git", "-C", str(wt), "show", "HEAD:manifest.yaml"],
+                          check=True, capture_output=True).stdout
+    assert b"\r\n" in blob and b"\n" not in blob.replace(b"\r\n", b"")
+    assert _gate_rc(wt)[0] == 0
+
+
+def test_manifest_spaced_fields_updated_and_real_gate_passes(workroot, repo, monkeypatch):
+    fake_clock(monkeypatch)
+    _manifest_repo(repo)
+    manifest = repo / "manifest.yaml"
+    text = manifest.read_text(encoding="utf-8")
+    text = text.replace("path:", "path :").replace("kind:", "kind :").replace("sha256:", "sha256 :")
+    manifest.write_text(text, encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "manifest.yaml"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "spaced fields"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "branch", "-f", "origin/main", "HEAD"], check=True, capture_output=True)
+    make_executor(monkeypatch, repo, worker={"good-edit": {"files": {
+        "tools/hw-run/hw_events.py": "# fixed\n",
+        "tools/hw-run/tests/test_nightfix.py": "def test_new():\n    assert True\n",
+    }}})
+    add_problem_events("trouble one")
+    out = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
+    assert out["accepted"] == 1, read_iterations()[-1]
+    wt = worktrees(workroot)[0]
+    rc, output = _gate_rc(wt)
+    assert rc == 0, output
+    assert _sha_of(wt / "tools/hw-run/hw_events.py") in (wt / "manifest.yaml").read_text()
+
+
+@pytest.mark.parametrize("indent", [0, 1, 2, 4])
+def test_manifest_parser_agrees_with_manifest_io(indent):
+    root = Path(hw_night.__file__).resolve().parents[2]
+    sys.path.insert(0, str(root / "install"))
+    try:
+        from manifest_io import parse_entries
+    finally:
+        sys.path.pop(0)
+    pad = " " * indent
+    field = " " * (indent + 2)
+    text = (
+        "skills:\n"
+        f"{pad}- name: own-one\n"
+        f"{field}path : 'tools/hw-run/own'\n"
+        f"{field}# comment\n\n"
+        f'{field}kind : "own"\n'
+        f"{field}sha256 : 'old'\n"
+        "other:\n"
+        f"{pad}- name: vendor\n"
+        f'{field}path: "tools/hw-run/own"\n'
+        f"{field}kind: vendor\n"
+        f"{field}sha256: vendor-old\n"
+        f"{pad}- name: own-two\n"
+        f"{field}path: tools/hw-run/other\n"
+        f"{field}kind: own\n"
+        f"{field}sha256: other-old\n"
+    )
+    entries = parse_entries(text)
+    assert hw_night._own_paths(text) == {e["path"] for e in entries if e.get("kind") == "own"}
+    updated = hw_night._update_own_shas(text, {"tools/hw-run/own": "a" * 64})
+    got = parse_entries(updated)
+    assert [e["sha256"] for e in got] == ["a" * 64, "vendor-old", "other-old"]
+    assert f"{field}sha256 : " + "a" * 64 in updated
+
+
+def test_invalid_utf8_unchecked_name_records_refusal(workroot, repo, monkeypatch):
+    fake_clock(monkeypatch)
+    calls = make_executor(monkeypatch, repo, worker={"good-edit": {"files": {
+        "tools/hw-run/tests/test_nightfix.py": "def test_new():\n    assert True\n",
+    }}})
+    original = hw_night._run
+    branch_runs = 0
+
+    def plant(argv, cwd=None, timeout=None):
+        nonlocal branch_runs
+        if argv[1:3] == ["-m", "pytest"] and cwd and Path(cwd).name.startswith("hollywool-agents-night-") and not str(cwd).endswith("-base"):
+            branch_runs += 1
+            if branch_runs == 2:
+                path = os.fsencode(cwd) + b"/tools/hw-run/bad-\xff"
+                with open(path, "wb") as stream:
+                    stream.write(b"unchecked")
+        return original(argv, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(hw_night, "_run", plant)
+    add_problem_events("trouble one")
+    out = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
+    assert not any("push" in argv for argv in calls)
+    reason = read_iterations()[-1]["reason"]
+    assert "непроверенное" in reason and r"\udcff" in reason
+    assert reason in Path(out["report"]).read_text(encoding="utf-8")
+
+
+def test_index_hash_uses_blob_not_worktree(repo):
+    target = repo / "tools/hw-run/hw_events.py"
+    staged = b"staged\r\n\xff\n"
+    target.write_bytes(staged)
+    subprocess.run(["git", "-C", str(repo), "add", "--", "tools/hw-run/hw_events.py"], check=True)
+    target.write_bytes(b"different worktree")
+
+    def git(*args):
+        return hw_night._run(["git", "-C", str(repo), *args])
+
+    hashes, why = hw_night._index_shas(repo, {"tools/hw-run/hw_events.py"}, git)
+    assert why is None
+    assert hashes == {"tools/hw-run/hw_events.py": hashlib.sha256(staged).hexdigest()}
+
+
+def test_worker_committed_rename_inside_tools_is_accepted(workroot, repo, monkeypatch):
+    """Исполнитель закоммитил переименование внутри tools/hw-run: старый путь виден
+    (--no-renames), в коммите старого файла нет, итерация принята."""
+    night_setup(monkeypatch, repo)
+    fake_clock(monkeypatch)
+    (repo / "tools/hw-run/nightfix.txt").write_text("alpha\nbeta\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "nightfix"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "branch", "-f", "origin/main", "HEAD"],
+                   check=True, capture_output=True)
+    make_executor(monkeypatch, repo, worker={"good-edit": {
+        "files_commit": {
+            "tools/hw-run/nightfix-renamed.txt": "alpha\nbeta\n",  # то же содержимое: git видит rename
+            "tools/hw-run/tests/test_nightfix.py": "def test_new():\n    assert True\n",
+        },
+        "files_rm": ["tools/hw-run/nightfix.txt"],
+    }})
+    add_problem_events("trouble one")
+    out = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=True, repo=str(repo))
+    assert out["accepted"] == 1, read_iterations()[-1]
+    wt = worktrees(workroot)[0]
+    old = subprocess.run(["git", "-C", str(wt), "ls-tree", "HEAD", "--", "tools/hw-run/nightfix.txt"],
+                         capture_output=True, text=True).stdout
+    assert not old.strip()
+
+
+def test_worker_rename_crossing_the_area_boundary_is_refused(workroot, repo, monkeypatch):
+    """Переименование через границу области (README.md → tools/hw-run/x.md), закоммиченное
+    исполнителем: без --no-renames старый путь невидим, и правка вне области прошла бы.
+    Оба пути видимы → отказ, ничего не опубликовано."""
+    night_setup(monkeypatch, repo)
+    fake_clock(monkeypatch)
+    make_executor(monkeypatch, repo, worker={"good-edit": {
+        "files_commit": {
+            "tools/hw-run/x.md": "readme",  # то же содержимое, что у README: git видит rename
+            "tools/hw-run/tests/test_nightfix.py": "def test_new():\n    assert True\n",
+        },
+        "files_rm": ["README.md"],
+    }})
+    add_problem_events("trouble one")
+    out = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=True, repo=str(repo))
+    assert out["accepted"] == 0
+    assert "правка вне tools/hw-run/" in read_iterations()[-1]["reason"]
+
+
+def test_commit_git_commands_share_one_budget(workroot, repo, monkeypatch):
+    """Все git-команды шага коммита расходуют один выданный срок (_step_timeout),
+    а не получают свежий полный срок каждая."""
+    night_setup(monkeypatch, repo)
+    clock = fake_clock(monkeypatch)
+    make_executor(monkeypatch, repo, worker={
+        "good-edit": {"files": {"tools/hw-run/tests/test_nightfix.py": "def test_new():\n    assert True\n"}}})
+    git_calls = []
+    original = hw_night._run
+
+    def costly_git(argv, cwd=None, timeout=None):
+        argv = [str(a) for a in argv]
+        result = original(argv, cwd=cwd, timeout=timeout)
+        if argv[0] == "git":
+            git_calls.append((list(argv), timeout))
+            clock["t"] += 15  # каждая git-команда стоит четверть минуты общего срока
+        return result
+
+    monkeypatch.setattr(hw_night, "_run", costly_git)
+    add_problem_events("trouble one")
+    out = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=True, repo=str(repo))
+    assert out["accepted"] == 0
+    assert not any("commit" in argv for argv, _t in git_calls)
+    assert read_iterations()[-1]["reason"] == "не успел до дедлайна: коммит"
+    budgeted = [t for argv, t in git_calls
+                if "ls-tree" in argv or "reset" in argv or ("add" in argv and "-A" in argv)]
+    assert budgeted and budgeted[0] == hw_night.COMMIT_ESTIMATE_S
+    assert budgeted == sorted(budgeted, reverse=True) and len(set(budgeted)) > 1
