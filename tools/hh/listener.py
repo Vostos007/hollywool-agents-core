@@ -42,7 +42,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from tools.hh import classify, commands, prefilter, reply, roles
+from tools.hh import classify, commands, prefilter, reply, roles, routing
 from tools.hh.catchup import GONE_ERROR_CODES, _error_code, _micro
 from tools.hh.routing import admit, default_profile, load_routes, session_authority
 from tools.hh.slack_ops import ACK_REACTION, ACK_TEXT, SlackError, unpack_replies
@@ -50,6 +50,7 @@ from tools.hh.slack_ops import ACK_REACTION, ACK_TEXT, SlackError, unpack_replie
 logger = logging.getLogger("hh")
 
 ROUTES_FILE = Path(__file__).resolve().parent / "routes.toml"
+LEAD_FILE = Path.home() / ".config" / "hh" / "lead.toml"
 
 # Finding C15: an incoming message is capped before it reaches the queue,
 # the cache or the prompt.
@@ -89,6 +90,8 @@ class Listener:
                  approvals=None, now: Callable[[], float] | None = None,
                  sayd_dead: Callable[[], bool] | None = None, watcher=None, gh=None) -> None:
         self.routes = routes
+        lead_cfg = routing.lead_settings(routes)
+        self._lead_channels = frozenset(lead_cfg["channels"]) if lead_cfg["enabled"] else frozenset()
         self.bot_user = bot_user
         self.owner_id = owner_id
         self.store = store
@@ -385,7 +388,9 @@ class Listener:
             return "ignored", None
         profile, authority = admitted
         channel, ts = event["channel"], event["ts"]
-        if self.watcher is not None:
+        thread_ts = event.get("thread_ts") or ts
+        owned = channel in self._lead_channels and routing.lead_owns(self.store, self.routes, channel, thread_ts)
+        if not owned and self.watcher is not None:
             # Review #68 (B1): a thread with a route row belongs to the router,
             # before the bot-thread gate - the route's own posts are in it.
             routed = self.watcher.route_thread(event_key, event)
@@ -395,7 +400,7 @@ class Listener:
         # follow-up in a thread the bot already took part
         # in. Nothing is claimed before this gate, so the plain copy of a
         # mention cannot swallow the mention itself.
-        reaches = self._reaches_model(event, channel)
+        reaches = owned or self._reaches_model(event, channel)
         if not reaches and self.watcher is not None and self.watcher.applies(event):
             # Watch mode (26.11.2026): observe only. The code classifier
             # decides; a candidate waits for its triage batch. Nothing is
@@ -415,7 +420,6 @@ class Listener:
             self.store.finish_inbox(event_key)
             self.audit.record("not-model", event_id=event_key)
             return "not-model", None
-        thread_ts = event.get("thread_ts") or event["ts"]
         text = reply.clip(event.get("text") or "", MESSAGE_LIMIT)
 
         # No-auto (owner decisions 30.10.2026): nothing is ever executed
@@ -527,12 +531,23 @@ class Listener:
             "has_bot_profile": int("bot_profile" in event),
             "event_id": event_key,
         }
-        if event["type"] == "app_mention" and thread_ts != ts:
+        if event["type"] == "app_mention" and thread_ts != ts and not owned:
             # The mention qualifies either way; preserve an earlier bot trigger if found.
             self._bot_in_thread(channel, thread_ts, ts, mention=True)
+        activity = None
+        if channel in self._lead_channels and (message_ts := _micro(ts)) is not None and _micro(thread_ts) is not None:
+            activity = (message_ts, classify.CLASSES.index(provenance["cls"]), payload["queued_at"])
         existed = self.store.enqueue_and_finish_inbox(
-            event_key, channel, ts, profile, payload, now=self._day(), provenance=provenance
+            event_key, channel, ts, profile, payload, now=self._day(), provenance=provenance, lead_activity=activity,
         )
+        if existed in ("lead-created", "lead-touched"):
+            def acknowledge_lead() -> None:
+                try:
+                    self.poster.add_reaction(channel, ts, ACK_REACTION)
+                except SlackError:
+                    self.audit.record("ack-failed", event_id=event_key, profile=profile, authority=authority)
+
+            return "queued", acknowledge_lead if existed == "lead-created" else None
         if existed == "provenance":
             self.audit.record("refused", event_id=event_key, reason="provenance")
             return "refused", None
@@ -826,9 +841,7 @@ class Listener:
         if trigger is not None:
             trigger_micros = _micro(trigger)
             ts_micros = _micro(trigger_ts)
-            if trigger_micros is not None and ts_micros is not None and ts_micros < trigger_micros:
-                return False
-            return True
+            return not (trigger_micros is not None and ts_micros is not None and ts_micros < trigger_micros)
         cursor = None
         seen: set[str] = set()
         try:
@@ -1016,7 +1029,7 @@ def _watch_router(store, audit_writer, slack, routes, state_dir, bot_user, runne
             return False
         return bool(inbox.submit(key, title, body_lines))
 
-    now = lambda: audit.msk_now().timestamp()  # noqa: E731
+    now = lambda: audit.msk_now().timestamp()
     sink = None
     from tools.hh import bus as bus_mod
 
@@ -1098,6 +1111,27 @@ def _owner_digest(store, audit_writer, slack, routes, inbox=None):
                              now=lambda: audit.msk_now().timestamp())
 
 
+def _make_lead(*, routes, store, poster, bot_user, gh, audit, now, dispatcher, handoff):
+    settings = routing.lead_settings(routes)
+    if not settings["enabled"]:
+        return None
+    from tools.hh import lead, site_client, site_review
+
+    site = reviewer = None
+    config = settings.get("site")
+    if (isinstance(config, dict) and set(config) == {"host", "key"}
+            and all(isinstance(value, str) and value for value in config.values())):
+        try:
+            site = site_client.SiteClient(config["host"], config["key"], cancel=dispatcher._stop)
+        except ValueError:
+            logger.warning("Некорректная настройка [lead.site]; установка выключена")
+        else:
+            reviewer = site_review.Reviewer(cancel=dispatcher._stop)
+    return lead.Lead(store=store, routes=routes, poster=poster, bot_user=bot_user, gh=gh, audit=audit,
+                     now=now, model=lead.IsolatedModel(dispatcher, handoff), site=site.copy if site else None,
+                     hands=site, reviewer=reviewer, cancel=dispatcher._stop)
+
+
 def main() -> int:
     """Real entry point: tokens from env, one lock, one Socket Mode connection."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -1135,11 +1169,10 @@ def main() -> int:
             log_startup_failure(exc)
             return 4
 
-        from tools.hh import approvals, orchestrator, routing, sayd, turns
-        from tools.hh import opsrun
+        from tools.hh import approvals, opsrun, orchestrator, routing, sayd, turns
 
         try:
-            routes = load_routes(ROUTES_FILE)
+            routes = routing.with_local_lead(load_routes(ROUTES_FILE), LEAD_FILE)
             routing.validate_work_layout(routes, Path.home())
         except ValueError as exc:
             # PR-1a: e.g. a nonempty [relay].apps — connector posts are always
@@ -1271,8 +1304,12 @@ def main() -> int:
         # paths; the worker never gets GitHub credentials, the listener
         # never runs git in anything the worker can write; the preflight
         # guards the ONE protected list with positive-marker probes.
-        from tools.hh import workrun, work_runtime
-        from tools.hh.routing import work_claude_bin, work_handoff_root, work_runtime_root
+        from tools.hh import work_runtime, workrun
+        from tools.hh.routing import (
+            work_claude_bin,
+            work_handoff_root,
+            work_runtime_root,
+        )
 
         runtime_expectations = None
         runtime_cfg = work_runtime_root(routes)
@@ -1324,6 +1361,13 @@ def main() -> int:
             inbox=inbox,
             listener_home=Path.home(),
         )
+        dispatcher.lead = _make_lead(
+            store=store, routes=routes, poster=slack, bot_user=bot_user, gh=gh, audit=audit_writer,
+            now=lambda: audit.msk_now().timestamp(), dispatcher=dispatcher,
+            handoff=workrun.BundleGitSide(runner=work_runner, root=handoff_root / "lead"),
+        )
+        if dispatcher.lead is not None:
+            dispatcher.lead.adopt_tickets()
         dispatcher.start()
         import atexit
 

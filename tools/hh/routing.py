@@ -4,11 +4,13 @@ Authority comes from tools/hh.roles ONLY (enh-4b6492-noauto): role_of reads
 verified Slack metadata against routes.toml; nothing here grants rights by
 itself.
 """
-from pathlib import Path
 import math
+import os
 import pwd
 import re
 import stat
+from pathlib import Path
+
 import tomllib
 
 from tools.hh import roles
@@ -42,6 +44,51 @@ WORK_QUIET_S = 1800.0
 # [work].max_open_prs override; 0 = none/never; broken = the default.
 WORK_DAILY_CAP = 4
 WORK_MAX_OPEN_PRS = 2
+
+
+def lead_settings(routes: dict) -> dict:
+    """A malformed or incomplete lead section never enables the dispatcher."""
+    section = routes.get("lead")
+    required = {"enabled", "channels", "daily_cap", "max_steps"}
+    if not isinstance(section, dict) or not required <= section.keys() <= required | {"site"}:
+        return {"enabled": False}
+    channels = section["channels"]
+    if (type(section["enabled"]) is not bool or not isinstance(channels, list)
+            or not channels or not all(isinstance(c, str) and roles.CHANNEL_ID_RE.fullmatch(c) for c in channels)
+            or type(section["daily_cap"]) is not int or section["daily_cap"] < 0
+            or type(section["max_steps"]) is not int or section["max_steps"] < 1):
+        return {"enabled": False}
+    return dict(section)
+
+
+def with_local_lead(routes: dict, path: Path) -> dict:
+    """The lead switch and the site connection live outside the release, which every install
+    replaces. No file changes nothing; a file that is broken or not private turns the lead off."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return routes
+    except OSError:
+        return {**routes, "lead": {}}
+    try:
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
+            raise ValueError("lead.toml must be a private regular file")
+        with path.open("rb") as source:
+            local = tomllib.load(source)
+        if not {"enabled"} <= local.keys() <= {"enabled", "site"}:
+            raise ValueError("unexpected lead.toml keys")
+    except (OSError, ValueError):
+        return {**routes, "lead": {}}
+    base = routes.get("lead")
+    return {**routes, "lead": {**(base if isinstance(base, dict) else {}), **local}}
+
+
+def lead_owns(store, routes, channel, thread_ts) -> bool:
+    settings = lead_settings(routes)
+    if not settings["enabled"] or channel not in settings["channels"]:
+        return False
+    row = store.lead_run(channel, thread_ts)
+    return row is not None and row["state"] != "handed_off"
 
 
 def session_authority(authority: str, user: str) -> str:
@@ -185,12 +232,11 @@ def validate_work_layout(routes: dict, listener_home: Path) -> None:
                 f"пользователю {user} (uid {worker_uid})"
             )
     raw_handoff = section.get("handoff_root")
-    if not (isinstance(raw_handoff, str) and raw_handoff):
-        if _inside_home(work_handoff_root(routes, home), home):
-            raise ValueError(
-                "routes.toml: при включённом worker_user задайте [work] handoff_root "
-                f"(абсолютный путь вне HOME слушателя {home})"
-            )
+    if not (isinstance(raw_handoff, str) and raw_handoff) and _inside_home(work_handoff_root(routes, home), home):
+        raise ValueError(
+            "routes.toml: при включённом worker_user задайте [work] handoff_root "
+            f"(абсолютный путь вне HOME слушателя {home})"
+        )
     if not (isinstance(section.get("runtime_root"), str) and section.get("runtime_root")):
         raise ValueError(
             "routes.toml: при включённом worker_user задайте [work] runtime_root "

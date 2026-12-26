@@ -389,6 +389,32 @@ CREATE TABLE IF NOT EXISTS work_items (
 """
 
 
+LEAD_RUNS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS lead_runs (
+    id INTEGER PRIMARY KEY,
+    channel TEXT NOT NULL,
+    thread_ts TEXT NOT NULL,
+    author TEXT NOT NULL DEFAULT '',
+    risk INTEGER NOT NULL DEFAULT 5,
+    state TEXT NOT NULL CHECK (state IN ('queued', 'working', 'waiting_staff', 'waiting_svetlana', 'done', 'failed', 'handed_off')),
+    steps INTEGER NOT NULL DEFAULT 0,
+    failures INTEGER NOT NULL DEFAULT 0,
+    session_id TEXT NOT NULL,
+    session_attempted INTEGER NOT NULL DEFAULT 0,
+    latest_human_ts INTEGER NOT NULL DEFAULT 0,
+    last_human_ts INTEGER NOT NULL DEFAULT 0,
+    deadline REAL,
+    external_action TEXT,
+    result TEXT NOT NULL DEFAULT '{}',
+    site_status TEXT NOT NULL DEFAULT 'not_applied',
+    reason TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    UNIQUE (channel, thread_ts)
+)
+"""
+
+
 # The way back from a closed issue to the staff thread (tools/hh/cases.py).
 # One row per ticket thread; watch-mode questions are not cases.
 CASES_SCHEMA = """
@@ -509,6 +535,7 @@ class Store:
             self._migrate_tickets()
             self._migrate_work_items()
             self._db.execute(CASES_SCHEMA)
+            self._migrate_lead_runs()
             heartbeat_columns = self._db.execute("PRAGMA table_info(heartbeat)").fetchall()
             if not any(column[1] == "busy_until" for column in heartbeat_columns):
                 # Finding R2-2: the single-row heartbeat also carries the
@@ -1127,13 +1154,14 @@ class Store:
             self._db.commit()
             return cursor.rowcount == 1
 
-    def ticket_failed(self, channel: str, thread_ts: str, reason: str, *, now: float) -> bool:
+    def ticket_failed(self, channel: str, thread_ts: str, reason: str, *, now: float,
+                      notice_attempts: int = 0) -> bool:
         """Fail the ticket and enqueue its owner notice in the same write."""
         with self._lock:
             cursor = self._db.execute(
-                "UPDATE tickets SET state = 'failed', reason = ?, updated_at = ?, notice_attempts = 0"
+                "UPDATE tickets SET state = 'failed', reason = ?, updated_at = ?, notice_attempts = ?"
                 " WHERE channel = ? AND thread_ts = ? AND state IN ('creating', 'uncertain')",
-                (reason, now, channel, thread_ts),
+                (reason, now, notice_attempts, channel, thread_ts),
             )
             self._db.commit()
             return cursor.rowcount == 1
@@ -1474,7 +1502,7 @@ class Store:
                                AND r.ts = watch_queue.ts AND r.status = 'waiting_owner')
                         AND ((watch_queue.sent_at IS NOT NULL
                               AND substr(watch_queue.ts, 1, length(c.thread_ts) + 1) = c.thread_ts || '-')
-                             OR (watch_queue.created_at <= c.created_at
+                             OR (watch_queue.ts NOT LIKE '%-lead' AND watch_queue.created_at <= c.created_at
                                  AND (watch_queue.sent_at IS NOT NULL OR NOT EXISTS (
                                      SELECT 1 FROM watch_route r WHERE r.channel = watch_queue.channel
                                      AND r.ts = watch_queue.ts))
@@ -1667,6 +1695,157 @@ class Store:
                 "UPDATE work_items SET reason = ?, updated_at = ? WHERE id = ? AND state = 'queued'",
                 (reason, now, int(item_id)),
             )
+
+    # --- lead: one durable conversation per Slack thread ------------------
+    def _lead_rows(self, where, params):
+        cursor = self._db.execute("SELECT * FROM lead_runs WHERE " + where, params)
+        keys = [column[0] for column in cursor.description]
+        return [dict(zip(keys, row)) for row in cursor]
+
+    def lead_run(self, channel, thread_ts):
+        with self._lock:
+            rows = self._lead_rows("channel = ? AND thread_ts = ?", (channel, thread_ts))
+            return rows[0] if rows else None
+
+    def lead_queue(self, channels):
+        if not channels:
+            return []
+        marks = ",".join("?" for _ in channels)
+        with self._lock:
+            return self._lead_rows(
+                f"channel IN ({marks}) AND (state IN ('queued', 'working') OR external_action IS NOT NULL)"
+                " ORDER BY state != 'working', updated_at, id", tuple(channels),
+            )
+
+    def _migrate_lead_runs(self):
+        self._db.execute(LEAD_RUNS_SCHEMA)
+        (schema,) = self._db.execute("SELECT sql FROM sqlite_master WHERE name = 'lead_runs'").fetchone()
+        if "'handed_off'" not in schema:
+            self._db.execute("ALTER TABLE lead_runs RENAME TO lead_runs_old")
+            self._db.execute(LEAD_RUNS_SCHEMA)
+            self._db.execute("INSERT INTO lead_runs SELECT * FROM lead_runs_old")
+            self._db.execute("DROP TABLE lead_runs_old")
+
+    def _lead_admit(self, channel, thread_ts, ts, author, message_ts, risk, now):
+        if ts == thread_ts and self._db.execute(
+                "INSERT OR IGNORE INTO lead_runs"
+                " (channel, thread_ts, author, risk, state, session_id, created_at, updated_at, latest_human_ts)"
+                " SELECT ?, ?, ?, ?, 'queued', ?, ?, ?, ? WHERE NOT EXISTS"
+                " (SELECT 1 FROM tickets WHERE channel = ? AND thread_ts = ?)",
+                (channel, thread_ts, author, risk, str(uuid.uuid4()), now, now, message_ts, channel, thread_ts),
+        ).rowcount:
+            return "lead-created"
+        if self._db.execute(
+                "UPDATE lead_runs SET latest_human_ts = MAX(latest_human_ts, ?), risk = MIN(risk, ?),"
+                " state = CASE WHEN state IN ('waiting_staff', 'waiting_svetlana', 'done')"
+                " AND ? > last_human_ts THEN 'queued' ELSE state END"
+                " WHERE channel = ? AND thread_ts = ? AND state != 'handed_off'",
+                (message_ts, risk, message_ts, channel, thread_ts),
+        ).rowcount:
+            return "lead-touched"
+        return None
+
+    @staticmethod
+    def _lead_ts(observed):
+        seconds, fraction = divmod(observed, 1_000_000)
+        return f"{seconds}.{fraction:06d}"
+
+    def lead_pending(self, channel, thread_ts, observed):
+        """An unseen reply is still being decided; it has not advanced the lead watermark."""
+        with self._lock:
+            return self._db.execute(
+                "SELECT 1 FROM inbox WHERE channel = ? AND thread_ts = ? AND ts > ? LIMIT 1",
+                (channel, thread_ts, self._lead_ts(observed)),
+            ).fetchone() is not None
+
+    def lead_release(self, run_id, *, now, intent):
+        """Once the case (or digest fallback) owns the request, retire any adopted queued work."""
+        with self._lock, self._db:
+            self._db.execute(
+                "UPDATE work_items SET state = 'refused', reason = 'lead-handoff', updated_at = ?"
+                " WHERE (channel, thread_ts) = (SELECT channel, thread_ts FROM lead_runs WHERE id = ?)"
+                " AND state = 'queued'",
+                (now, run_id),
+            )
+            self._db.execute(
+                "UPDATE lead_runs SET state = 'handed_off', updated_at = ?, deadline = NULL,"
+                " external_action = ? WHERE id = ?",
+                (now, intent, run_id),
+            )
+
+    def lead_adopt_tickets(self, channels, classes, *, now):
+        """Take over only unstarted, unassigned work with human provenance."""
+        marks = ",".join("?" for _ in channels)
+        with self._lock, self._db:
+            rows = self._db.execute(
+                f"""SELECT t.channel, t.thread_ts, p.user, t.cls FROM tickets t
+                    JOIN threads th USING (channel, thread_ts)
+                    JOIN admission_provenance p ON p.channel = th.channel AND p.ts = th.trigger_ts
+                    JOIN cases c USING (channel, thread_ts)
+                    LEFT JOIN work_items w USING (channel, thread_ts)
+                    LEFT JOIN lead_runs l USING (channel, thread_ts)
+                    WHERE t.channel IN ({marks}) AND t.state = 'created' AND l.id IS NULL
+                      AND c.worker = 1 AND c.state = 'open' AND c.sending IS NULL AND c.answered_at IS NULL
+                      AND NOT (p.has_bot_id OR p.has_app_id OR p.has_bot_profile)
+                      AND (w.id IS NULL OR (w.state = 'queued' AND w.attempts = 0))""", tuple(channels),
+            ).fetchall()
+            self._db.executemany(
+                "INSERT OR IGNORE INTO lead_runs (channel, thread_ts, author, risk, state, session_id,"
+                " created_at, updated_at) VALUES (?, ?, ?, ?, 'queued', ?, ?, ?)",
+                [(channel, thread, author, classes.index(cls), str(uuid.uuid4()), now, now)
+                 for channel, thread, author, cls in rows if cls in classes and author],
+            )
+
+    def lead_claim(self, run_id, *, now, deadline, day_start, cap, channels):
+        """Charge before launch. Return 'cap' for the day limit, False for a busy slot."""
+        key = f"lead:steps:{int(day_start)}"
+        marks = ",".join("?" for _ in channels)
+        with self._lock, self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            spent = self._db.execute("SELECT value FROM watch_meta WHERE key = ?", (key,)).fetchone()
+            if cap == 0 or (spent and spent[0] >= cap):
+                return "cap"
+            if not self._db.execute(
+                "UPDATE lead_runs SET state = 'working', steps = steps + 1, deadline = ?, updated_at = ?"
+                " WHERE id = ? AND state = 'queued' AND NOT EXISTS"
+                f" (SELECT 1 FROM lead_runs WHERE state = 'working' AND channel IN ({marks}))",
+                (deadline, now, run_id, *channels),
+            ).rowcount:
+                return False
+            self._db.execute(
+                "INSERT INTO watch_meta (key, value) VALUES (?, 1)"
+                " ON CONFLICT(key) DO UPDATE SET value = value + 1", (key,),
+            )
+            return True
+
+    def lead_set(self, run_id, *, now, observed=None, min_risk=None, **values):
+        """Dispatcher-owned fields. An effect requires no newer admitted or undecided reply."""
+        if values.keys() - {"state", "last_human_ts", "risk", "deadline", "external_action", "reason",
+                            "failures", "result", "site_status", "session_attempted"}:
+            raise ValueError("unsupported lead field")
+        assignments = ["updated_at = ?"]
+        params = [now]
+        for name, value in values.items():
+            if name == "state" and value in ("done", "waiting_staff", "waiting_svetlana"):
+                assignments.append("state = CASE WHEN latest_human_ts > last_human_ts THEN 'queued' ELSE ? END")
+            elif name == "risk":
+                assignments.append("risk = MIN(risk, ?)")
+            else:
+                assignments.append(f"{name} = ?")
+            params.append(value)
+        where = "id = ?"
+        params.append(run_id)
+        if observed is not None:
+            where += (" AND latest_human_ts <= ? AND NOT EXISTS (SELECT 1 FROM inbox i"
+                      " WHERE i.channel = lead_runs.channel AND i.thread_ts = lead_runs.thread_ts AND i.ts > ?)")
+            params.extend((observed, self._lead_ts(observed)))
+        if min_risk is not None:
+            where += " AND risk >= ?"
+            params.append(min_risk)
+        with self._lock, self._db:
+            return bool(self._db.execute(
+                f"UPDATE lead_runs SET {', '.join(assignments)} WHERE {where}", params,
+            ).rowcount)
 
     # --- inbox: the durable intake (r7-A) ---------------------------------
     def inbox_put(self, event_key: str, event: dict, *, now: float | None = None,
@@ -1903,7 +2082,8 @@ class Store:
                 raise
 
     def enqueue_and_finish_inbox(self, event_key: str, channel: str, ts: str, profile: str,
-                                 payload: dict, *, now: str = "", provenance: dict | None = None) -> str | None:
+                                 payload: dict, *, now: str = "", provenance: dict | None = None,
+                                 lead_activity: tuple[int, int, float] | None = None) -> str | None:
         """ONE transaction: the event claim, the channel+ts claim, the queue row,
         the inbox delete — and, with `provenance`, the immutable admission
         attribution row keyed by (channel, ts).
@@ -1915,7 +2095,7 @@ class Store:
         conflicting second insert (same channel+ts, different attribution)
         refuses admission but commits the event receipt and removes the inbox
         row. Returns None for queued, "event"/"message" for a duplicate, or
-        "provenance" for a terminal refusal.
+        "provenance" for a terminal refusal. A lead creation or touch replaces the ordinary queue row.
         """
         with self._lock:
             try:
@@ -1959,14 +2139,18 @@ class Store:
                             channel, ts, event_key,
                         )
                         return "provenance"
-                self._db.execute(
-                    "INSERT INTO queue (profile, payload, created) VALUES (?, ?, ?)",
-                    (profile, json.dumps(payload, ensure_ascii=False), now),
-                )
-                self._register_thread(channel, payload.get("thread_ts") or ts, profile, None, ts)
+                thread_ts = payload.get("thread_ts") or ts
+                lead_decision = self._lead_admit(channel, thread_ts, ts, payload["user"], *lead_activity) \
+                    if lead_activity is not None else None
+                if lead_decision is None:
+                    self._db.execute(
+                        "INSERT INTO queue (profile, payload, created) VALUES (?, ?, ?)",
+                        (profile, json.dumps(payload, ensure_ascii=False), now),
+                    )
+                self._register_thread(channel, thread_ts, profile, None, ts)
                 self._db.execute("DELETE FROM inbox WHERE event_key = ?", (event_key,))
                 self._db.commit()
-                return None
+                return lead_decision
             except BaseException:
                 # BaseException, not Exception: a real process stop
                 # (SystemExit/KeyboardInterrupt) rolls everything back,
@@ -2587,6 +2771,12 @@ class Store:
                 "INSERT OR IGNORE INTO site_complaint_handoffs (channel, thread_ts, trigger_ts) VALUES (?, ?, ?)",
                 key,
             ).rowcount == 1
+
+    def site_owner_handoff_claimed(self, key: tuple[str, str, str]) -> bool:
+        with self._lock:
+            return self._db.execute(
+                "SELECT 1 FROM site_complaint_handoffs WHERE (channel, thread_ts, trigger_ts) = (?, ?, ?)", key,
+            ).fetchone() is not None
 
     def site_owner_handoff_delivered(self, key: tuple[str, str, str]) -> bool:
         with self._lock:

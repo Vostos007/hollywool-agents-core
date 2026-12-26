@@ -12,7 +12,7 @@ from collections import deque
 from unicodedata import category
 from urllib.parse import unquote
 
-from tools.hh import context, pii, roles, sayd
+from tools.hh import classify, context, pii, roles, sayd
 from tools.hh.slack_ops import ACK_TEXTS, SlackError, unpack_replies
 
 MAX_BYTES = 32 * 1024
@@ -101,11 +101,25 @@ def _mask_snapshot_text(text: str) -> str:
     return _HIDDEN
 
 
+def _decoded(message: dict) -> str:
+    raw = _ANGLE.sub(_LINK, context._message_text(message))
+    return _ANGLE.sub(_LINK, _PIECES.sub(_decode_piece, raw))
+
+
+def risk_class(message: dict) -> str:
+    """The strictest class of what Slack sent and what the model reads: a forwarded post has
+    no text of its own, and encoded text is decoded for the model."""
+    try:
+        texts = (context._message_text(message), _decoded(message).replace("\0", " "))
+    except Exception:  # noqa: BLE001 - unreadable text is hidden from the model too
+        return classify.CLASSES[0]
+    return min(map(classify.classify, texts), key=classify.CLASSES.index)
+
+
 def _render(message: dict, kind: str) -> bytes:
     label = {"trigger": "Жалоба", "human": "Участник", "bot": "Ответ бота"}[kind]
     try:
-        raw = _ANGLE.sub(_LINK, context._message_text(message))
-        text = _ANGLE.sub(_LINK, _PIECES.sub(_decode_piece, raw))
+        text = _decoded(message)
         if not text or text in ACK_TEXTS:
             return b""
         masked = _mask_snapshot_text(text)

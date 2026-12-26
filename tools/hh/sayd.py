@@ -56,8 +56,8 @@ from pathlib import Path
 from tools.hh import adjust, context, dayread, inbox as inbox_mod, ops_registry, opsrun, reply, roles, route, ticket_registry
 from tools.hh.classify import normalize_text
 from tools.hh.pii import _phone_candidates, mask_cards, mask_credentials, mask_emails, mask_phones
-from tools.hh.routing import SITE_INTAKE_CHANNEL, work_repos
 from tools.hh.roles import message_link
+from tools.hh.routing import SITE_INTAKE_CHANNEL, lead_owns, work_repos
 from tools.hh.safelog import log_exc
 from tools.hh.slack_ops import CHECKING_TEXT as OPS_STAFF_TEXT, SlackError, SlackPostRejected
 from tools.hh.watch import SUMMARY_LIMIT
@@ -909,11 +909,14 @@ _TICKET_FAILURES = {
 def _fail_ticket(store, row, reason, routes, audit, poster) -> dict:
     channel, thread_ts = row["channel"], row["thread_ts"]
     error, message = _TICKET_FAILURES[reason]
-    if store.ticket_failed(channel, thread_ts, reason, now=time.time()):
+    # A lead handoff already owes its own single staff message; the case loop raises the issue failure.
+    notice = not store.site_owner_handoff_claimed((channel, thread_ts, f"{thread_ts}-lead"))
+    if store.ticket_failed(channel, thread_ts, reason, now=time.time(),
+                           notice_attempts=0 if notice else TICKET_NOTICE_MAX_ATTEMPTS):
         if audit is not None:
             audit.record("ticket-failed", reason=reason, repo=row["repo"],
                          channel=channel, thread_ts=thread_ts)
-        if poster is not None:
+        if poster is not None and notice:
             _send_ticket_notice(store, poster, routes, audit, channel, thread_ts, message)
     return {"ok": False, "error": error}
 
@@ -1008,6 +1011,8 @@ def _work_decision(store, routes, channel, thread_ts, repo, cls) -> dict | None:
     marker — otherwise the item is `refused` with the reason word, never
     silently dropped. The complaint class does NOT gate this (R4-3).
     """
+    if lead_owns(store, routes, channel, thread_ts):
+        return None
     if repo not in work_repos(routes):
         return None  # dark default: an empty/absent [work] repos enqueues nothing
     case = store.case(channel, thread_ts)
@@ -1182,10 +1187,12 @@ def case_reply_text(text: str, channel: str, routes: dict | None) -> str | None:
         if max(len(text), len(masked)) <= CASE_REPLY_LIMIT else None
 
 
-def open_site_case(store, gh, routes, audit, poster, channel, thread_ts, trigger_ts, *, worker=True) -> str:
+def open_site_case(store, gh, routes, audit, poster, channel, thread_ts, trigger_ts, *, worker=True,
+                   carry=True) -> str:
     outcome = _open_site_case(store, gh, routes, audit, poster, channel, thread_ts, trigger_ts, worker)
     # An unfiled issue is raised by link; the complaint text goes to the digest only when no case has it.
-    store.watch_carry(channel, trigger_ts, outcome != "off", now=time.time())
+    if carry:
+        store.watch_carry(channel, trigger_ts, outcome != "off", now=time.time())
     return outcome
 
 
@@ -1301,6 +1308,40 @@ def _site_handoff_failed(store, turn_id, key, reason, *, delivered=None):
         log_exc(logger, "site handoff alert", exc)
 
 
+def queue_site_handoff(store, poster, key, *, watch_item, audit, routes, gh, lead=False, later=False):
+    """The durable digest row and existing site-case path, before any staff message."""
+    channel, thread_ts, trigger_ts = key
+    settings = case_settings(routes)
+    with ticket_thread_lock(channel, thread_ts):
+        ticket = store.ticket_row(channel, thread_ts)
+        available = settings["enabled"] and bool(settings["site_repo"]) and gh is not None
+        if ticket is not None:
+            store.sync_cases(now=time.time())
+            if lead:
+                # The lead supplies its own one acknowledgement, even for an adopted case.
+                store.case_set(channel, thread_ts, worker=0, ack_due=0)
+        store.watch_enqueue_item(watch_item, now=time.time(), carried=available and ticket is None and not lead,
+                                 later_in=thread_ts if ticket is not None and (not lead or later) else None)
+    if not available or (not lead and ticket is not None):
+        return "off"
+    try:
+        # Keep lead context in the coordinator's digest, not in the issue's fixed, PII-free body.
+        if lead:
+            return open_site_case(store, gh, routes, audit, poster, channel, thread_ts, trigger_ts,
+                                  worker=False, carry=False)
+        return open_site_case(store, gh, routes, audit, poster, channel, thread_ts, trigger_ts)
+    except Exception as exc:
+        if lead and store.ticket_row(channel, thread_ts) is None:
+            raise  # The lead still owns it; a restart must retry case creation.
+        log_exc(logger, "site case", exc)
+        return "pending"
+
+
+def site_handoff_ack(outcome):
+    return _mask_post_text({"created": SITE_DIGEST_ACK, "pending": SITE_PENDING_ACK}.get(
+        outcome, SITE_QUEUED_ACK))
+
+
 def _post_site_handoff(store, poster, turn_id, key, style, *, include_status, watch_item, audit, routes, gh=None):
     channel, thread_ts, _ = key
     if not store.claim_site_owner_handoff(key):
@@ -1309,15 +1350,7 @@ def _post_site_handoff(store, poster, turn_id, key, style, *, include_status, wa
         store.count_turn_post(turn_id)
         return {"ok": True}
     try:
-        settings = case_settings(routes)
-        with ticket_thread_lock(channel, thread_ts):
-            # Only a thread without a ticket starts one. A later message is a row of its own.
-            later = store.ticket_row(channel, thread_ts) is not None
-            carried = settings["enabled"] and bool(settings["site_repo"]) and gh is not None and not later
-            if later:
-                store.sync_cases(now=time.time())  # a ticket older than the cases table
-            store.watch_enqueue_item(watch_item, now=time.time(), carried=carried,
-                                     later_in=thread_ts if later else None)
+        outcome = queue_site_handoff(store, poster, key, watch_item=watch_item, audit=audit, routes=routes, gh=gh)
     except Exception as exc:  # noqa: BLE001 - no thread post without a durable queue row
         log_exc(logger, "site handoff enqueue", exc)
         try:
@@ -1327,14 +1360,7 @@ def _post_site_handoff(store, poster, turn_id, key, style, *, include_status, wa
         if audit is not None:
             audit.record("site-handoff-failed", reason="enqueue", channel=channel, ts=watch_item["ts"])
         return {"ok": False}
-    try:
-        outcome = open_site_case(store, gh, routes, audit, poster, channel, thread_ts, watch_item["ts"]) \
-            if carried else "off"
-    except Exception as exc:  # noqa: BLE001 - the queue row is durable, the case loop goes on with it
-        log_exc(logger, "site case", exc)
-        outcome = "pending"
-    thread_text = _mask_post_text({"created": SITE_DIGEST_ACK, "pending": SITE_PENDING_ACK}.get(
-        outcome, SITE_QUEUED_ACK))
+    thread_text = site_handoff_ack(outcome)
     try:
         _staff_post(poster, routes, channel, thread_text, thread_ts=thread_ts, style=style)
     except Exception as exc:  # noqa: BLE001 - an unknown outcome is not safe to retry

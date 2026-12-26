@@ -122,19 +122,22 @@ def build_argv(
     settings_path: str,
     binary: str = "claude",
     model: str | None = None,
+    file_only: bool = False,
 ) -> list[str]:
     for flag in BYPASS_FLAGS:
         if flag in (settings_path, prompt):
             raise ValueError("bypass flags are never allowed in H_H turns")
     argv = [binary, "-p"]
     argv += ["--session-id", session] if first else ["--resume", session]
+    if file_only:
+        argv += ["--tools", ",".join(_file_tools(authority))]
     argv += [
         "--output-format", "json",
         "--model", model if model is not None else model_for(authority),
         "--effort", CLAUDE_EFFORT,
         "--permission-mode", "dontAsk",
-        "--allowedTools", ",".join(allowed_tools(authority)),
-        "--disallowedTools", ",".join(denied_tools(authority)),
+        "--allowedTools", ",".join(_file_tools(authority) if file_only else allowed_tools(authority)),
+        "--disallowedTools", ",".join(denied_tools(authority) + (["Bash"] if file_only else [])),
         "--settings", settings_path,
         "--setting-sources", "",
         "--strict-mcp-config",
@@ -161,14 +164,22 @@ def settings_for(authority: str) -> dict:
     return _settings_payload(authority, deny_hook.command(authority))
 
 
-def settings_for_work_turn(*, hook_path: Path, handoff_root: Path | str) -> dict:
+def _file_tools(authority: str) -> list[str]:
+    return [tool for tool in allowed_tools(authority) if not tool.startswith("Bash(")]
+
+
+def settings_for_work_turn(*, hook_path: Path, handoff_root: Path | str, file_only: bool = False) -> dict:
     """Work-turn settings: published hook on disk, worker-can-run interpreter."""
     from tools.hh import deny_hook
 
     cmd = deny_hook.command(
         "work", python=WORK_TURN_PYTHON, hook_path=hook_path, root=handoff_root,
     )
-    return _settings_payload("work", cmd)
+    settings = _settings_payload("work", cmd)
+    if file_only:
+        settings["permissions"]["allow"] = _file_tools("work")
+        settings["permissions"]["deny"].append("Bash")
+    return settings
 
 
 def _settings_payload(authority: str, hook_command: str) -> dict:

@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 
 from tools.hh import inbox as inbox_mod
 from tools.hh import sayd
+from tools.hh.routing import lead_owns
 from tools.hh.safelog import log_exc
 from tools.hh.slack_ops import SlackPostRejected
 
@@ -134,6 +135,8 @@ class CaseLoop:
                 break
             try:
                 with sayd.ticket_thread_lock(*key):
+                    if lead_owns(self._store, self._routes, *key):
+                        continue
                     case = self._store.case(*key)
                     if case and case["state"] == "closed":
                         self._look_again(case, now)

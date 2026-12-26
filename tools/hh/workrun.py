@@ -31,17 +31,21 @@ import tempfile
 import threading
 import time
 import uuid
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from tools.hh import complaint, failure, orchestrator, pii, roles, sayd
+from tools.hh import complaint, failure, orchestrator, pii, roles, sayd, work_runtime
 from tools.hh.routing import (
-    work_claude_bin, work_daily_cap, work_handoff_root, work_max_open_prs, work_quiet_s,
-    work_repos, work_runtime_root, work_worker_user,
+    work_claude_bin,
+    work_daily_cap,
+    work_max_open_prs,
+    work_quiet_s,
+    work_repos,
+    work_runtime_root,
+    work_worker_user,
 )
-from tools.hh import work_runtime
 from tools.hh.safelog import log_exc
 from tools.hh.slack_ops import SlackError, guard_outgoing
 
@@ -509,7 +513,7 @@ class CommandRunner:
 
     def run(self, argv: list[str], *, timeout: float, cancel=None,
             env: dict[str, str] | None = None, output_limit: int | None = None,
-            stdin: bytes | None = None) -> dict:
+            stdin: bytes | None = None, terminate_grace: float = 0) -> dict:
         try:
             proc = subprocess.Popen([str(part) for part in argv],
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -524,7 +528,7 @@ class CommandRunner:
                     "launch_error": True}
         deadline = time.monotonic() + timeout
         if output_limit is not None:
-            return self._read_capped(proc, deadline, output_limit, stdin)
+            return self._read_capped(proc, deadline, output_limit, stdin, cancel, terminate_grace)
         stdin_sent = False
         while True:
             try:
@@ -549,23 +553,42 @@ class CommandRunner:
             stdin_sent = True
 
     def _read_capped(self, proc: subprocess.Popen, deadline: float, limit: int,
-                     stdin: bytes | None = None) -> dict:
-        if stdin is not None and proc.stdin is not None:
+                     stdin: bytes | None = None, cancel=None, terminate_grace: float = 0) -> dict:
+        with ExitStack() as stack:
+            ready = stack.enter_context(selectors.DefaultSelector())
+            out, err = bytearray(), bytearray()
             try:
-                proc.stdin.write(stdin)
-                proc.stdin.close()
-            except OSError:
-                pass
-        with proc.stdout as stdout, proc.stderr as stderr, selectors.DefaultSelector() as ready:
-            for stream in (stdout, stderr):
-                ready.register(stream, selectors.EVENT_READ, bytearray())
-            out, err = (ready.get_key(stream).data for stream in (stdout, stderr))
-            try:
-                self._drain(ready, deadline, limit)
-                proc.wait(timeout=max(0, deadline - time.monotonic()))
+                for stream, buffer in ((proc.stdout, out), (proc.stderr, err)):
+                    stack.enter_context(stream)
+                    ready.register(stream, selectors.EVENT_READ, buffer)
+                if proc.stdin is not None:
+                    stack.enter_context(proc.stdin)
+                    if stdin:
+                        os.set_blocking(proc.stdin.fileno(), False)
+                        ready.register(proc.stdin, selectors.EVENT_WRITE)
+                    else:
+                        proc.stdin.close()
+                self._drain(ready, deadline, limit, memoryview(stdin or b""), cancel)
+                while proc.poll() is None:
+                    if cancel is not None and cancel.is_set():
+                        raise InterruptedError
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError
+                    try:
+                        proc.wait(timeout=min(remaining, 0.2) if cancel is not None else remaining)
+                    except subprocess.TimeoutExpired:
+                        continue
                 return {"exit": proc.returncode, "stdout": bytes(out), "stderr": bytes(err),
                         "timeout": False}
-            except (OSError, subprocess.TimeoutExpired) as exc:
+            except OSError as exc:
+                if terminate_grace and proc.poll() is None:
+                    # Supervisors such as hw-run need SIGTERM to stop their own sessions.
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                        proc.wait(timeout=terminate_grace)
+                    except (ProcessLookupError, subprocess.TimeoutExpired):
+                        pass
                 # A descendant may still hold the pipes after the leader exits.
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
@@ -575,16 +598,28 @@ class CommandRunner:
                     proc.wait(timeout=1.0)
                 except subprocess.TimeoutExpired:
                     pass
-                return {"exit": 124, "stdout": b"", "stderr": b"",
-                        "timeout": isinstance(exc, (TimeoutError, subprocess.TimeoutExpired))}
+                return {"exit": 124, "stdout": b"", "stderr": b"", "timeout": isinstance(exc, TimeoutError)}
 
     @staticmethod
-    def _drain(ready, deadline: float, limit: int) -> None:
+    def _drain(ready, deadline: float, limit: int, pending, cancel) -> None:
         while ready.get_map():
+            if cancel is not None and cancel.is_set():
+                raise InterruptedError
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError
-            for key, _ in ready.select(remaining):
+            for key, _ in ready.select(min(remaining, 0.2) if cancel is not None else remaining):
+                if key.events == selectors.EVENT_WRITE:
+                    try:
+                        pending = pending[os.write(key.fd, pending[:65536]):]
+                    except BlockingIOError:
+                        continue
+                    except BrokenPipeError:
+                        pending = pending[:0]
+                    if not pending:
+                        ready.unregister(key.fileobj)
+                        key.fileobj.close()
+                    continue
                 buffer = key.data
                 chunk = os.read(key.fd, min(65536, limit - len(buffer) + 1))
                 if not chunk:
@@ -815,7 +850,7 @@ def dedicated_uid(worker_user: str) -> int | None:
     return uid if uid not in (0, os.getuid()) else None
 
 
-def work_hook_probe_argv(head: list[str], runtime: "RuntimeExpectations") -> list[str] | None:
+def work_hook_probe_argv(head: list[str], runtime: RuntimeExpectations) -> list[str] | None:
     """Runtime hook probe argv: same command as settings_for_work_turn, after sudo head."""
     from tools.hh import deny_hook
 
@@ -1088,6 +1123,20 @@ class Preflight:
         return None
 
 
+@contextmanager
+def open_worker_file(path: Path):
+    """Pin directory components; never follow links or block on a FIFO."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with ExitStack() as opened:
+        parent_fd = None
+        for part in path.absolute().parts[:-1]:
+            parent_fd = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent_fd)
+            opened.callback(os.close, parent_fd)
+        fd = os.open(path.name, flags, dir_fd=parent_fd)
+        with os.fdopen(fd, "rb") as stream:
+            yield stream, os.fstat(stream.fileno())
+
+
 class BundleGitSide:
     """The dispatcher's git boundary (round 3: BUNDLE HAND-OFF, no shared
     repo — the listener NEVER runs git in anything the worker can write).
@@ -1313,6 +1362,27 @@ class BundleGitSide:
         out.chmod(0o700)
         self._grant_handoff_acl(worker_user, out, "rwx")
 
+    def write_handoff_input(self, handoff: Path, entries: dict[str, bytes], worker_user: str):
+        """Listener-created inputs, readable (never writable) by the worker."""
+        root = handoff / "in"
+        prepared = {root}
+        for name, data in entries.items():
+            relative = Path(name)
+            if relative.is_absolute() or ".." in relative.parts:
+                raise ValueError("invalid input path")
+            path = root
+            for part in relative.parts[:-1]:
+                path /= part
+                if path not in prepared:
+                    path.mkdir(mode=0o700)
+                    self._grant_handoff_acl(worker_user, path, "r-x")
+                    prepared.add(path)
+            path = root / relative
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+            self._grant_handoff_acl(worker_user, path, "r")
+
     # --- prepare: private clone + base bundle -------------------------------
     def prepare(self, repo: str, item_id: int, *, complaint_text: bytes, worker_user: str) -> str | None:
         """Refresh the private clone and write the item's `in/` base bundle;
@@ -1481,25 +1551,17 @@ class BundleGitSide:
             return None, "worker-uid"
         verdict_path = Path(self.handoff_path(repo, item_id)) / bundle_path(attempt).parent \
             / "verdict.json"
-        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         try:
-            with ExitStack() as opened:
-                parent_fd = None
-                for part in verdict_path.absolute().parts[:-1]:
-                    parent_fd = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent_fd)
-                    opened.callback(os.close, parent_fd)
-                fd = os.open(verdict_path.name, flags, dir_fd=parent_fd)
-                with os.fdopen(fd, "rb") as stream:
-                    info = os.fstat(stream.fileno())
-                    if not stat.S_ISREG(info.st_mode):
-                        return None, "verdict-unreadable"
-                    if info.st_uid != worker_uid:
-                        return None, "verdict-owner"
-                    if info.st_size > WORK_VERDICT_MAX_BYTES:
-                        return None, "verdict-too-large"
-                    raw = stream.read(WORK_VERDICT_MAX_BYTES + 1)
-                    if len(raw) > WORK_VERDICT_MAX_BYTES:
-                        return None, "verdict-too-large"
+            with open_worker_file(verdict_path) as (stream, info):
+                if not stat.S_ISREG(info.st_mode):
+                    return None, "verdict-unreadable"
+                if info.st_uid != worker_uid:
+                    return None, "verdict-owner"
+                if info.st_size > WORK_VERDICT_MAX_BYTES:
+                    return None, "verdict-too-large"
+                raw = stream.read(WORK_VERDICT_MAX_BYTES + 1)
+                if len(raw) > WORK_VERDICT_MAX_BYTES:
+                    return None, "verdict-too-large"
         except FileNotFoundError:
             return None, "no-verdict"
         except OSError:
@@ -1747,6 +1809,7 @@ class WorkDispatcher:
         self._launcher = launcher
         self._gh = gh
         self._inbox = inbox  # coordinator sink; None = notices ride the audit alone
+        self.lead = None  # optional, uses this same worker slot and shutdown
         self._git = git
         self._preflight = preflight
         self._now = now
@@ -1931,6 +1994,8 @@ class WorkDispatcher:
         """Run at most one turn, skipping over items that failed cleanup this tick."""
         if self._store.working_work_items() or self._stop.is_set():
             return False
+        if self.lead is not None and self.lead.run_once():
+            return True
         self._sweep_handoffs()
         sayd.sweep_work_orphans(self._store, self._routes, self._audit)  # R2 fix 5
         after = None
@@ -1944,6 +2009,8 @@ class WorkDispatcher:
         return after is not None
 
     def _dispatch(self, item: dict) -> bool | None:
+        if self.lead is not None and self.lead.owns(item["channel"], item["thread_ts"]):
+            return None
         item_id = item["id"]
         if not self._repo_allowed(item["repo"]):
             self._refuse_repo(item)
@@ -2466,6 +2533,12 @@ class WorkDispatcher:
         The dispatcher's stop event is the cancel: stop kills the turn's
         process group through the runner, and stop()/the quiesce kill every
         worker-uid process that outlived it."""
+        return self.run_isolated_turn(
+            self._prompt(item, handoff), work_session_id(item["id"], int(item.get("attempts") or 1)),
+            first=True, handoff=handoff, deadline=self._row_deadline(item),
+        )
+
+    def run_isolated_turn(self, prompt, session_id, *, first, handoff, deadline, file_only=False, on_launch=None):
         worker_user = work_worker_user(self._routes)
         try:
             entry = pwd.getpwnam(worker_user)
@@ -2483,7 +2556,7 @@ class WorkDispatcher:
                 return False  # pruned since the preflight: no turn without its hook
             settings_path.write_text(
                 json.dumps(orchestrator.settings_for_work_turn(
-                               hook_path=hook_path, handoff_root=handoff),
+                               hook_path=hook_path, handoff_root=handoff, file_only=file_only),
                            ensure_ascii=False),
                 encoding="utf-8",
             )
@@ -2492,10 +2565,8 @@ class WorkDispatcher:
             if claude is None:
                 return False
             argv = orchestrator.build_argv(
-                self._prompt(item, handoff),
-                work_session_id(item["id"], int(item.get("attempts") or 1)),
-                first=True, authority="work", settings_path=str(settings_path),
-                binary=str(claude),
+                prompt, session_id, first=first, authority="work", settings_path=str(settings_path),
+                binary=str(claude), file_only=file_only,
             )
             env = {
                 "HOME": entry.pw_dir,
@@ -2504,17 +2575,25 @@ class WorkDispatcher:
                 "ALLOW_HEADLESS_AGENT": "1",
                 "PYTHONPATH": str(hook_path.parents[2]),
             }
-            timeout = min(WORK_TURN_TIMEOUT_S, self._row_deadline(item) - self._now())
+            timeout = min(WORK_TURN_TIMEOUT_S, deadline - self._now())
             if timeout <= 0 or self._stop.is_set():
                 return False
+            if on_launch is not None:
+                on_launch()
             result = self._launcher.run_turn(worker_user=worker_user, home=entry.pw_dir,
                                              workdir=handoff, argv=argv, env=env,
                                              timeout=timeout, cancel=self._stop)
         except Exception as exc:  # noqa: BLE001 - the boundary may fail in any way
             log_exc(logger, "work turn", exc)
             return False
-        finally:
-            pass
+        if (file_only and not first and result.get("exit") == 1 and not result.get("timeout")
+                and (result.get("stderr") or b"").strip() ==
+                f"No conversation found with session ID: {session_id}".encode()
+                and self._clear_slot(worker_user)):
+            # An interrupted first launch may not have saved its session.
+            # Only Claude's explicit missing-session error permits creating the SAME id.
+            return self.run_isolated_turn(prompt, session_id, first=True, handoff=handoff,
+                                          deadline=deadline, file_only=True, on_launch=on_launch)
         stdout = result.get("stdout") or b""
         if isinstance(stdout, bytes):
             stdout = stdout.decode("utf-8", "replace")
