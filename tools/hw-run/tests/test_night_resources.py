@@ -29,7 +29,7 @@ def test_admission(monkeypatch):
     permit = SimpleNamespace(plan_add=lambda *a, **k: {"id": "p"}, run_result=run)
     assert runner.execute(permit, 1800, ["-q"], datetime(2026, 12, 12, 12, tzinfo=night.PARIS)) == 124
     assert not seen
-    assert runner.execute(permit, 1800, ["-q"], datetime(2026, 12, 12, 2, tzinfo=night.PARIS)) == 124
+    assert runner.execute(permit, 1800, ["-q"], datetime(2026, 12, 12, 2, tzinfo=night.PARIS)) == runner.CAPACITY_RC
     kind, argv, kwargs = seen.pop()
     assert kind == "tests" and argv[1:3] == ["-m", "pytest"]
     assert kwargs["plan_token"] == "p"
@@ -91,3 +91,23 @@ def test_smoke_requires_owned_slot_and_verifies_release(monkeypatch, capsys):
     permit._read_record = lambda *_: {"pid": 21}
     assert runner.admission_smoke(permit) == 1
     assert "remains held" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("budget, wait, runtime", [(600, 150, 390), (1800, 300, 1440), (2400, 600, 1740), (5400, 3600, 1740)])
+def test_queue_wait_is_separate_from_test_runtime(budget, wait, runtime):
+    seen = []
+    permit = SimpleNamespace(plan_add=lambda *a, **k: {"id": "p"},
+                             run_result=lambda *a, **k: seen.append(k) or (0, False))
+    assert runner.execute(permit, budget, [], datetime(2026, 12, 12, 0, tzinfo=night.PARIS)) == 0
+    assert (seen[0]["timeout_s"], seen[0]["max_runtime_s"]) == (wait, runtime)
+
+
+@pytest.mark.parametrize("result, rc", [((124, True), runner.CAPACITY_RC), ((124, False), 124), ((1, False), 1)])
+def test_full_queue_is_not_a_slow_test_run(result, rc):
+    permit = SimpleNamespace(plan_add=lambda *a, **k: {"id": "p"}, run_result=lambda *a, **k: result)
+    assert runner.execute(permit, 5400, [], datetime(2026, 12, 12, 0, tzinfo=night.PARIS)) == rc
+
+
+def test_full_night_leaves_an_hour_for_the_queue(monkeypatch):
+    monkeypatch.setattr(night, "_now", lambda: 0)
+    assert night._test_timeout(6 * 3600) == runner.RUN_MAX_S + runner.WAIT_MAX_S

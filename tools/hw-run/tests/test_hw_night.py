@@ -953,7 +953,7 @@ def test_each_step_is_gated_with_own_time_budget(workroot, repo, monkeypatch):
     assert out["accepted"] == 0  # правка сохранена в worktree, но без push: публикация не удалась, не принята
     assert "не успел" in read_iterations()[-1]["reason"]
     red_runs = [r for r in runs if r["argv"][1:3] == ["-m", "pytest"] and "--collect-only" not in r["argv"] and "-base" in (r["cwd"] or "")]
-    assert red_runs and red_runs[0]["timeout"] == 30 * 60
+    assert red_runs and red_runs[0]["timeout"] == hw_night.RUN_MAX_S + hw_night.WAIT_MAX_S
 
 
 def test_green_tests_abandoned_when_time_run_out_mid_iteration(workroot, repo, monkeypatch):
@@ -1947,3 +1947,51 @@ def test_branch_timeout_stops_without_rerunning_full_suite(workroot, repo, monke
     assert read_iterations()[-1]["skip_code"] == "branch_timeout"
     assert sum(any(arg.endswith("-branch.xml") for arg in call) for call in calls) == 1
     assert not any("push" in call for call in calls)
+
+
+GOOD_FIX = {"good-edit": {"files": {
+    "tools/hw-run/hw_events.py": "# журнал исправлен\n",
+    "tools/hw-run/tests/test_nightfix.py": "def test_new():\n    assert True\n"}}}
+
+
+def test_failed_push_names_the_check_and_keeps_a_log(workroot, repo, monkeypatch):
+    fake_clock(monkeypatch)
+    why = "pre-push: ошибка проверки manifest_sha.py для refs/heads/x, отправка отменена"
+    make_executor(monkeypatch, repo, worker=GOOD_FIX,
+                  push=(1, "подробности проверки\n", why + "\nerror: failed to push some refs to 'x'\n"))
+    add_problem_events("trouble one")
+    first = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
+    assert read_iterations()[-1]["reason"] == f"push не удался ({why})"
+    log = Path(first["report"]).with_name("pytest-1-push.log").read_text(encoding="utf-8")
+    assert "подробности проверки" in log and "failed to push" in log
+    assert hw_night._push_failure(124, "") == "не уложился во время"
+
+
+@pytest.mark.parametrize("rcs", [{"basepre": 75}, {"red": 75, "green": 0}, {"red": 1, "green": 75}])
+def test_full_queue_is_reported_as_queue_at_every_step(workroot, repo, monkeypatch, rcs):
+    fake_clock(monkeypatch)
+    make_executor(monkeypatch, repo, pytest_rc=rcs, worker=GOOD_FIX)
+    add_problem_events("trouble one")
+    result = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
+    record = read_iterations()[-1]
+    assert result["stopped"] == record["reason"] == hw_night.TEST_QUEUE
+    assert record["skip_code"] == "queue_timeout"
+    assert not hw_night._cooldown_sigs("2026-01-16")
+
+
+def test_long_queue_before_the_worker_is_not_a_worker_failure(workroot, repo, monkeypatch):
+    clock = fake_clock(monkeypatch)
+    calls = make_executor(monkeypatch, repo, worker=GOOD_FIX, clock=clock, pytest_advance=55 * 60)
+    add_problem_events("trouble one")
+    result = hw_night.run_night(deadline_in="65m", worker_cmd="good-edit", dry_run=False, repo=str(repo))
+    record = read_iterations()[-1]
+    assert not any(cmd[0] == "good-edit" for cmd in calls)
+    assert result["stopped"] == hw_night.WORKER_NO_TIME and result["reverted"] == 0
+    assert record["skip_code"] == "no_time" and not hw_night._cooldown_sigs("2026-01-16")
+
+
+def test_duty_line_is_in_the_report_once_named(workroot, repo, monkeypatch):
+    monkeypatch.setattr(hw_night, "_run_duties", lambda **_: {"ran": [
+        {"name": "tmp-clean", "ok": True, "note": "tmp-clean: удалено 5"}, {"name": "other", "ok": True}]})
+    out = hw_night.run_night(deadline_in="6h", worker_cmd="w", dry_run=False, repo=str(repo))
+    assert "\n  - tmp-clean: удалено 5\n" in Path(out["report"]).read_text(encoding="utf-8")

@@ -7,6 +7,11 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 
+CAPACITY_RC = 75  # EX_TEMPFAIL: слот не получен, pytest не запускался (124 — запускался и не уложился)
+RUN_MAX_S = 30 * 60   # сам прогон вместе с минутой на завершение дерева процессов
+WAIT_MAX_S = 60 * 60  # ожидание слота сверх времени прогона
+
+
 def execute(permit, budget, args, now):
     if 6 <= now.hour < 23:
         return 124
@@ -16,14 +21,15 @@ def execute(permit, budget, args, now):
     if now.hour == 23:
         end += timedelta(days=1)
     budget = min(budget, int(end.timestamp() - now.timestamp()))
-    wait = min(300, budget // 4)
-    runtime = budget - wait - 60
+    # Всё, что сверх полного прогона, уходит на очередь; малому бюджету — прежняя доля.
+    wait = max(min(300, budget // 4), min(WAIT_MAX_S, budget - RUN_MAX_S))
+    runtime = min(RUN_MAX_S, budget - wait) - 60
     if runtime <= 0:
         return 124
-    return _run_admitted(permit, [sys.executable, "-m", "pytest", *args], wait, runtime)
+    return _run_admitted(permit, [sys.executable, "-m", "pytest", *args], wait, runtime, CAPACITY_RC)
 
 
-def _run_admitted(permit, command, wait, runtime):
+def _run_admitted(permit, command, wait, runtime, deferred_rc=None):
     plan = permit.plan_add("tests", "night:hw-run", repo="hollywool-agents", estimate_s=runtime)
     rc, waiting = permit.run_result(
         "tests",
@@ -34,6 +40,7 @@ def _run_admitted(permit, command, wait, runtime):
     )
     if waiting:
         print("Nightly tests deferred while waiting for capacity.", file=sys.stderr)
+        return rc if deferred_rc is None else deferred_rc
     return rc
 
 

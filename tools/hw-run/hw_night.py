@@ -64,6 +64,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import hw_events
+from hw_night_tests import CAPACITY_RC, RUN_MAX_S, WAIT_MAX_S
 
 PARIS = ZoneInfo("Europe/Paris")
 WORKER_ESTIMATE_S = 40 * 60      # исполнитель под --timeout не дольше 40 мин
@@ -99,7 +100,10 @@ SUBSCRIPTION_LIMIT_TEXT = ("usage limit", "spend limit", "usage limits will rese
 NIGHT_SIG_COOLDOWN = 7             # ночей не брать сигнатуру, по которой уже открывали PR или пропускали её
 BASE_RED_PREFIX = "база красная"   # пропуск с остыванием: красная база не доказывает red→green
 BASE_TIMEOUT = "baseline pytest timeout (124), deferred until next night"
-TEST_TIMEOUTS = {BASE_TIMEOUT: "baseline_timeout", "collection timeout": "collection_timeout",
+TEST_QUEUE = "тесты не запускались: очередь не освободилась, отложено до следующей ночи"
+WORKER_NO_TIME = "не успел до дедлайна: после тестов базы не осталось времени на исполнителя"
+TEST_TIMEOUTS = {BASE_TIMEOUT: "baseline_timeout", TEST_QUEUE: "queue_timeout", WORKER_NO_TIME: "no_time",
+                 "collection timeout": "collection_timeout",
                  "red test timeout": "red_timeout", "branch timeout": "branch_timeout"}
 EMPTY_SAMPLE = "пустой образец ошибки"
 NIGHT_CONFIG_KEYS = ("repo", "worker_agent", "worker_model", "worker_effort")
@@ -435,9 +439,9 @@ def _step_timeout(deadline: float, estimate: float) -> int | None:
 
 def _test_timeout(deadline: float) -> int | None:
     # Keep the minimum admission estimate. With slack, allow up to half
-    # the full CI shard limit, including the wait for a normal tests slot.
+    # the full CI shard limit plus a separate wait for a normal tests slot.
     available = int(deadline - _now() - TAIL_RESERVE_S)
-    return min(30 * 60, available) if available >= TESTS_ESTIMATE_S else None
+    return min(RUN_MAX_S + WAIT_MAX_S, available) if available >= TESTS_ESTIMATE_S else None
 
 
 def _failed_tests(output: str) -> set[str]:
@@ -606,6 +610,8 @@ def _verify_base_green(worktree: Path, deadline: float, day_dir: Path, n: int,
     path = _write_pytest_log(day_dir, n, "basepre", [str(a) for a in argv], rc, text)
     if path and logs is not None:
         logs.append(path)
+    if rc == CAPACITY_RC:
+        return TEST_QUEUE
     if rc == 124:
         return BASE_TIMEOUT
     return f"{BASE_RED_PREFIX}: {why}"
@@ -653,13 +659,15 @@ def _verify_red_green(repo: Path, base: str, worktree: Path, files: list[str],
         argv_collect = [sys.executable, "-m", "pytest", "--collect-only", "-q", "tools/hw-run/tests",
                         f"--junitxml={_junit_path(day_dir, n, 'base-collect')}"]
         rc_collect, collected, err_collect = _run(
-            argv_collect, cwd=base_wt, timeout=min(timeout, TESTS_ESTIMATE_S)
+            argv_collect, cwd=base_wt, timeout=timeout
         )
         _scrub_junit(_junit_path(day_dir, n, "base-collect"))
         if rc_collect not in (0, 5):
             # Ненулевой код сбора — сам по себе откат; вывод сбора — след для разбора.
             saved.append(("base-collect", [str(a) for a in argv_collect],
                           rc_collect, collected + err_collect))
+            if rc_collect == CAPACITY_RC:
+                return _fail(TEST_QUEUE)
             return _fail("collection timeout" if rc_collect == 124 else "не удалось собрать тесты базы")
         try:
             changed_nodes = _changed_test_nodes(worktree, base_wt, test_files)
@@ -674,6 +682,8 @@ def _verify_red_green(repo: Path, base: str, worktree: Path, files: list[str],
         rc_red, out_red, err_red = _run(argv_red, cwd=base_wt, timeout=timeout)
         _scrub_junit(_junit_path(day_dir, n, "base"))
         saved.append(("base", [str(a) for a in argv_red], rc_red, out_red + err_red))
+        if rc_red == CAPACITY_RC:
+            return _fail(TEST_QUEUE)
         if rc_red == 124:
             return _fail("red test timeout")
         if rc_red == 0:
@@ -707,6 +717,8 @@ def _verify_red_green(repo: Path, base: str, worktree: Path, files: list[str],
             _scrub_junit(_junit_path(day_dir, n, "branch"))
             saved_branch = ("branch", [str(a) for a in argv_green], rc_branch, out_branch + err_branch)
             saved[:] = [entry for entry in saved if entry[0] != "branch"] + [saved_branch]
+            if rc_branch == CAPACITY_RC:
+                return _fail(TEST_QUEUE)
             if rc_branch == 124:
                 return _fail("branch timeout")
             if rc_branch == 0:
@@ -883,7 +895,7 @@ def _night_loop(
     elif duties.get("ran"):
         lines.append("- регулярные дела: " + ", ".join(
             f"{entry['name']} ({'успех' if entry['ok'] else 'неуспех'})" for entry in duties["ran"]))
-        lines.extend(f"  - {entry['name']}: {entry['note']}" for entry in duties["ran"] if entry.get("note"))
+        lines.extend(f"  - {entry['name']}: {entry['note'].removeprefix(entry['name'] + ': ')}" for entry in duties["ran"] if entry.get("note"))
     models_step = _run_models_step(deadline)
     if models_step is None:
         lines.append("- обзор моделей: шаг не удался; цикл продолжен")
@@ -951,6 +963,9 @@ def _night_loop(
         reason = _verify_base_green(worktree, deadline, day_dir, n, pytest_logs)
         worker_commits = None
         remote_ok = True
+        # очередь могла съесть ночь: исполнителю нужен полный срок, иначе это не его неудача
+        if reason is None and deadline - _now() < WORKER_ESTIMATE_S + TESTS_ESTIMATE_S + TAIL_RESERVE_S:
+            reason = WORKER_NO_TIME
         if reason is None:
             remaining = deadline - _now()  # прогон базы потратил время — пересчитываем
             worker_timeout = int(min(WORKER_ESTIMATE_S, remaining - TESTS_ESTIMATE_S - TAIL_RESERVE_S))
@@ -1119,6 +1134,15 @@ def _night_loop(
     }
 
 
+def _push_failure(rc: int, output: str) -> str:
+    """Причина срыва: строка самого pre-push, а не общая фраза git в конце вывода."""
+    if rc == 124:
+        return "не уложился во время"
+    rows = [row.strip() for row in output.splitlines() if row.strip()]
+    own = [row for row in rows if row.startswith("pre-push:") and "отправка отменена" in row]
+    return hw_events.scrub_secrets((own or rows or ["неизвестно"])[-1])
+
+
 def _push_and_pr(worktree: Path, branch: str, candidate: dict, day_dir: Path, n: int,
                  lines: list[str], repo: Path, deadline: float) -> tuple[bool, str]:
     """push своей ветки и PR с честным итогом: (PR создан, URL из вывода gh или
@@ -1131,8 +1155,8 @@ def _push_and_pr(worktree: Path, branch: str, candidate: dict, day_dir: Path, n:
         return False, "push не выполнен: не успел до дедлайна"
     rc_push, _out, perr = _run(["git", "-C", str(worktree), "push", "origin", branch], timeout=timeout)
     if rc_push != 0:
-        why = perr.strip().splitlines()[-1:] or ["неизвестно"]
-        return False, f"push не удался ({why[0]})"
+        _write_pytest_log(day_dir, n, "push", ["git", "push", "origin", branch], rc_push, _out + perr)
+        return False, f"push не удался ({_push_failure(rc_push, _out + perr)})"
     timeout = _step_timeout(deadline, PR_ESTIMATE_S)
     if timeout is None:
         return False, "PR не создан: не успел до дедлайна"

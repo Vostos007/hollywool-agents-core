@@ -349,10 +349,13 @@ def report(root, repo, run, now):
             if _recent(r, now)
         )
         lines.append(
-            f"- 7d baseline timeouts={signals['baseline_timeout']}, "
+            f"- 7d test queue timeouts={signals['queue_timeout']}, "
+            f"baseline timeouts={signals['baseline_timeout']}, "
             f"post-worker timeouts={signals['branch_timeout']+signals['red_timeout']+signals['collection_timeout']}, "
             f"red bases={signals['baseline_red']}, missing samples={signals['missing_sample']}."
         )
+        if signals["queue_timeout"] >= 2:
+            lines.append("- Review candidate: tests never started, the queue stayed full. Check slot holders.")
         if signals["baseline_timeout"] >= 2:
             lines.append(
                 "- Review candidate: recurring baseline timeouts. Check permit waits and run duration."
