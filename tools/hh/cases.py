@@ -44,7 +44,7 @@ RAISE_LINES = 40  # the coordinator inbox cuts a record at 60 lines
 # A row younger than this may still be inside the hh-say request that wrote it.
 IN_FLIGHT_S = 180.0
 ACK_LATE_TEXT = "Задачу завёл, передал в работу."
-LATER_TEXT = "Это ответ на первую жалобу в треде, не на более поздние сообщения."
+LATER_TEXT = "Это ответ на одну жалобу из этого треда, не на остальные сообщения."
 SEND_WHY = "ответ не уходит в Slack"
 UNREAD_WHY = "GitHub не отвечает"
 CHANGING_WHY = "задача меняется при каждой проверке, ответ не отправлен"
@@ -221,30 +221,36 @@ class CaseLoop:
 
     def _advance(self, case: dict, now: float) -> str | None:
         """Move one case; returns the reason when a person has to take it."""
-        reason = self._move(case, now)
-        # Whatever happened above, an owed ack is said, unless the answer itself may have just arrived.
-        # A younger one is being said by its own request.
-        if not _in_doubt(case) and case["ack_due"] and case["issue"] is not None and now - case["created_at"] > IN_FLIGHT_S:
+        reason, read = self._move(case, now)
+        # An owed ack is said only in a pass that read the issue: a temporary GitHub failure does
+        # not cancel it, the first pass that reads sends it. A younger one is being said by its own request.
+        if (read and not _in_doubt(case) and case["ack_due"] and case["issue"] is not None
+                and now - case["created_at"] > IN_FLIGHT_S):
             self._late_ack(case)
         return reason
 
-    def _move(self, case: dict, now: float) -> str | None:
+    def _move(self, case: dict, now: float) -> tuple[str | None, bool]:
+        """Move one case; (the reason when a person has to take it, whether the issue was read)."""
         self._set(case, tried_at=now)
         if case["issue"] is None:
-            return "задача не создана" if now - case["created_at"] > NO_ISSUE_GRACE_S else None
+            return ("задача не создана" if now - case["created_at"] > NO_ISSUE_GRACE_S else None), False
         if _in_doubt(case):  # a post was started: only the thread knows how it ended
             try:
                 self._settle(case)
             except Exception as exc:  # noqa: BLE001 - nothing is known yet, nothing is changed
                 log_exc(logger, "case thread", exc)
                 self._record("case-thread-failed", case)
-                return self._lasting(case, SEND_WHY, now)
+                return self._lasting(case, SEND_WHY, now), False
         if self._store.issue_of_another_thread(case["repo"], case["issue"], case["channel"], case["thread_ts"]):
             self._set(case, seen_at=now)  # tied so before this module: whose answer it holds, only a person knows
-            return SHARED_WHY
+            return SHARED_WHY, False
         info = self._view(case)
         if info is None:
-            return self._unread(case, now)
+            return self._unread(case, now), False
+        return self._read_case(case, info, now), True
+
+    def _read_case(self, case: dict, info: dict, now: float) -> str | None:
+        """The pass goes on with an issue it has read."""
         # seen_at: the last pass that came to an end. One that could not read, or does not know
         # whether its answer arrived, did not.
         if info["state"] == "CLOSED":
@@ -330,9 +336,17 @@ class CaseLoop:
 
     def _late_ack(self, case: dict) -> None:
         """The first reply was refused, or said the issue was not filed yet; now it is. Owed until Slack
-        took it; an unknown outcome is not repeated."""
+        took it; an unknown outcome is not repeated, nor one the thread already has."""
         try:
-            self._poster.post(case["channel"], ACK_LATE_TEXT, thread_ts=case["thread_ts"])
+            arrived = self._poster.has_block(case["channel"], case["thread_ts"], sayd.CASE_ACK_BLOCK)
+        except Exception as exc:  # noqa: BLE001 - nothing is known, nothing is said: the next pass asks again
+            log_exc(logger, "case ack lookup", exc)
+            self._record("case-thread-failed", case)
+            return
+        try:
+            if not arrived:
+                self._poster.post(case["channel"], ACK_LATE_TEXT, thread_ts=case["thread_ts"],
+                                  block_id=sayd.CASE_ACK_BLOCK)
         except SlackPostRejected:
             self._record("case-ack-rejected", case)
             return

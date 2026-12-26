@@ -436,6 +436,7 @@ CREATE TABLE IF NOT EXISTS cases (
     raised_at   REAL,
     raised_why  TEXT,
     closed_at   REAL,
+    trigger_ts  TEXT,                        -- the complaint its issue was filed for; NULL: not known (older, or hh-ticket)
     PRIMARY KEY (channel, thread_ts)
 )
 """
@@ -621,6 +622,9 @@ class Store:
                                     THEN thread_ts ELSE slack_ts(served_at) END""")
             if thread_columns and not any(column[1] == "served_at" for column in thread_columns):
                 self._backfill_thread_served_at()
+            case_columns = self._db.execute("PRAGMA table_info(cases)").fetchall()
+            if case_columns and not any(column[1] == "trigger_ts" for column in case_columns):
+                self._db.execute("ALTER TABLE cases ADD COLUMN trigger_ts TEXT")
             queue_columns = self._db.execute("PRAGMA table_info(queue)").fetchall()
             if queue_columns and not any(column[1] == "attempts" for column in queue_columns):
                 self._db.execute("ALTER TABLE queue ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
@@ -1054,8 +1058,11 @@ class Store:
         return dict(zip(keys, row))
 
     def claim_ticket(self, channel: str, thread_ts: str, repo: str, cls: str, *, now: float, worker: bool = True,
-                     ack_due: bool = False) -> str:
+                     ack_due: bool = False, trigger_ts: str | None = None) -> str:
         """ONE transaction: claim the thread's ticket slot, with its case, before any gh call.
+
+        trigger_ts: the site complaint the issue is for. The case answers it alone; another complaint
+        of the thread that already waits (an earlier claim fell) stays the coordinator's own row.
 
         Returns the row's state AFTER the claim: "claimed" when this call
         took the claim (no row existed), otherwise the existing state —
@@ -1082,8 +1089,20 @@ class Store:
                     (channel, thread_ts, repo, cls, now, now),
                 )
                 self._db.execute(
-                    "INSERT OR IGNORE INTO cases (channel, thread_ts, repo, worker, ack_due, created_at)"
-                    " VALUES (?, ?, ?, ?, ?, ?)", (channel, thread_ts, repo, int(worker), int(ack_due), now))
+                    """INSERT OR IGNORE INTO cases (channel, thread_ts, repo, worker, ack_due, created_at, trigger_ts, later)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, EXISTS (
+                           SELECT 1 FROM site_complaint_handoffs h
+                           JOIN watch_queue q ON q.channel = h.channel AND q.ts = h.trigger_ts
+                           WHERE h.channel = ? AND h.thread_ts = ? AND h.trigger_ts != ?
+                             AND h.trigger_ts NOT LIKE '%-lead'))""",  # the lead's own note is no complaint
+                    (channel, thread_ts, repo, int(worker), int(ack_due), now, trigger_ts,
+                     channel, thread_ts, trigger_ts))
+                self._db.execute(  # no case answers those: back to the digest at once
+                    """UPDATE watch_queue SET sent_at = NULL, sent_kind = NULL, digested_at = NULL, send_attempts = 0
+                       WHERE channel = ? AND sent_kind = 'case' AND ts IN (
+                           SELECT h.trigger_ts FROM site_complaint_handoffs h
+                           WHERE h.channel = ? AND h.thread_ts = ? AND h.trigger_ts != ?)""",
+                    (channel, channel, thread_ts, trigger_ts))
                 self._db.commit()
                 return "claimed"
             except BaseException:
@@ -1408,7 +1427,7 @@ class Store:
     # --- cases (the way back to the staff thread) ---------------------------
     _CASE_COLUMNS = ("channel", "thread_ts", "repo", "issue", "state", "worker", "ack_due", "later", "sending", "spent",
                      "answered_at", "created_at", "tried_at", "seen_at", "raised_at", "raised_why",
-                     "closed_at")
+                     "closed_at", "trigger_ts")
 
     def case(self, channel: str, thread_ts: str) -> dict | None:
         with self._lock:
@@ -1482,12 +1501,14 @@ class Store:
                    WHERE state = 'open' AND sent_kind = 'case' AND (? IS NULL OR created_at < ? AND NOT EXISTS (
                      SELECT 1 FROM site_complaint_handoffs h
                      JOIN cases c ON c.channel = h.channel AND c.thread_ts = h.thread_ts
-                     WHERE h.channel = watch_queue.channel AND h.trigger_ts = watch_queue.ts))""",
+                     WHERE h.channel = watch_queue.channel AND h.trigger_ts = watch_queue.ts
+                       AND (c.trigger_ts IS NULL OR c.trigger_ts = watch_queue.ts)))""",
                 (untaken_before, untaken_before))
 
     def close_settled_watch_rows(self) -> None:
         """A closed case ends the rows of its thread that came before its issue (one the watch routes itself:
-        once reported) and its reported work results (`<thread_ts>-<event>`); a later message of the thread stays with the coordinator;
+        once reported) and its reported work results (`<thread_ts>-<event>`); a later message of the thread and
+        any row the issue was not filed for stay with the coordinator;
         a watch question waits for its own answer and ends when it is resolved and reported."""
         with self._lock, self._db:
             self._db.execute(
@@ -1503,6 +1524,7 @@ class Store:
                         AND ((watch_queue.sent_at IS NOT NULL
                               AND substr(watch_queue.ts, 1, length(c.thread_ts) + 1) = c.thread_ts || '-')
                              OR (watch_queue.ts NOT LIKE '%-lead' AND watch_queue.created_at <= c.created_at
+                                 AND (c.trigger_ts IS NULL OR c.trigger_ts = watch_queue.ts)
                                  AND (watch_queue.sent_at IS NOT NULL OR NOT EXISTS (
                                      SELECT 1 FROM watch_route r WHERE r.channel = watch_queue.channel
                                      AND r.ts = watch_queue.ts))
@@ -2298,6 +2320,11 @@ class Store:
             ).fetchone()
         return str(row[0]) if row is not None and row[0] else None
 
+    def work_trigger(self, channel: str, thread_ts: str) -> str:
+        """The complaint a worker of this thread is to fix: the one its case answers, else the thread's trigger."""
+        case = self.case(channel, thread_ts)
+        return (case and case["trigger_ts"]) or self.thread_trigger(channel, thread_ts) or thread_ts
+
     def thread_reply_cursor(self, channel: str, thread_ts: str) -> str | None:
         """The thread's durable catch-up cursor: the oldest ts still owed a walk."""
         with self._lock:
@@ -2767,10 +2794,13 @@ class Store:
     def claim_site_owner_handoff(self, key: tuple[str, str, str]) -> bool:
         """Claim before sending: even an ambiguous Slack timeout must not re-tag the owner."""
         with self._lock, self._db:
-            return self._db.execute(
-                "INSERT OR IGNORE INTO site_complaint_handoffs (channel, thread_ts, trigger_ts) VALUES (?, ?, ?)",
-                key,
-            ).rowcount == 1
+            return self._claim_site_owner_handoff(key)
+
+    def _claim_site_owner_handoff(self, key: tuple[str, str, str]) -> bool:
+        return self._db.execute(
+            "INSERT OR IGNORE INTO site_complaint_handoffs (channel, thread_ts, trigger_ts) VALUES (?, ?, ?)",
+            key,
+        ).rowcount == 1
 
     def site_owner_handoff_claimed(self, key: tuple[str, str, str]) -> bool:
         with self._lock:
@@ -3086,14 +3116,19 @@ class Store:
         ).rowcount == 1
 
     def watch_enqueue_item(self, item: dict, *, now: float, carried: bool = False,
-                           later_in: str | None = None) -> bool:
+                           later_in: str | None = None, claim: tuple[str, str, str] | None = None) -> bool | None:
         """Idempotent watch_queue row (channel+ts); returns True when newly inserted.
 
         carried: a case takes it (watch_carry), so no digest may see it even for a moment.
         later_in: the thread whose case must know, in the same transaction, that this came after its ticket.
+        claim: the site handoff this row belongs to; None is returned, and nothing written, when it was
+        claimed before. One transaction: a claim without its row would lose the complaint.
         """
         with self._lock:
             try:
+                if claim is not None and not self._claim_site_owner_handoff(claim):
+                    self._db.rollback()
+                    return None
                 added = self._watch_queue_insert(item, now=now)
                 if added and carried:
                     self._watch_carry(item["channel"], item["ts"], True, now)

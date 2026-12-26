@@ -5,12 +5,14 @@ import json
 import os
 import random
 import shutil
+import sqlite3
 import time
+import types
 
 import pytest
 
 from tests.test_hh_listener import AuditSpy, FakePoster
-from tools.hh import cases, inbox, sayd
+from tools.hh import cases, inbox, sayd, workrun
 from tools.hh import store as store_mod
 from tools.hh.slack_ops import Slack as RealSlack
 from tools.hh.slack_ops import SlackError, SlackPostRejected
@@ -196,6 +198,51 @@ def test_no_issue_means_no_promise_then_a_late_ack(world):
     for _ in range(4):
         world.tick()
     assert world.slack.texts == [sayd.SITE_PENDING_ACK, cases.ACK_LATE_TEXT]
+
+
+def test_a_filed_issue_is_not_denied_when_its_row_cannot_be_marked(world, monkeypatch):
+    def broken(*_, **__):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(world.store, "watch_carry", broken)
+    world.complain()
+    assert world.issue["state"] == "OPEN" and world.slack.texts == [sayd.SITE_DIGEST_ACK]
+
+
+def test_a_handoff_cut_before_its_row_is_taken_again(world, monkeypatch):
+    class Killed(BaseException):
+        pass
+
+    real = world.store._watch_queue_insert
+
+    def killed(*_, **__):
+        raise Killed
+
+    monkeypatch.setattr(world.store, "_watch_queue_insert", killed)
+    with pytest.raises(Killed):
+        world.complain()
+    monkeypatch.setattr(world.store, "_watch_queue_insert", real)
+    monkeypatch.setattr(world, "admit", lambda _ts: None)  # admitted before the cut
+    assert world.complain() == {"ok": True}
+    assert world.slack.texts == [sayd.SITE_DIGEST_ACK]
+
+
+def test_a_sent_ack_whose_record_failed_is_not_said_again(world, monkeypatch):
+    real, broken = world.store.case_set, [True]
+
+    def case_set(channel, thread_ts, **values):
+        if broken and values.get("ack_due") == 0:
+            broken.clear()
+            raise sqlite3.OperationalError("disk I/O error")
+        return real(channel, thread_ts, **values)
+
+    monkeypatch.setattr(world.store, "case_set", case_set)
+    world.complain()
+    assert not broken and world.store.case(SITE, ROOT)["ack_due"] == 1
+    for _ in range(4):
+        world.tick(200)
+    assert world.slack.texts == [sayd.SITE_DIGEST_ACK]
+    assert world.store.case(SITE, ROOT)["ack_due"] == 0
 
 
 @pytest.mark.parametrize("comments, login", [((), "Vostos007"), (("готово",), "Vostos007"),
@@ -823,6 +870,18 @@ def test_a_rejected_ack_keeps_one_issue_and_is_said_later(world):
     assert world.slack.texts == [cases.ACK_LATE_TEXT]
 
 
+def test_a_late_ack_waits_for_a_pass_that_reads_the_issue(world):
+    world.slack.reject = True
+    world.complain()
+    world.slack.reject = False
+    world.gh.down.add("view")  # the issue is unreadable: GitHub answers nothing
+    world.tick(cases.IN_FLIGHT_S + 1)
+    assert world.slack.texts == [] and world.store.case(SITE, ROOT)["ack_due"] == 1
+    world.gh.down.clear()
+    world.tick()  # the first pass that reads the issue says the owed ack
+    assert world.slack.texts == [cases.ACK_LATE_TEXT]
+
+
 def test_an_issue_without_its_label_is_still_found(world):
     real = world.gh.run
 
@@ -922,6 +981,89 @@ def test_a_later_message_is_the_coordinators_own_row(world):
     world.store.watch_mark_sent([(SITE, LATER)], kind="digest", now=time.time())
     world.tick()
     assert [r["ts"] for r in world.rows()] == [LATER]  # its own answer is not this one
+
+
+@pytest.mark.parametrize("heals, waited, answered", [
+    ("before the second", cases.IN_FLIGHT_S + 1, LATER),  # the second complaint files the case itself
+    ("after both", cases.IN_FLIGHT_S + 1, ROOT),
+    ("after both", cases.WORKER_GRACE_S + 60, ROOT),  # the rows are back with the digest by then
+])
+def test_an_answer_closes_only_the_complaint_its_issue_was_filed_for(world, monkeypatch, heals, waited, answered):
+    with monkeypatch.context() as broken:
+        broken.setattr(world.store, "claim_ticket", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("db busy")))
+        assert world.complain() == {"ok": True}
+        assert world.store.ticket_row(SITE, ROOT) is None
+        if heals == "after both":
+            assert world.complain(LATER, turn="T2") == {"ok": True}
+    if heals == "before the second":
+        assert world.complain(LATER, turn="T2") == {"ok": True}
+    world.tick(waited)
+    other = ROOT if answered == LATER else LATER
+    assert world.store.case(SITE, ROOT)["trigger_ts"] == answered
+    if waited < cases.WORKER_GRACE_S:  # else the digest has said it already
+        assert [r["ts"] for r in world.store.watch_queue_items(undigested=True)] == [other]
+    item = world.store.work_item(SITE, ROOT)
+    assert item["state"] == "queued"
+    staff = [{"type": "message", "user": "U1", "ts": ts, "text": text}
+             for ts, text in ((ROOT, "Сломан фильтр"), (LATER, "Не работает оплата"))]
+    dispatcher = types.SimpleNamespace(_store=world.store, _bot_user="UBOT",
+                                       _replies=lambda *a: {"ok": True, "messages": staff})
+    told = workrun.WorkDispatcher._complaint(dispatcher, item).decode()  # the worker fixes what the answer is about
+    assert ("Жалоба: Сломан фильтр" in told) is (answered == ROOT)
+    assert ("Жалоба: Не работает оплата" in told) is (answered == LATER)
+    assert workrun.WorkDispatcher._provenance_failure(dispatcher, item) is None
+    world.close("hh-reply: Исправили.")
+    world.tick()
+    assert world.slack.texts[-1] == f"Исправили.\n\n{cases.LATER_TEXT}"
+    assert [r["ts"] for r in world.rows()] == [other]
+
+
+def test_a_late_ack_whose_mark_was_not_saved_is_not_said_again(world, monkeypatch):
+    world.slack.reject = True
+    world.complain()
+    world.slack.reject = False
+    real = world.store.case_set
+
+    def broken(*key, **values):
+        if values.get("ack_due") == 0:
+            raise RuntimeError("db busy")
+        return real(*key, **values)
+    with monkeypatch.context() as patch:
+        patch.setattr(world.store, "case_set", broken)
+        world.tick(cases.IN_FLIGHT_S + 1)
+    assert world.store.case(SITE, ROOT)["ack_due"] == 1
+    world.tick()
+    assert world.slack.texts == [cases.ACK_LATE_TEXT] and world.store.case(SITE, ROOT)["ack_due"] == 0
+
+
+def test_a_complaint_recorded_without_its_thread_is_not_closed_by_another_answer(world):
+    world.store.watch_enqueue_item({"channel": SITE, "ts": ROOT, "who": "", "summary": "жалоба", "permalink": "p",
+                                    "route": "owner", "urgency": "later"}, now=world.clock - 60)  # no handoff names it
+    world.complain(LATER)
+    world.close("hh-reply: Исправили.")
+    world.tick()
+    assert [r["ts"] for r in world.rows()] == [ROOT]
+
+
+def test_a_database_without_the_filed_complaint_opens_and_keeps_the_old_rule(world, tmp_path):
+    world.complain()
+    with world.store._lock, world.store._db:
+        world.store._db.execute("ALTER TABLE cases DROP COLUMN trigger_ts")
+    old = store_mod.Store(tmp_path / "state.db")
+    assert old.case(SITE, ROOT)["trigger_ts"] is None
+    old.case_set(SITE, ROOT, state="closed")
+    old.close_settled_watch_rows()
+    assert old.watch_queue_items() == []
+
+
+def test_a_complaint_written_as_a_reply_is_closed_while_a_later_one_stays(world):
+    third = "1797000300.000002"
+    world.complain(LATER)  # the complaint itself answers somebody's message: its row is not the thread's root
+    world.complain(third, turn="T2")
+    world.close("hh-reply: Исправили.")
+    world.tick(cases.IN_FLIGHT_S + 1)
+    world.tick()
+    assert [r["ts"] for r in world.rows()] == [third]
 
 
 def test_a_message_after_the_answer_touches_neither_issue_nor_case(world):
@@ -1706,9 +1848,9 @@ def _checked_run(world, path, stop_at):
     (answer,) = [text for text in world.slack.texts if text.startswith("Готово.")]
     case = world.store.case(SITE, ROOT)
     assert case["state"] == "closed"
-    # What is still open came after the issue: the digest shows it and the answer says so.
+    # What is still open is not what the issue was filed for: the digest shows it and the answer says so.
     left = world.rows()
-    assert {row["ts"] for row in left} <= {LATER}
+    assert {row["ts"] for row in left} <= {ROOT, LATER} - {case["trigger_ts"] or ROOT}
     assert world.store.watch_queue_items(undigested=True) == left
     assert not left or path != "two" or cases.LATER_TEXT in answer
     return count[0]
@@ -1769,7 +1911,7 @@ def _any_order(world, seed):
 
     def sent():
         return [block["block_id"] for (_, message) in _messages(world) for block in message["blocks"]
-                if block["block_id"]]
+                if block["block_id"] and block["block_id"] != sayd.CASE_ACK_BLOCK]
 
     def check():
         order = [int(name.rsplit("_", 1)[1]) for name in sent()]
@@ -1777,8 +1919,7 @@ def _any_order(world, seed):
         texts = world.slack.texts
         first = next((n for n, text in enumerate(texts) if text.startswith("Ответ")), len(texts))
         assert not {sayd.SITE_DIGEST_ACK, cases.ACK_LATE_TEXT} & set(texts[first:]), (texts, log)
-        # A stop between an ack and its record may say it twice, nothing else may.
-        assert len(texts) - len(order) <= 1 + ("stop" in log), (texts, log)
+        assert len(texts) - len(order) <= 1, ("an ack said twice", texts, log)
 
     def do(event):
         if event == "say":

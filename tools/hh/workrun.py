@@ -2142,7 +2142,7 @@ class WorkDispatcher:
 
     def _complaint(self, item: dict) -> bytes | None:
         channel, thread_ts = item["channel"], item["thread_ts"]
-        trigger = self._store.thread_trigger(channel, thread_ts) or thread_ts
+        trigger = self._store.work_trigger(channel, thread_ts)
         try:
             return complaint.snapshot(self._replies, channel=channel, thread_ts=thread_ts,
                                       trigger_ts=trigger, bot_user=self._bot_user)
@@ -2670,7 +2670,7 @@ class WorkDispatcher:
         """The thread's newest HUMAN ts (the trigger included) from the RAW
         pages; raises SlackError when the walk itself is broken."""
         channel, thread_ts = item["channel"], item["thread_ts"]
-        trigger = self._store.thread_trigger(channel, thread_ts) or thread_ts
+        trigger = self._store.work_trigger(channel, thread_ts)
         return complaint.last_human_ts(self._replies, channel=channel,
                                        thread_ts=thread_ts, trigger_ts=trigger,
                                        bot_user=self._bot_user)
@@ -2770,7 +2770,7 @@ class WorkDispatcher:
         R2 fix 6: the stored class is compared too — a provenance row whose
         class disagrees with the item's is a conflicting record → refused."""
         channel, thread_ts = item["channel"], item["thread_ts"]
-        trigger = self._store.thread_trigger(channel, thread_ts) or thread_ts
+        trigger = self._store.work_trigger(channel, thread_ts)
         provenance = self._store.admission_provenance(channel, trigger)
         if provenance is None:
             return "missing"
