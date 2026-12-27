@@ -894,7 +894,8 @@ class _Builder:
         elif last == "setitem" and len(args) > 2 and _chain(args[0]) == "os.environ" \
                 and isinstance(args[1], ast.Constant) and isinstance(args[1].value, str):
             self._env_set(f"os.environ[{args[1].value!r}]", args[2], scope)
-        elif last == "update" and args and _chain(node.func.value) == "os.environ" and isinstance(args[0], ast.Dict):
+        elif last == "update" and args and isinstance(node.func, ast.Attribute) \
+                and _chain(node.func.value) == "os.environ" and isinstance(args[0], ast.Dict):
             for key, value in zip(args[0].keys, args[0].values):
                 if isinstance(key, ast.Constant) and isinstance(key.value, str):
                     self._env_set(f"os.environ[{key.value!r}]", value, scope)
@@ -1291,7 +1292,8 @@ class _Builder:
                 else owner if owner is not None else next(iter(node.args), None)
             return self._eval(target)
         if last in {"join", "joinpath"}:
-            return self._fold(([fn.value] if last == "joinpath" else []) + node.args)
+            return self._fold(([fn.value] if last == "joinpath" and isinstance(fn, ast.Attribute) else [])
+                              + node.args)
         if last == "dirname" and node.args:
             return self._shift(node.args[0], 1, "dirname", node)
         return [Cand("", "repo")] if last in {"cwd", "getcwd"} else None  # каталог запуска — корень репозитория

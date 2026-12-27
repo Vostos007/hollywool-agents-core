@@ -829,6 +829,45 @@ def test_value_known_to_come_from_outside_or_from_a_literal_is_not_unresolved(re
     assert "tests/test_ok.py" not in graph._uncertain_tests(), graph._uncertain_tests()
 
 
+def test_plain_update_call_is_not_environ_and_does_not_break_the_map(repo):
+    """Простой вызов update(row, **values) — не os.environ.update: разбор не падает, окружение не
+    связывается, отбор идёт дальше по обычным правилам (issue #1176: 'Name' object has no attribute
+    'value' обрывал всю карту)."""
+    extra = {"tests/test_update.py": (
+        "def update(row, **values):\n"
+        "    row.update(values)\n"
+        "    return row\n\n\n"
+        "def test_update():\n"
+        "    return update({'k': 1}, k=2)\n")}
+    graph = build(repo, extra)
+    assert "tests/test_update.py" not in graph._uncertain_tests(), graph._uncertain_tests()
+    assert graph.select(["data/x.json"]).selected == ["tests/test_b.py"]
+
+
+def test_environ_update_with_literal_dict_still_binds_keys(repo):
+    """os.environ.update({'K': 'data/x.json'}) — работает как раньше: ключ связан, литерал читается."""
+    extra = {"tests/test_ok.py": (
+        "import os\n\n" "os.environ.update({'K': 'data/x.json'})\n\n\n"
+        "def test_ok():\n"
+        "    return open(os.environ['K']).read()\n")}
+    graph = build(repo, extra)
+    assert "tests/test_ok.py" not in graph._uncertain_tests(), graph._uncertain_tests()
+    assert graph.select(["data/x.json"]).selected == ["tests/test_b.py", "tests/test_ok.py"]
+
+
+def test_bare_joinpath_call_does_not_break_the_map(repo):
+    """Простой вызов joinpath(...) без получателя — не метод пути: разбор не падает, аргументы
+    собираются как у join, отбор продолжается."""
+    extra = {"tests/test_join.py": (
+        "def joinpath(*parts):\n"
+        "    return '/'.join(parts)\n\n\n"
+        "def test_join():\n"
+        "    return open(joinpath('data', 'x.json')).read()\n")}
+    graph = build(repo, extra)
+    assert "tests/test_join.py" not in graph._uncertain_tests(), graph._uncertain_tests()
+    assert graph.select(["data/x.json"]).selected == ["tests/test_b.py", "tests/test_join.py"]
+
+
 def test_path_constant_of_a_repo_module_is_followed_into_the_test(repo):
     """mod.HOOK — константа-путь другого модуля: тест, подавший её интерпретатору, читает этот файл."""
     files = dict(SEEN[[name for name, _ in SEEN].index("module-path-constant")][1])
