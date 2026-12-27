@@ -545,6 +545,38 @@ def test_other_user_in_unmapped_bot_thread_gets_report_authority(tmp_path):
     assert runner.calls == ["general"] and len(poster.reactions) == 1
 
 
+@pytest.mark.parametrize("text, outcome", [
+    ("<@U0AGHT3CMGC> посмотри пожалуйста", "not-model"),
+    ("<@U0AGHT3CMGC|Светлана> посмотри пожалуйста", "not-model"),
+    (f"<@U0AGHT3CMGC> <@{BOT}> посмотрите", "queued"),
+    ("спросили у <@U0AGHT3CMGC>, скидка 15%", "queued"),
+    ("скидка всё ещё 10%", "queued"),
+])
+def test_thread_reply_addressed_to_another_person_gets_no_answer(tmp_path, text, outcome):
+    # Given a thread the bot already serves, in an intake channel
+    eng, st, poster, runner, _ = make_listener(tmp_path)
+    st.remember_thread(_HH_INTAKE, "10.0", "loyalty-intake", trigger_ts="10.0")
+    event = mention_event(type="message", user="USTAFF", channel=_HH_INTAKE,
+                          channel_type="channel", thread_ts="10.0", ts="11.0", text=text)
+    # Then only a reply that opens with another person's tag, without ours, stays unanswered.
+    assert eng.handle_envelope("E-OTHER-TAG", event) == outcome
+    assert bool(runner.calls) is (outcome == "queued")
+    assert len(poster.reactions) == (1 if outcome == "queued" else 0)
+
+
+@pytest.mark.parametrize("extra", [
+    {"channel": _HH_INTAKE, "channel_type": "channel", "ts": "11.0"},
+    {"channel": "D1", "channel_type": "im", "ts": "11.0", "thread_ts": "10.0"},
+])
+def test_tag_of_another_person_outside_a_channel_thread_still_reaches_the_bot(tmp_path, extra):
+    # Given a new intake message or a DM that opens with a colleague's tag
+    eng, st, _poster, runner, _ = make_listener(tmp_path)
+    event = mention_event(type="message", user="USTAFF", text="<@U0AGHT3CMGC> просит проверить баллы", **extra)
+    # Then it is still a request to the bot.
+    assert eng.handle_envelope("E-TOP", event) == "queued"
+    assert runner.calls
+
+
 def test_mention_delivered_as_app_mention_and_message_is_one_turn(tmp_path):
     # Given Slack delivers the same mentioned message twice under two event
     # ids (app_mention, then a plain message with the same channel and ts)

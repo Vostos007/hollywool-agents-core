@@ -467,6 +467,8 @@ def test_given_stderr_overflow_when_ssh_runs_then_stderr_capped_and_truncated(tm
     ({"exit": 255, "stdout": b"", "stderr": b"something completely else", "timeout": False},
      "ssh-error"),
     ({"exit": 0, "stdout": b"{}", "stderr": b"", "timeout": False}, None),
+    # An answered op stays a success whatever ssh printed next to it.
+    ({"exit": 0, "stdout": b"{}", "stderr": b"some ssh notice about ops.example", "timeout": False}, None),
 ])
 def test_given_ssh_stderr_when_rendered_then_only_fixed_kind_never_raw_text(result, kind):
     # Given a finished op whose ssh stderr carries secrets (the key path, the host)

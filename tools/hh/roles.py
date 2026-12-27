@@ -273,6 +273,21 @@ def strip_leading_mention(text: object, bot_user: object) -> str:
     return text
 
 
+_LEADING_USER_TAG_RE = re.compile(r"\s*<@([A-Z0-9]+)(?:\|[^<>]*)?>")
+
+
+def addresses_someone_else(text: object, bot_user: object) -> bool:
+    """The message opens with a tag of another person and never tags the bot.
+
+    Doubt (no text, the bot's own id unknown) is False: the bot still answers.
+    """
+    if not isinstance(text, str) or not isinstance(bot_user, str) or not bot_user:
+        return False
+    if _LEADING_USER_TAG_RE.match(text) is None:
+        return False
+    return re.search(rf"<@{re.escape(bot_user)}(?:\|[^<>]*)?>", text) is None
+
+
 # --- Fixed notice for a limited user's action ask -----------------------------
 
 def _config_id(config: Mapping, key: str) -> str:

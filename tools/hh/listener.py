@@ -401,6 +401,14 @@ class Listener:
         # in. Nothing is claimed before this gate, so the plain copy of a
         # mention cannot swallow the mention itself.
         reaches = owned or self._reaches_model(event, channel)
+        if (reaches and not owned and event.get("channel_type") != "im"
+                and (event.get("thread_ts") or ts) != ts
+                and roles.addresses_someone_else(event.get("text"), self.bot_user)):
+            # «@Светлана, посмотри» in a thread the bot serves is for her:
+            # no turn, no watch triage, no reaction.
+            self.store.finish_inbox(event_key)
+            self.audit.record("not-model", event_id=event_key)
+            return "not-model", None
         if not reaches and self.watcher is not None and self.watcher.applies(event):
             # Watch mode (26.11.2026): observe only. The code classifier
             # decides; a candidate waits for its triage batch. Nothing is

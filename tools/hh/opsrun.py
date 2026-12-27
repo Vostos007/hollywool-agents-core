@@ -494,8 +494,10 @@ def render_block(spec: dict, result: dict) -> str:
     lines.append(_escape(json.dumps(
         {"payload": payload}, ensure_ascii=False, separators=(",", ":"))))
     # ssh stderr reaches the model ONLY as one fixed kind, never as text
-    # (P2 SECURITY: the text can reveal the key path).
-    kind = stderr_kind(result)
+    # (P2 SECURITY: the text can reveal the key path). An answered op (exit 0)
+    # has no failure to report: ssh may print a notice there, and showing it as
+    # an error made the bot tell staff that a finished check had failed.
+    kind = stderr_kind(result) if result["exit"] != 0 or result["timeout"] else None
     if kind is not None:
         lines.append(_escape(json.dumps(
             {"stderr_kind": kind}, ensure_ascii=False, separators=(",", ":"))))

@@ -255,6 +255,22 @@ def test_follow_up_in_a_bot_thread_keeps_the_thread_path(tmp_path):
     assert st.watch_pending_rows() == []
 
 
+def test_follow_up_for_another_person_in_a_bot_thread_calls_no_model(tmp_path):
+    eng, st, poster, runner, _a, triage, clock = setup(tmp_path)
+    st.remember_thread(WORK, "900.000001", "general", trigger_ts="900.000001")
+    text = "<@U0AGHT3CMGC> помоги, ошибка, не работает скидка?"
+    eng.receive("E1", msg(text, ts="1000.000001", thread_ts="900.000001"))
+    assert drain(eng) == [("E1", "not-model")]
+    clock.t += 1000
+    eng.watcher.run_due()
+    assert triage.calls == [] and st.watch_pending_rows() == [] and st.watch_queue_items() == []
+    assert runner.calls == [] and no_slack_writes(poster)
+    # Outside the bot's threads watch mode still observes the same words.
+    eng.receive("E2", msg(text, ts="1000.000002", thread_ts="800.000001"))
+    assert drain(eng) != [("E2", "not-model")]
+    assert len(st.watch_pending_rows()) == 1
+
+
 # --- the sink -----------------------------------------------------------------------
 def _digest(st, audit, clock, sent, mode):
     from tools.hh import digest as digest_mod
