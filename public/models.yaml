@@ -60,7 +60,8 @@ models:
     runtimes: [codex, api, pi]
     paid_runtimes: [api]
   gpt-6.2-sol:
-    runtimes: [codex, pi]
+    runtimes: [codex, pi, hermes]
+    paid_runtimes: [hermes]
   gpt-6-astra:
     runtimes: [codex, pi]
   gpt-6.2-astra:

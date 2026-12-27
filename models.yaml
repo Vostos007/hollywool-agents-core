@@ -73,8 +73,9 @@ models:
   gpt-6.1-sol:
     runtimes: [codex, api, pi]
     paid_runtimes: [api]
-  gpt-6.2-sol:   # 18.11.2026: codex с 0.170.0, pi; api не проверялся
-    runtimes: [codex, pi]
+  gpt-6.2-sol:
+    runtimes: [codex, pi, hermes]
+    paid_runtimes: [hermes]
   gpt-6-astra:
     runtimes: [codex, pi]
   gpt-6.2-astra:   # 18.11.2026: codex с 0.170.0, pi; api не проверялся
