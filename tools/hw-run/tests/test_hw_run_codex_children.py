@@ -112,6 +112,63 @@ def test_unusable_last_counter_keeps_the_previous_measurement(tmp_path):
     assert usage["partial"] is True and usage["totals"]["total"] == 150 + 14
 
 
+@pytest.mark.parametrize("counter", [None, "totals", 5, [1, 2]])
+def test_declared_non_object_counter_is_partial_but_measured_kept(tmp_path, counter):
+    """total_token_usage объявлен, но не объект (строка/число/список/None): измерения в
+    событии нет, попытка помечается неполной, прежнее годное измерение сохраняется."""
+    home = tmp_path / "codex-home"
+    event = {"type": "event_msg", "payload": {"type": "token_count",
+                                              "info": {"total_token_usage": counter}}}
+    rollout(home, "child-1", meta("child-1", "root-1"), tokens(10, 4), event)
+    usage = child_usage(home)
+    assert usage["partial"] is True and usage["child_sessions"] == 1
+    assert usage["totals"]["total"] == 150 + 14
+
+
+@pytest.mark.parametrize("info", [None, "absent"])
+def test_token_count_without_info_is_an_ordinary_event_not_partial(tmp_path, info):
+    """token_count с info: null или без info — обычные события Codex (лимиты): попытку
+    неполной они не делают (ограда от расширения фильтра битых счётчиков на них)."""
+    home = tmp_path / "codex-home"
+    event = {"type": "event_msg", "payload": {"type": "token_count"}}
+    if info is None:
+        event["payload"]["info"] = None
+    rollout(home, "child-1", meta("child-1", "root-1"), tokens(10, 4), event)
+    usage = child_usage(home)
+    assert usage == {"version": 1, "partial": False, "child_sessions": 1,
+                     "totals": {"input": 110, "cache_read": 20, "cache_write": 0,
+                                "output": 34, "reasoning_in_output": 6, "total": 164}}
+
+
+@pytest.mark.parametrize("declared, partial", [(26, False), (999, True)])
+def test_rollout_declared_total_tokens_is_cross_checked(tmp_path, declared, partial):
+    """total_tokens в счётчике потомка сверяется с input_tokens + output_tokens (как
+    declared_total у Pi): расхождение — негодный счётчик, прежнее измерение сохраняется."""
+    home = tmp_path / "codex-home"
+    last = tokens(20, 6)
+    last["payload"]["info"]["total_token_usage"]["total_tokens"] = declared
+    rollout(home, "child-1", meta("child-1", "root-1"), tokens(10, 4), last)
+    usage = child_usage(home)
+    assert usage["partial"] is partial and usage["child_sessions"] == 1
+    assert usage["totals"]["total"] == 150 + (14 if partial else 26)
+
+
+def test_overlong_session_meta_head_is_partial_but_measured_kept(tmp_path):
+    """Первая строка session_meta длиннее предела чтения опознания: сессия не опознается
+    (ValueError), вызывающий ставит partial; измеренный потомок сохраняется."""
+    home = tmp_path / "codex-home"
+    rollout(home, "child-1", meta("child-1", "root-1"), tokens(10, 4))
+    big = meta("big-1", "root-1")
+    big["payload"]["instructions"] = "x" * (hw_run.CODEX_ROLLOUT_LINE_LIMIT + 1)
+    path = home / "sessions/2026/11/30/rollout-2026-big-1.jsonl"
+    path.write_text(json.dumps(big) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        hw_run._codex_rollout_link(path)
+    usage = child_usage(home)
+    assert usage["partial"] is True and usage["child_sessions"] == 1
+    assert usage["totals"]["total"] == 150 + 14
+
+
 def test_relative_codex_home_is_read_from_the_job_folder(tmp_path):
     env = {"CODEX_HOME": "own"}
     assert hw_run._codex_sessions_home(env, [], tmp_path / "job", tmp_path / "wd") == tmp_path / "wd" / "own"

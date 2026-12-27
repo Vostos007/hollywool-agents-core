@@ -7936,9 +7936,10 @@ def _codex_rollout_tokens(path: Path) -> tuple[tuple | None, bool]:
     payload.info.total_token_usage (накопительный счётчик сессии, у fork-сессий с нуля),
     нормализуется той же codex_usage. Файл читается построчно в пределах общего предела файла:
     JSON разбирается только у строк-кандидатов ("token_count" в начале строки), длинные строки
-    текста инструмента — обычное дело — не разбираются и измерение не портят. Битая строка-
-    кандидат, недоступный или недочитанный файл — флаг True: измеренное сохраняется, попытка
-    помечается неполной."""
+    текста инструмента — обычное дело — не разбираются и измерение не портят. info: null или
+    без info — обычные события Codex (лимиты), не битые. Битая строка-кандидат, счётчик,
+    объявленный не объектом, недоступный или недочитанный файл — флаг True: измеренное
+    сохраняется, попытка помечается неполной."""
     import hw_work_stats
 
     usage = None
@@ -7965,13 +7966,20 @@ def _codex_rollout_tokens(path: Path) -> tuple[tuple | None, bool]:
                 broken = True
                 continue
             payload = event.get("payload") if isinstance(event, dict) else None
-            if (isinstance(payload, dict) and payload.get("type") == "token_count"
-                    and isinstance(payload.get("info"), dict)
-                    and isinstance(payload["info"].get("total_token_usage"), dict)):
-                try:
-                    usage = hw_work_stats.codex_usage(payload["info"]["total_token_usage"])
-                except ValueError:  # негодный счётчик не затирает последнее годное измерение
-                    broken = True
+            if not (isinstance(payload, dict) and payload.get("type") == "token_count"):
+                continue
+            info = payload.get("info")
+            if not isinstance(info, dict):
+                continue  # info: null или без info — обычные события Codex (лимиты), не битые
+            counter = info.get("total_token_usage")
+            if not isinstance(counter, dict):
+                if "total_token_usage" in info:
+                    broken = True  # счётчик объявлен, но не объект: измерения нет, попытка неполная
+                continue
+            try:
+                usage = hw_work_stats.codex_usage(counter)
+            except ValueError:  # негодный счётчик не затирает последнее годное измерение
+                broken = True
         if remaining:
             broken = True
     return usage, broken

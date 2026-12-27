@@ -426,6 +426,18 @@ def test_codex_usage_components_that_do_not_add_up_give_no_number(tmp_path):
         assert _usage(folder) is None
 
 
+def test_codex_declared_total_tokens_mismatch_gives_no_number(tmp_path):
+    """total_tokens, если назван, сверяется с input_tokens + output_tokens (как declared_total
+    у Pi): расхождение — негодный счётчик, числа нет; совпало или поля нет — прежний путь."""
+    good = {"input_tokens": 30, "cached_input_tokens": 10, "output_tokens": 6, "total_tokens": 36}
+    folder = job(tmp_path, START + 10, "task", cli="codex", events=[{"type": "turn.completed", "usage": good}])
+    assert _usage(folder)["totals"]["total"] == 36
+    bad = good | {"total_tokens": 40}
+    folder = job(tmp_path, START + 20, "task", cli="codex",
+                 events=[{"type": "turn.completed", "usage": bad}], suffix="bad001")
+    assert _usage(folder) is None
+
+
 def test_agy_final_envelope_usage_counts_thinking_inside_output(tmp_path):
     """Живой итог agy 26.12: input без кеша, output включает thinking, cache_read отдельным
     полем; неуспешный конверт — расход неполный, а не «полный»."""

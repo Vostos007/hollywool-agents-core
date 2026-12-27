@@ -206,15 +206,19 @@ def _number(value):
 def codex_usage(tokens):
     """(input без кеша, cache_read, cache_write, output, reasoning_in_output, total) одного
     события turn.completed: input_tokens ВКЛЮЧАЕТ cached_input_tokens, reasoning — часть
-    output (codex-rs TokenUsage; живой stdout и rollouts 26.12: total = input + output)."""
+    output (codex-rs TokenUsage; живой stdout и rollouts 26.12: total = input + output).
+    Объявленный total_tokens, если назван, сверяется с input_tokens + output_tokens
+    (как declared_total у Pi): расхождение — негодный счётчик; поля нет — прежний путь."""
     reads = _number(tokens.get("cached_input_tokens") or 0)
     writes = _number(tokens.get("cache_write_input_tokens") or 0)
     total_input = _number(tokens.get("input_tokens"))
     output = _number(tokens.get("output_tokens"))
     reasoning = _number(tokens.get("reasoning_output_tokens") or 0)
+    declared = _number(tokens["total_tokens"]) if "total_tokens" in tokens else None
     uncached = total_input - reads
     total = uncached + reads + writes + output
-    if uncached < 0 or reasoning > output or not total:
+    if (uncached < 0 or reasoning > output or not total
+            or declared is not None and declared != total_input + output):
         raise ValueError("codex usage components do not add up")
     return (uncached, reads, writes, output, reasoning, total)
 
