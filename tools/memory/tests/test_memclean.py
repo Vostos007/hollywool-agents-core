@@ -777,6 +777,62 @@ def test_link_relpath_dir_symlink_alias_is_same_record(tmp_path):
     assert mod.link_relpath(folder, "../x.md") is None
 
 
+def test_link_relpath_tilde_not_before_slash_is_plain_path(tmp_path):
+    """#639: ~ раскрывается только перед / — ~draft.md и ~nouser/x.md обычные
+    пути (expanduser на них падает: нет такого пользователя)."""
+    mod = _load_memclean("memclean_tilde_link")
+    folder = tmp_path / "mem"
+    folder.mkdir()
+    (folder / "~draft.md").write_text("x\n", encoding="utf-8")
+    outside = tmp_path / "out"
+    outside.mkdir()
+    (folder / "~away").symlink_to(outside, target_is_directory=True)
+    assert mod.link_relpath(folder, "~draft.md") == "~draft.md"
+    assert mod.link_relpath(folder, "~nouser/x.md") == "~nouser/x.md"  # нет каталога — путь как есть
+    assert mod.link_relpath(folder, "~away/x.md") is None             # симлинк ведёт вне папки
+    # то же правило в path_exists (токен-цель не начинается с ~/): без падения
+    assert mod.path_exists(str(folder / "~draft.md")) is True
+    assert mod.path_exists("~nouser/x.md") is False
+
+
+def test_rebuild_index_tilde_named_target_outside_is_route(tmp_path):
+    """#639: ветка «цель вне папки» не зовёт expanduser на цель вида ~away/x.md."""
+    mod = _load_memclean("memclean_tilde_rebuild")
+    folder = tmp_path / "mem"
+    folder.mkdir()
+    outside = tmp_path / "out"
+    outside.mkdir()
+    (outside / "x.md").write_text("x\n", encoding="utf-8")
+    (folder / "~away").symlink_to(outside, target_is_directory=True)
+    (folder / "MEMORY.md").write_text("- [X](~away/x.md) — маршрут\n", encoding="utf-8")
+    res = mod.rebuild_index(folder, [], [], 10)
+    assert res["routes"] == 1
+    assert "~away/x.md" in (folder / "MEMORY.md").read_text(encoding="utf-8")
+
+
+def test_apply_survives_tilde_named_targets(tmp_path, monkeypatch):
+    """#639: ~draft.md — обычное имя файла. Существует — строка остаётся записью;
+    ~gone.md и ~nouser/x.md без файла — строки снимаются без падения;
+    ~/… внутри папки — та же запись, а не маршрут."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    mem = build_folder(tmp_path, {
+        "MEMORY.md": ("# Memory Index\n"
+                      "- [Черновик](~draft.md)\n"
+                      "- [Нет файла](~gone.md)\n"
+                      "- [Чужой пользователь](~nouser/x.md)\n"
+                      "- [Тильда](~/memory/p1.md)\n"),
+        "~draft.md": pref("draft", "черновое имя с тильдой"),
+        "p1.md": pref("p1", "первое предпочтение"),
+    })
+    r = run("apply", "--dir", str(mem), "--max-lines", "10")
+    assert r.returncode == 0, r.stderr
+    assert link_targets(mem) == ["~draft.md", "~/memory/p1.md"]
+    for rp in ("~draft.md", "p1.md"):
+        assert re.search(r"^  status: verified$",
+                         (mem / rp).read_text(encoding="utf-8"), re.M), \
+            f"{rp} в индексе — то же основание verified/in-index, что обычной записи"
+
+
 def test_rebuild_index_alias_line_is_not_a_route(tmp_path):
     """#639: строка alias/x.md не остаётся маршрутом к записи, которую apply убирает."""
     mod = _load_memclean("memclean_alias_rebuild")

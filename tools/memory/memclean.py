@@ -215,9 +215,18 @@ def extract_paths(text: str):
     return uniq
 
 
+def expand_tilde_path(target: str) -> Path:
+    """Общее правило раскрытия ~ в цели строки-ссылки индекса и токене пути из
+    текста записи: ~ раскрывается только перед /; ~draft.md и ~nouser/x.md —
+    обычные пути, expanduser на них падает (нет такого пользователя) и всю
+    уборку роняет (#639). Пути из argv сюда не попадают — там expanduser
+    остаётся как был."""
+    return Path(target).expanduser() if target.startswith("~/") else Path(target)
+
+
 def path_exists(token: str) -> bool:
     try:
-        return Path(token).expanduser().exists()
+        return expand_tilde_path(token).exists()
     except (OSError, ValueError):
         # непроходимый путь (нет прав на каталог и т.п.) — недостижим;
         # не тихо: токен попадает в отчёт мёртвых ссылок
@@ -527,8 +536,9 @@ def link_relpath(folder: Path, target: str):
     (цель вне папки). ./ и ../ нормализуются; абсолютная ссылка (и ~/…),
     лежащая внутри папки, приводится к относительному пути (по resolve, с
     разворотом симлинков) — иначе строка ведёт на тот же файл, но не
-    сравнивается с набором архивируемых относительных путей."""
-    path = Path(target).expanduser()
+    сравнивается с набором архивируемых относительных путей. ~ раскрывается
+    только перед / (expand_tilde_path): ~draft.md — обычное имя файла."""
+    path = expand_tilde_path(target)
     if not path.is_absolute():
         if os.path.normpath(target).startswith(".."):
             return None
@@ -569,9 +579,10 @@ def indexed_relpaths(memdir: Path) -> set:
         if not m:
             continue
         # ~/… раскрывается: ссылка ~/memory/x.md на файл папки — та же запись (#639).
-        # Только префикс ~/: ~draft.md — обычное имя файла, expanduser на нём падает.
+        # Общее правило — expand_tilde_path: только префикс ~/,
+        # ~draft.md — обычное имя файла, expanduser на нём падает.
         raw = m.group("target")
-        target = (memdir / (Path(raw).expanduser() if raw.startswith("~/") else raw)).resolve()
+        target = (memdir / expand_tilde_path(raw)).resolve()
         try:
             rel = target.relative_to(root).as_posix()
         except ValueError:
@@ -629,7 +640,7 @@ def rebuild_index(folder: Path, candidates, all_records, max_lines,
         if rel is not None:
             if (folder / rel).is_file() and rel not in archiving:
                 routes.append((idx, ln))
-        elif path_exists(str(folder / Path(m.group("target")).expanduser())):
+        elif path_exists(str(folder / expand_tilde_path(m.group("target")))):
             routes.append((idx, ln))  # цель вне папки — архивация её не трогает
 
     n_routes = min(len(routes), max_lines)
