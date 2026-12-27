@@ -13,6 +13,9 @@ Usage:
   hw_run.py health [--json] [--no-card] [--card-cmd CMD] [--card-show-cmd CMD] [--notes-cmd CMD]
                    [--repos LIST] [--home DIR] [--registry FILE]
   hw_run.py review-brief --workdir W --base B --sha S [--level strict|normal] [--json]
+  hw_run.py next --workdir W [--pr N --repo owner/name] [--level strict] [--json]
+                        — следующий шаг ветки (review/fix/decide/park/wait/merge) по квитанциям
+                        и отметкам возвратов hw-review; читает и печатает, ничего не запускает
   hw_run.py notes-pass (--owner O | --repos A/B,C/D) [--min-notes N] [--max-age-days D]
                        [--dry-run] [--json] [--model-cmd CMD] [--gh-cmd CMD]
   hw_run.py review-inbox (ingest | reconcile | reply | exception | status) …
@@ -9557,6 +9560,23 @@ def build_parser() -> argparse.ArgumentParser:
     brief_cmd.add_argument("--level", choices=("strict", "normal"),
                            help="решение координатора поверх вычисленного: только поднять")
     brief_cmd.add_argument("--json", action="store_true", help="машиночитаемый JSON вместо текста")
+    next_cmd = sub.add_parser(
+        "next", help="следующий шаг ветки по записям ревью; читает и печатает, ничего не запускает",
+        description="Считает шаг ветки по квитанции HEAD и отметкам возвратов ветки (hw-review): "
+                    "review (вердикта нет, возвраты ниже предела), fix (ВОЗВРАТ: обычный путь — "
+                    "всего 1, строгий — 1–2; либо упал CI — любая проверка, hw-merge "
+                    "необязательную тоже не пропустит — или обязательная SKIPPED), decide (обычный "
+                    "путь, всего 2 — упростить или разделить), park (3 и больше без ПРИНЯТО на "
+                    "HEAD), wait (ПРИНЯТО, --pr не дан, CI идёт или ещё не начался) и merge (ПРИНЯТО, CI зелёный на том "
+                    "же SHA, голова PR равна HEAD; слияние выполняет и окончательно проверяет "
+                    "hw-merge). Уровень пути — как у review-brief, --level strict только поднимает. "
+                    "CI читается gh pr view и только при --pr. Код 0 — шаг назван, 2 — unknown: "
+                    "папка грязная, база не найдена, запись повреждена, gh не ответил.")
+    next_cmd.add_argument("--workdir", required=True, help="рабочий git-чекоут кандидата")
+    next_cmd.add_argument("--pr", type=int, help="номер PR: с ним читается CI через gh")
+    next_cmd.add_argument("--repo", help="owner/name для gh (по умолчанию удалённый чекаута)")
+    next_cmd.add_argument("--level", choices=("strict",), help="поднять уровень пути до строгого")
+    next_cmd.add_argument("--json", action="store_true", help="машиночитаемый JSON вместо текста")
     notes_cmd = sub.add_parser(
         "notes-pass", help="еженедельный разбор долга заметок (#190): отметки и PR силами модели",
         description="По каждому репозиторию с задачей долга (метка review-notes-debt): "
@@ -10068,6 +10088,10 @@ def _run_command(args: argparse.Namespace, *, check_interrupt=None) -> int:
             except review_brief.BriefError as exc:
                 raise HwRunError(str(exc)) from exc
             out = None  # бриф напечатан самой командой
+        elif args.cmd == "next":
+            import hw_next  # лениво: шаг считается только по команде
+            return hw_next.cmd_next(workdir=args.workdir, pr=args.pr, repo=args.repo,
+                                    level=args.level, as_json=args.json)
         elif args.cmd == "notes-pass":
             import notes_pass  # лениво: разбор нужен только по команде
             try:

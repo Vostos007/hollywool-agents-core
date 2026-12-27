@@ -51,7 +51,7 @@ REPLY_WAIT_S = 30.0
 SETTLED_DRAIN_S = 5.0  # после agent_settled: не дольше этого ждать хода с целью
 POLL_S = 0.05
 PROMPT_ID = "hw-prompt"
-SECOND_SWITCH = "одна замена уже была, сообщите владельцу"
+SECOND_SWITCH = "одна замена уже была: дождись конца задания и запусти новое на следующей ступени"
 UNVERIFIED_REPLY = "смена не подтверждена ходом к концу задания"
 REQUEST_LIMIT = 65536
 

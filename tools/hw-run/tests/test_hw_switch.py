@@ -547,7 +547,7 @@ def test_second_switch_is_refused_with_no_exceptions(swenv, monkeypatch, capsys)
     capsys.readouterr()
     assert switch(job, "glm-5.3-flash") != 0
     out = capsys.readouterr().out
-    assert "ОТКАЗ" in out and "одна замена уже была, сообщите владельцу" in out
+    assert "ОТКАЗ" in out and "одна замена уже была: дождись конца задания и запусти новое на следующей ступени" in out
     with pytest.raises(SystemExit):  # слова владельца на вторую замену больше нет
         hw_run.main(["switch", job.name, "--model-key", "glm-5.3-flash", "--owner-approved"])
     result = live.finish()
@@ -578,7 +578,7 @@ def test_pi_error_on_set_model_keeps_old_model(swenv, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "ОТКАЗ" in out and "model not found" in out
     assert switch(job, "glm-5.3") != 0  # отправленный запрос потрачен, даже не подтвердившись
-    assert "одна замена уже была, сообщите владельцу" in capsys.readouterr().out
+    assert "одна замена уже была: дождись конца задания и запусти новое на следующей ступени" in capsys.readouterr().out
     result = live.finish()
     assert result["status"] == "ok" and result["answer"] == "turn4:glm-5.3-flash"
     assert result["model_key"] == "glm-5.3-flash"
@@ -905,7 +905,7 @@ def test_second_request_is_refused_with_the_exact_text(tmp_path, events, to_key)
     driver._take_request()
     reply = json.loads(hw_switch.reply_path(tmp_path, "r2").read_text())
     assert reply["ok"] is False and reply["request_id"] == "r2"
-    assert reply["reason"] == "одна замена уже была, сообщите владельцу"
+    assert reply["reason"] == "одна замена уже была: дождись конца задания и запусти новое на следующей ступени"
 
 
 def test_request_rejected_before_send_does_not_spend_the_replacement(tmp_path):
@@ -1161,7 +1161,7 @@ def test_timed_out_switch_still_counts_as_the_used_replacement(swenv, monkeypatc
     assert switch(job, "glm-5.3", "--wait", "2") == 0  # ход с целью подтверждает смену, ответ pi опоздал
     capsys.readouterr()
     assert switch(job, "glm-5.3", "--wait", "1") != 0  # замена уже израсходована
-    assert "одна замена уже была, сообщите владельцу" in capsys.readouterr().out
+    assert "одна замена уже была: дождись конца задания и запусти новое на следующей ступени" in capsys.readouterr().out
     result = live.finish()
     assert len([r for r in log_rows(swenv) if r["kind"] == "set_model"]) == 1
     assert [s["to"] for s in result["model_switches"]] == ["glm-5.3"]
@@ -1225,7 +1225,7 @@ def test_auto_retry_inherits_the_switch_and_runs_on_the_new_model(swenv, monkeyp
         raise AssertionError("автоповтор не начался")
     capsys.readouterr()
     assert switch(job, "glm-5.3-flash") != 0
-    assert "одна замена уже была, сообщите владельцу" in capsys.readouterr().out
+    assert "одна замена уже была: дождись конца задания и запусти новое на следующей ступени" in capsys.readouterr().out
     runner.join(60)
     result = box.get("r")
     assert result is not None
