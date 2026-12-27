@@ -38,11 +38,14 @@ content) and is named `domain_<name>` in findings and decisions. A broken signal
 configuration error (exit 2); no file means no domain signals.
 
 Known limitations of the depends check's literal-path tracking (coverage gaps the split review
-accepts, not false paths; widening them is a separate decision): a PHP path through a variable, a
-constant or an own function ($p = __DIR__; require $p . '/x'); a Python path through a function
+accepts, not false paths; widening them is a separate decision): a PHP path through a value of
+another file or an own function ($p = foreign(); require $p . '/x'), through an interpolated
+string, an array element or a property, the right branch of `?:`/`??`, a class constant
+(self::P, C::P), a constant under an alias (`use const`), the second and later constants of one `const`,
+or a `.=` in a function written above the code that calls it; a Python path through a function
 argument or result, a list, a dict, an attribute (self.root), %, format() or with_suffix(), a
-variable or expression with more than 64 possible values (the first ones found are kept), a suffix added
-to the same variable twice by one line (a loop), and
+variable or expression with more than 64 possible values (the known ones stay and the shortest
+of the new ones fill the free slots), a suffix added to the same variable twice by one line (a loop), and
 Path.cwd()/os.getcwd() (tests run them in a temporary directory: on our repos they gave only
 false references).
 """
@@ -397,12 +400,22 @@ PHP_TOKEN = re.compile(rf"(?<!->)(?<!::)(?<![$\\\w])\\?{PHP_NAME}(?:\\{PHP_NAME}
 PHP_IMPORT = re.compile(rf"^\s*\\?({PHP_NAME}(?:\\{PHP_NAME})*)(?:\s+as\s+({PHP_NAME}))?\s*$", re.I)
 
 PHP_STR = r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\""
-PHP_HEREDOC = r"<<<[ \t]*(['\"]?)([A-Za-z_]\w*)\1\r?\n.*?\n[ \t]*\2\b"
+PHP_HEREDOC = r"<<<[ \t]*(['\"]?)([A-Za-z_]\w*)\1\r?\n(?:.*?\n)??[ \t]*(?-i:\2)\b"
 PHP_REQUIRE = re.compile(rf"{PHP_HEREDOC}|{PHP_STR}|(?<![$\\\w])(?<!->)(?<!::)(?P<require>(?:require|include)(?:_once)?)\b", re.I | re.S)
-PHP_EXPR = re.compile(rf"\s*({PHP_STR}|\\?[A-Za-z_]\w*|\d+|\S)", re.S)
+PHP_EXPR = re.compile(rf"\s*({PHP_STR}|\$\w+|\\?[A-Za-z_]\w*(?:\\[A-Za-z_]\w*)*|\d+|\S)", re.S)
 PHP_LEVELS, PHP_CLOSE = re.compile(r"\s*,\s*(\d+)"), re.compile(r"\s*(?:,\s*)?\)")
 PHP_GLUE = re.compile(r"\s*\.(?![.=])")
 PHP_NESTING = 20  # brackets and calls inside one path expression
+# A name in a path means every value given to it in the same file. php_code has already blanked
+# comments and the HTML outside the tags. PHP_SCAN walks the code once: a string token is
+# matched first and consumed, so what is inside it is data and never an assignment.
+PHP_ASSIGN = r"(?<![$\w])(?<!->)\$(?P<assign>\w+)\s*(?P<op>\.=|=)(?!=)\s*"
+PHP_CONST = rf"(?<!\w)(?:(?:public|protected|private|final)\s+)*const\s+(?P<constname>{PHP_NAME})\s*=\s*(?!=)"
+PHP_DEFINE = r"(?<!\w)(?<!->)(?<!::)define\s*\(\s*"
+PHP_SCAN = re.compile(rf"(?si:{PHP_STR}|{PHP_HEREDOC}|(?P<var>{PHP_ASSIGN})|(?P<const>{PHP_CONST})"
+                      rf"|(?P<def>{PHP_DEFINE}))")
+PHP_MEMBER = re.compile(r"\s*(?:->|::|\[|\()")  # $x->p, $x::p, $x['k'], $x(...): the member is read, not $x
+PHP_COMMA = re.compile(r"\s*,")
 
 
 def _php_str_value(raw: str, quote: str) -> str | None:
@@ -506,23 +519,100 @@ def php_refs(text: str, classes: dict[str, set[str]]) -> set[str]:
 
 def php_require_refs(text: str, path: str, private: set[str]) -> set[str]:
     """Private files require/include reaches through a path built from string literals, __DIR__,
-    __FILE__, DIRECTORY_SEPARATOR, dirname(), realpath() and `.`; anything else in it (a variable, another
-    call) makes the path unknown. The path is built the way PHP does (`.` glues strings) under
-    PATH_ROOT, so one that climbs above the repo root is simply not under it."""
+    __FILE__, DIRECTORY_SEPARATOR, dirname(), realpath() and `.`; a variable or a constant of
+    this file stands for every value assigned to it anywhere in the file ($p = ..., $p .= ...,
+    const P = ..., define('P', ...)), because
+    which assignment a use sees depends on the run and a missed file is worse than an extra
+    finding a person decides. Anything else in the path (a value of another file, another call)
+    makes it unknown. The path is built the way PHP does (`.` glues strings) under PATH_ROOT, so
+    one that climbs above the repo root is simply not under it."""
     out: set[str] = set()
     code = php_code(text, keep_strings=True)
-    here = posixpath.dirname(f"{PATH_ROOT}/{path}")
-    for m in PHP_REQUIRE.finditer(code):
-        if not m.group("require"):
-            continue
-        # A relative path is taken from the working directory (a bare one too: the default include_path
-        # is "."): the script's own folder (a web server) or the repo root (a command). Then PHP tries
-        # the script's folder, which is the first of the two.
-        for cwd in (here, PATH_ROOT):
-            value = _php_path(code, m.end(), f"{PATH_ROOT}/{path}", cwd, 0)[0]
-            if value:
-                out.add(_php_file(cwd, value).removeprefix(PATH_ROOT + "/"))
+    file = f"{PATH_ROOT}/{path}"
+    here = posixpath.dirname(file)
+    matches = [m for m in PHP_REQUIRE.finditer(code) if m.group("require")]
+    prepared = _php_prepare(code)
+    # A relative path is taken from the working directory (a bare one too: the default include_path
+    # is "."): the script's own folder (a web server) or the repo root (a command). Then PHP tries
+    # the script's folder, which is the first of the two.
+    for cwd in (here, PATH_ROOT):
+        scope = _php_scope(code, file, cwd, prepared)
+        for m in matches:
+            values = _php_values(code, m.end(), file, cwd, 0, scope)[0]
+            if values:
+                out |= {_php_file(cwd, v).removeprefix(PATH_ROOT + "/") for v in values if v}
     return out & private
+
+
+def _php_prepare(code: str) -> list[tuple[str, bool, int]]:
+    """Assignments of <code> as written: (key, is `.=`, value position). PHP_SCAN walks the code
+    once; a string token is matched first and consumed, so an assignment inside one is never seen
+    (data, not code; php_code has already blanked comments and the HTML outside the tags)."""
+    events: list[tuple[str, bool, int]] = []
+    for m in PHP_SCAN.finditer(code):
+        if m.group("var"):
+            events.append(("$" + m.group("assign"), m.group("op") == ".=", m.end()))
+        elif m.group("const"):
+            events.append((m.group("constname").lower(), False, m.end()))
+        elif m.group("def"):
+            name = PHP_EXPR.match(code, m.end())
+            if not (name and name.group(1)[0] in "'\"" and len(name.group(1)) > 1):
+                continue
+            key = _php_str_value(name.group(1)[1:-1], name.group(1)[0])
+            comma = PHP_COMMA.match(code, name.end()) if key is not None else None
+            if comma:
+                events.append((key.rsplit("\\", 1)[-1].lower(), False, comma.end()))
+    return events
+
+
+def _php_scope(code: str, file: str, cwd: str,
+               events: list[tuple[str, bool, int]]) -> tuple[dict[str, frozenset[str]], dict[str, frozenset[str]]]:
+    """(variables, constants) from <events> (see _php_prepare): a key means every
+    value assigned to it in this file, whichever assignment a use sees at run time. Scope is
+    not parsed — one file-wide union is the rule: an extra dependency is acceptable, a missed
+    one is not. The limits are the Python side's: MAX_PATH_VALUES values a key, _capped lets
+    the shortest new ones in."""
+    vars: dict[str, frozenset[str]] = {}
+    consts: dict[str, frozenset[str]] = {}
+    scope = (vars, consts)
+    users: dict[str, set[int]] = {}  # key -> assignments that read it
+    # `$p .= '/a'` extends a value once, and only the ones written above it, or the repeats
+    # (.bak.bak...) would crowd the real values out of the limit.
+    extended: dict[str, dict[str, int]] = {}  # key -> value -> the assignment that last gave it
+    queue = collections.deque(range(len(events)))  # until nothing changes: assignment order is no matter
+    waiting = set(queue)
+    while queue:
+        i = queue.popleft()
+        waiting.remove(i)
+        key, dot, pos = events[i]
+        store = vars if key.startswith("$") else consts
+        known, last = store.get(key, frozenset()), extended.setdefault(key, {})
+        reads: set[str] = set()
+        if len(known) < MAX_PATH_VALUES:
+            if dot:  # $p .= expr is $p = $p . expr: the left of the `.` is read too
+                reads.add(key)
+            found = _php_values(code, pos, file, cwd, 0, scope, reads=reads)[0] or frozenset()
+            new: dict[str, int] = {}
+            if dot or key in reads:  # self-reading: each known value once, in its own turn
+                for value in (v for v in known if last.get(v, -1) < i):
+                    store[key] = frozenset({value})
+                    more = _php_values(code, pos, file, cwd, 0, scope,
+                                       initial=frozenset({value}) if dot else None,
+                                       reads=reads)[0] or frozenset()
+                    new |= dict.fromkeys(more, i)
+                store[key] = frozenset()
+            else:
+                new = dict.fromkeys(found, -1)
+            store[key] = _capped(known, new)
+            for name in reads:
+                users.setdefault(name, set()).add(i)
+            lowered = {v for v in known & new.keys() if new[v] < last.get(v, -1)}
+            last |= {v: new[v] for v in (store[key] - known) | lowered}
+            if store[key] != known or lowered:
+                more = [j for j in users.get(key, ()) if j not in waiting]
+                queue.extend(more)
+                waiting.update(more)
+    return scope
 
 
 def _php_file(base: str, value: str) -> str:
@@ -539,9 +629,15 @@ def _php_dirname(value: str) -> str:
     return (above.rstrip("/") or "/") if above else "."
 
 
-def _php_path(code: str, pos: int, file: str, cwd: str, depth: int) -> tuple[str | None, int]:
-    """(value or None when unknown, the end) of the string expression at <pos>, run in <cwd>."""
-    value: str | None = ""
+def _php_values(code: str, pos: int, file: str, cwd: str, depth: int, scope,
+                initial: frozenset[str] | None = None,
+                reads: set[str] | None = None) -> tuple[frozenset[str] | None, int]:
+    """(the values or None when unknown, the end) of the string expression at <pos>, run in
+    <cwd>: a variable or a constant of <scope> stands for every value given to it in the file.
+    `.` glues the parts the way PHP does; <initial> is what is glued already (a `.=` writes
+    $p . expr); <reads> collects the names the expression looked up."""
+    vars, consts = scope
+    values: frozenset[str] = initial if initial is not None else frozenset(("",))
     while True:
         m = PHP_EXPR.match(code, pos)
         token = m.group(1) if m else ""
@@ -550,20 +646,35 @@ def _php_path(code: str, pos: int, file: str, cwd: str, depth: int) -> tuple[str
             return None, pos
         pos = m.end()
         if token[0] in "'\"" and len(token) > 1:
-            part = _php_str_value(token[1:-1], token[0])
+            text = _php_str_value(token[1:-1], token[0])
+            part = None if text is None else frozenset({text})
         elif name == "__dir__":
-            part = posixpath.dirname(file)
+            part = frozenset({posixpath.dirname(file)})
         elif name == "__file__":
-            part = file
+            part = frozenset({file})
         elif name == "directory_separator":
-            part = "/"
+            part = frozenset({"/"})
+        elif token.startswith("$"):
+            if reads is not None:
+                reads.add(token)
+            if PHP_MEMBER.match(code, pos):  # $x->p, $x::p, $x['k'], $x(...): the member is read, not $x
+                return None, pos
+            part = vars.get(token) or None
+        elif token != "(" and name not in ("dirname", "realpath"):
+            if PHP_MEMBER.match(code, pos):  # a call, a class constant or an element: not computed
+                return None, pos
+            else:
+                key = name.rsplit("\\", 1)[-1]  # a namespace is not told apart: App\P and P are one name
+                if reads is not None:
+                    reads.add(key)
+                part = consts.get(key) or None
         elif token == "(" or name in ("dirname", "realpath"):
             if token != "(":
                 m = PHP_EXPR.match(code, pos)
                 if not m or m.group(1) != "(":
                     return None, pos
                 pos = m.end()
-            part, pos = _php_path(code, pos, file, cwd, depth + 1)
+            part, pos = _php_values(code, pos, file, cwd, depth + 1, scope, reads=reads)
             levels = PHP_LEVELS.match(code, pos) if name == "dirname" else None
             if levels:
                 pos = levels.end()
@@ -576,21 +687,27 @@ def _php_path(code: str, pos: int, file: str, cwd: str, depth: int) -> tuple[str
                 if steps < 1:  # an error in PHP
                     return None, pos
                 for _ in range(steps):
-                    above = _php_dirname(part)
+                    above = _capped(frozenset(), map(_php_dirname, part))
                     if above == part:
                         break
                     part = above
             elif name == "realpath":  # always absolute, so what is around it sees the real folder
-                part = _php_file(cwd, part)
+                part = _capped(frozenset(), (_php_file(cwd, v) for v in part))
         else:
             return None, pos
-        if part is None or len(value) + len(part) > MAX_PATH_VALUE:
+        if part is None:
             return None, pos
-        value += part
+        values = _path_glue(values, part)
         glue = PHP_GLUE.match(code, pos)
         if not glue:
-            return value, pos
+            return values, pos
         pos = glue.end()
+
+
+def _php_path(code: str, pos: int, file: str, cwd: str, depth: int) -> tuple[str | None, int]:
+    """(the value or None when unknown, the end) of the one-valued string expression at <pos>."""
+    values, end = _php_values(code, pos, file, cwd, depth, ({}, {}))
+    return (next(iter(values)), end) if values and len(values) == 1 else (None, end)
 
 
 def path_refs(text: str, names: set[str], deep: set[str], longest: int | None = None,

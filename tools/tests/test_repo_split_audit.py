@@ -2002,6 +2002,126 @@ def test_php_require_refs_resolves_dir_and_literals(code, want):
     assert refs == ({want} if want else set())
 
 
+# ---- PHP path variables and constants (issue #1103): a name means every value given to it
+# anywhere in the same file, the rule the Python side of this module already follows ----
+
+@pytest.mark.parametrize("code, want", [
+    ("$p = __DIR__;\nrequire $p . '/twig.php';", {"src/parts/twig.php"}),
+    ("$p = __DIR__ . '/twig.php';\nrequire $p;", {"src/parts/twig.php"}),
+    ("$p = '/twig.php';\nrequire __DIR__ . $p;", {"src/parts/twig.php"}),
+    ("$p = __DIR__;\n$file = '/twig.php';\nrequire $p . $file;", {"src/parts/twig.php"}),
+    ("$p = $q;\n$q = __DIR__;\nrequire $p . '/twig.php';", {"src/parts/twig.php"}),
+    ("$p = __DIR__;\nrequire dirname($p) . '/twig.php';", {"src/twig.php"}),
+    ("$p = __DIR__ . '/twig.php';\nif ($x) {\n    $p = __DIR__ . '/other.php';\n}\nrequire $p;",
+     {"src/parts/twig.php", "src/parts/other.php"}),
+    ("function f($p = __DIR__) { return $p; }\nrequire f($p) . '/twig.php';", set()),
+    ("$q = __DIR__;\nfunction f($p = $q) { return $p; }\nrequire $q . '/twig.php';", {"src/parts/twig.php"}),
+    ("const P = __DIR__;\nrequire P . '/twig.php';", {"src/parts/twig.php"}),
+    ("const P = __DIR__ . '/twig.php';\nrequire P;", {"src/parts/twig.php"}),
+    ("const P = __DIR__;\nrequire \\P . '/twig.php';", {"src/parts/twig.php"}),
+    ("define('P', __DIR__);\nrequire P . '/twig.php';", {"src/parts/twig.php"}),
+    ("define('P', __DIR__ . '/twig.php');\nrequire P;", {"src/parts/twig.php"}),
+    ("define(\"P\", __DIR__);\nrequire P . '/twig.php';", {"src/parts/twig.php"}),
+    ("const P = __DIR__;\nconst Q = '/twig.php';\nrequire P . Q;", {"src/parts/twig.php"}),
+    ("class C { const T = __DIR__; }\nrequire C::tpl() . '/twig.php';", set()),  # a static method call
+    ("class C { const T = __DIR__; }\nrequire C::$t . '/twig.php';", set()),  # a static property
+    ("class C { const T = __DIR__; }\nrequire Other::T . '/twig.php';", set()),  # a class of another file
+    ("$p = foreign();\nrequire $p . '/twig.php';", set()),
+    ("$p = __DIR__ . $suffix;\nrequire $p . '/twig.php';", set()),
+    ("$x .= '/twig.php';\nrequire $x;", set()),  # the left of .= is unknown: the value is too
+    ("$p = __DIR__;\n$p .= $unknown . '/twig.php';\nrequire $p;", set()),
+    ("$p = __DIR__;\nrequire $p->dir . '/twig.php';", set()),
+    ("$p = __DIR__;\nrequire $p['k'] . '/twig.php';", set()),
+    ("define('P' . $s, '/x');\nrequire P . '/twig.php';", set()),  # a dynamic name defines nothing
+    ("require P . '/twig.php';", set()),  # a constant of another file
+])
+def test_php_require_refs_follows_same_file_variables_and_constants(code, want):
+    files = {"src/parts/twig.php", "src/twig.php", "src/parts/other.php"}
+    refs = _paths_mod().php_require_refs(f"<?php\n{code}\n", "src/parts/page.php", files)
+    assert refs == want
+
+
+def test_php_dot_assign_extends_the_known_value():
+    mod = _paths_mod()
+    code = "<?php\n$p = __DIR__ . '/parts';\n$p .= '/twig.php';\nrequire $p;\n"
+    assert mod.php_require_refs(code, "src/page.php", {"src/parts/twig.php"}) == {"src/parts/twig.php"}
+
+
+def test_php_self_reference_extends_a_value_once_per_line():
+    """$p = $p . '/a' на строке расширяет каждое значение один раз: повторных суффиксов
+    (.bak.bak от одной строки) нет, и расширения не вытесняют настоящие значения из потолка."""
+    mod = _paths_mod()
+    code = "<?php\n$name = 'twig.php';\n$name .= '.bak';\n$name = $name . '.old';\nrequire __DIR__ . '/' . $name;\n"
+    files = {"src/twig.php", "src/twig.php.bak", "src/twig.php.old", "src/twig.php.bak.old",
+             "src/twig.php.bak.bak", "src/twig.php.old.old"}
+    assert mod.php_require_refs(code, "src/gen.php", files) == {
+        "src/twig.php", "src/twig.php.bak", "src/twig.php.old", "src/twig.php.bak.old"}
+
+
+def test_php_variable_cycle_is_bounded_and_keeps_the_real_path():
+    mod = _paths_mod()
+    seeded = "<?php\n$a = __DIR__;\n$b = $a . '/1';\n$a = $b . '/2';\nrequire $a . '/twig.php';\n"
+    files = {"src/twig.php", "src/1/2/twig.php"}
+    assert mod.php_require_refs(seeded, "src/gen.php", files) >= files
+    empty = "<?php\n$a = $b . '/1';\n$b = $a . '/2';\nrequire $a . '/twig.php';\n"
+    assert mod.php_require_refs(empty, "src/gen.php", files) == set()
+
+
+def test_php_variable_with_more_values_than_the_limit_keeps_the_real_ones():
+    mod = _paths_mod()
+    flood = "".join(f"$p = __DIR__ . '/j{i}';\n" for i in range(80))
+    code = "<?php\n$p = __DIR__ . '/twig.php';\n" + flood + "require $p;\n"
+    assert mod.php_require_refs(code, "src/gen.php", {"src/twig.php"}) == {"src/twig.php"}
+
+
+@pytest.mark.parametrize("junk", [
+    "// $p = '/comment/twig.php';\n$evil = '/comment';\n",
+    "/* $p = __DIR__ . '/comment'; $q = '/x'; */\n",
+    "echo '$p = /string/twig.php';\n",
+    "$s = <<<'EOT'\n$p = '/heredoc/twig.php';\nEOT;\n",
+    "?> <b>$p = '/html/twig.php';</b> <?php\n",
+])
+def test_php_assignments_outside_code_do_not_count(junk):
+    """Присваивания в комментариях, строках, heredoc и HTML вне PHP-тегов не считаются."""
+    text = "<?php\n" + junk + "$p = __DIR__;\nrequire $p . '/twig.php';\n"
+    assert _paths_mod().php_require_refs(text, "src/parts/page.php", {"src/parts/twig.php"}) == {
+        "src/parts/twig.php"}
+
+
+def test_php_path_variable_growth_stays_bounded():
+    """Цепочка $p = $p . '/a' растёт на строку; после потолка длины и числа значений каждая
+    строка — константа, экспоненциального роста значения и времени нет (зеркало Python)."""
+    import time
+    mod = _paths_mod()
+    start = time.process_time()
+    code = "<?php\n$p = __DIR__;\n" + "$p = $p . '/a';\n" * 20_000
+    assert mod.php_require_refs(code, "src/gen.php", set()) == set()
+    assert time.process_time() - start < 2.0
+
+
+def test_php_path_variable_values_travel_a_long_chain_in_linear_time():
+    """$x0 = $x1, $x1 = $x2 ... с известным значением в конце — в обоих порядках строк."""
+    mod = _paths_mod()
+
+    def chain(k: int, backwards: bool) -> str:
+        lines = [f"$x{i} = $x{i + 1};" for i in range(k)] + [f"$x{k} = __DIR__;"]
+        return "<?php\n" + "\n".join(lines[::-1] if backwards else lines) + "\nrequire $x0 . '/twig.php';\n"
+
+    files = {"src/twig.php"}
+    for backwards in (False, True):
+        assert mod.php_require_refs(chain(2_000, backwards), "src/gen.php", files) == files
+    ratio = _growth(lambda t: mod.php_require_refs(t, "src/gen.php", set()),
+                    lambda n: chain(n, False), 250)
+    assert ratio < 24, f"php: 8x longer chain took {ratio:.1f}x time, expected < 24 (linear ~8)"
+
+
+def test_many_php_dot_assignments_take_linear_time():
+    mod = _paths_mod()
+    ratio = _growth(lambda t: mod.php_require_refs(t, "src/run.php", set()),
+                    lambda k: "<?php\n$x = __DIR__ . '/a';\n" + "$x .= $extra;\n" * k, 2_000)
+    assert ratio < 24, f"php: 8x input took {ratio:.1f}x time, expected < 24 (linear ~8)"
+
+
 @pytest.mark.parametrize("code", [
     "p = Path(__file__).parent\np /= 'hidden'\np /= 'conf.json'\np.read_text()",
     "a = b = Path(__file__).parent / 'hidden'\nopen(b / 'conf.json')",
@@ -2523,3 +2643,47 @@ def test_broken_python_file_keeps_indented_lines_in_the_fallback():
     ]) + "\n"
     assert mod.py_path_refs(text, "t/test_a.py", _sample_files()) == {"t/x/priv.php"}
 
+
+@pytest.mark.parametrize("code", [
+    "namespace App; const P = __DIR__; require \\App\\P . '/x.php';",
+    "namespace App; const P = __DIR__; require namespace\\P . '/x.php';",
+    "namespace App; define('App\\\\P', __DIR__); require P . '/x.php';",
+])
+def test_php_constant_forms_are_all_seen(code):
+    assert _paths_mod().php_require_refs("<?php " + code, "src/a.php", {"src/x.php"}) == {"src/x.php"}
+
+
+@pytest.mark.parametrize("code", [
+    "$s = <<<SQL\nsome\nsql\nconst P = __DIR__;\nSQL;\nrequire P . '/x.php';",
+    "const A = [1, P = __DIR__]; require P . '/x.php';",
+    "const A = 'x, P = 1'; require P . '/x.php';",
+])
+def test_php_text_and_nested_items_are_not_constants(code):
+    assert _paths_mod().php_require_refs("<?php " + code, "src/a.php", {"src/x.php"}) == set()
+
+
+@pytest.mark.parametrize("code", [
+    "class C { const T = __DIR__ . '/twig.php'; }\nrequire C::T;",
+    "class C { public const T = __DIR__;\n    public function tpl() { return require self::T . '/twig.php'; } }",
+    "class C { protected const T = __DIR__;\n    public function tpl() { return require static::T . '/twig.php'; } }",
+    "class C extends B { private const T = __DIR__;\n    public function tpl() { return require parent::T . '/twig.php'; } }",
+    "abstract class C { final const T = __DIR__ . '/twig.php'; }\nrequire C::T;",
+    "interface I { const T = __DIR__; }\nrequire I::T . '/twig.php';",
+    "enum E { const T = __DIR__; }\nrequire E::T . '/twig.php';",
+    "trait Tr { const BASE = __DIR__; }\nrequire Tr::BASE . '/twig.php';",
+    "class C { public const string P = __DIR__; } require C::P . '/x.php';",
+    "class C { const ?string P = __DIR__; } require C::P . '/x.php';",
+    "class C { const \\A\\B|string P = __DIR__; } require C::P . '/x.php';",
+    "const A = 1, P = __DIR__; require P . '/x.php';",
+    "const A = [1, 'a,b'], B = f(1, 2), P = __DIR__; require P . '/x.php';",
+    "namespace App; use const App\\ROOT as P; const ROOT = __DIR__; require P . '/x.php';",
+])
+def test_php_known_gaps_are_misses_and_not_false_paths(code):
+    """Пропуски, названные в описании audit.py: путь неизвестен, ложной ссылки нет."""
+    private = {"src/x.php", "src/twig.php"}
+    assert _paths_mod().php_require_refs("<?php " + code, "src/a.php", private) == set()
+
+
+def test_php_empty_heredoc_ends_at_its_own_marker():
+    code = "<?php $s = <<<TXT\nTXT;\n$p = __DIR__; require $p . '/x.php';\n$t = <<<TXT\ntext\nTXT;"
+    assert _paths_mod().php_require_refs(code, "src/a.php", {"src/x.php"}) == {"src/x.php"}
