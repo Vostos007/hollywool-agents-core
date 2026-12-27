@@ -61,6 +61,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -822,7 +823,10 @@ def _entry_kind_path(lines: list[str], entry: list[int]) -> tuple[str, str]:
 
 def _update_own_shas(text: str, hashes: dict[str, str]) -> str:
     """Новый текст манифеста: заменён только sha256 в записях kind: own с path из
-    hashes. Vendor-записи, порядок, комментарии и состав списка не меняются."""
+    hashes. Сумма та же — строка не переписывается (вид строки, включая кавычки,
+    сохраняется); изменилась — прежний вид кавычек значения (двойные, одинарные,
+    без) сохраняется. Vendor-записи, порядок, комментарии и состав списка
+    не меняются."""
     lines = text.splitlines(keepends=True)
     for entry in _manifest_entries(lines):
         kind, path = _entry_kind_path(lines, entry)
@@ -834,9 +838,17 @@ def _update_own_shas(text: str, hashes: dict[str, str]) -> str:
             body = line.rstrip("\r\n")
             key, value = _manifest_field(body)
             if key == "sha256" and value:
+                if value == sha:
+                    break  # сумма та же — строка не переписывается
                 prefix, _, old_value = body.partition(":")
                 whitespace = old_value[:len(old_value) - len(old_value.lstrip())]
-                lines[i] = prefix + ":" + whitespace + sha + line[len(body):]
+                # прежний вид кавычек значения ("…", '…' или без) сохраняется;
+                # хвост строки после значения (комментарий) — как раньше, при
+                # переписывании не остаётся
+                token = old_value[len(whitespace):].rstrip()
+                quote = token[:1] if _unquote(token) != token else ""
+                lines[i] = (prefix + ":" + whitespace + quote + sha + quote
+                            + line[len(body):])
                 break
     return "".join(lines)
 
@@ -853,8 +865,9 @@ def _own_paths(text: str) -> set[str]:
 
 def _index_shas(worktree: Path, needed: set[str], git) -> tuple[dict[str, str], str | None]:
     """sha256 содержимого ИНДЕКСА для нужных путей; git — общий бюджетный запуск шага.
-    Байты берутся из блоба индекса через git cat-file. Удалённый из индекса файл
-    и симлинк — мимо: запись манифеста не трогается."""
+    Байты берутся из блоба индекса через git cat-file. Удалённый из индекса файл,
+    конфликтная стадия, путь-каталог с тем же префиксом и симлинк — мимо: запись
+    манифеста не трогается."""
     hashes: dict[str, str] = {}
     for rel in sorted(needed):
         # --literal-pathspecs: имя может содержать * или [, путь — не шаблон; режим и
@@ -862,10 +875,13 @@ def _index_shas(worktree: Path, needed: set[str], git) -> tuple[dict[str, str], 
         rc, out, _err = git("--literal-pathspecs", "ls-files", "-s", "-z", "--", rel)
         if rc != 0:
             return {}, f"индекс не прочитан: {_display_path(rel)}"
-        record = out.split("\0", 1)[0]
+        # ls-files -- rel отвечает и записями каталога с тем же префиксом (файл rel
+        # заменён на rel/sub): берётся запись, чей путь после табуляции — ровно rel,
+        # и стадия 0 (1–3 — конфликт слияния); иначе запись манифеста не трогаем
+        record = next((r for r in out.split("\0") if r.partition("\t")[2] == rel), "")
         fields = record.partition("\t")[0].split()
-        if len(fields) < 3:
-            continue  # удалён из индекса — запись не трогаем
+        if len(fields) < 3 or fields[2] != "0":
+            continue  # удалён из индекса, конфликт или путь-каталог — запись не трогаем
         if fields[0] == "120000":
             continue  # симлинк — запись не трогаем
         rc, blob, _err = git("cat-file", "blob", fields[1])
@@ -873,6 +889,39 @@ def _index_shas(worktree: Path, needed: set[str], git) -> tuple[dict[str, str], 
             return {}, f"блоб индекса не прочитан: {_display_path(rel)}"
         hashes[rel] = hashlib.sha256(blob.encode("utf-8", "surrogateescape")).hexdigest()
     return hashes, None
+
+
+def _write_manifest(path: Path, data: bytes) -> bool:
+    """Запись манифеста в worktree без следования по ссылке и без записи в чужой
+    inode: открытие, проверка и запись — один дескриптор, окна между ними нет.
+    O_NOFOLLOW при открытии — симлинк даёт отказ; O_NONBLOCK — FIFO без читателя не
+    подвешивает открытие. Усечение — ПОСЛЕ проверки по дескриптору, не при открытии:
+    подменённое имя (не обычный файл или ЖЁСТКАЯ ссылка на чужой inode, nlink > 1)
+    отказывается нетронутым, усечь чужой файл при открытии (O_TRUNC) нельзя.
+    os.write может записать меньше байтов — остаток дописывается, незавершённая
+    (частичная) запись или ошибка — отказ. Удалённый манифест создаётся заново,
+    как раньше."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    try:
+        fd = os.open(path, flags, 0o644)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            return False  # не обычный файл или жёсткая ссылка на чужой inode
+        view = memoryview(data)
+        os.ftruncate(fd, 0)  # старый текст длиннее нового — хвост не остаётся
+        while view.nbytes:
+            written = os.write(fd, view)
+            if written <= 0:  # 0 — сдвигаться нечем, частичная запись не завершена
+                return False
+            view = view[written:]
+        return True
+    except OSError:
+        return False  # нет места и другие ошибки записи — манифест не записан
+    finally:
+        os.close(fd)
 
 
 def _stage_manifest_shas(worktree: Path, base: str, files: list[str], time_left,
@@ -916,9 +965,8 @@ def _stage_manifest_shas(worktree: Path, base: str, files: list[str], time_left,
             checked[name] = new_text
             if new_text == text:
                 continue  # не менялся относительно базы — в индекс не добавляем
-            try:
-                (worktree / name).write_bytes(new_text.encode("utf-8", "surrogateescape"))
-            except OSError:
+            if not _write_manifest(worktree / name,
+                                   new_text.encode("utf-8", "surrogateescape")):
                 return f"манифест не записан: {name}"
             rc, _out, _err = git("add", "--", name)
             if rc != 0:

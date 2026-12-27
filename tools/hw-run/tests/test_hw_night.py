@@ -2100,7 +2100,8 @@ def test_night_updates_manifest_shas_and_gate_passes_on_published_branch(workroo
 
 def test_manifest_sha_update_touches_only_own_entries():
     """Vendor-запись в другом разделе (отступ в один пробел, тот же path) не меняется;
-    кавычки вокруг path/kind/sha256 допустимы; комментарии, порядок и состав списка
+    кавычки вокруг path/kind/sha256 допустимы; вид кавычек значения сохраняется
+    (сумма та же — строка не переписывается); комментарии, порядок и состав списка
     сохранены."""
     text = (
         "skills:\n"
@@ -2114,13 +2115,62 @@ def test_manifest_sha_update_touches_only_own_entries():
         "   path: tools/hw-run/own.md\n"
         "   kind: vendor\n"
         '   sha256: "vendorsha"\n'
+        " - name: same-sum\n"
+        "   path: tools/hw-run/same.md\n"
+        "   kind: own\n"
+        '   sha256: "' + "a" * 64 + '"\n'
     )
-    new = hw_night._update_own_shas(text, {"tools/hw-run/own.md": "a" * 64})
+    new = hw_night._update_own_shas(text, {"tools/hw-run/own.md": "a" * 64,
+                                            "tools/hw-run/same.md": "a" * 64})
     assert "old" not in new
-    assert "sha256: " + "a" * 64 in new  # own обновлена
+    assert 'sha256: "' + "a" * 64 + '"' in new  # own обновлена, кавычки сохранены
+    assert new.count('"' + "a" * 64 + '"') == 2  # same-sum не переписана: сумма та же
     assert 'sha256: "vendorsha"' in new  # vendor с тем же path не тронут
     assert "# чей-то комментарий" in new  # комментарий сохранён
     assert new.index("- name: own-one") < new.index("- name: vendor-mirror")  # порядок
+
+
+def test_update_own_shas_keeps_quotes_and_skips_same_sum():
+    """Сумма та же — строка не переписывается (кавычки не снимаются, манифест не
+    попадает в коммит без причины); сумма изменилась — прежний вид кавычек значения
+    (двойные, одинарные, без) сохраняется; хвост после значения (комментарий) —
+    как раньше: при переписывании не остаётся."""
+    same = "a" * 64
+    old = "b" * 64
+    new_sha = "c" * 64
+    text = (
+        "skills:\n"
+        "  - name: same\n"
+        "    path: tools/same.md\n"
+        "    kind: own\n"
+        f'    sha256: "{same}"\n'
+        "  - name: double\n"
+        "    path: tools/double.md\n"
+        "    kind: own\n"
+        f'    sha256: "{old}"\n'
+        "  - name: single\n"
+        "    path: tools/single.md\n"
+        "    kind: own\n"
+        f"    sha256: '{old}'\n"
+        "  - name: bare\n"
+        "    path: tools/bare.md\n"
+        "    kind: own\n"
+        f"    sha256: {old}\n"
+        "  - name: tail\n"
+        "    path: tools/tail.md\n"
+        "    kind: own\n"
+        f'    sha256: "{old}" # комментарий\n'
+    )
+    paths = ("tools/double.md", "tools/single.md", "tools/bare.md", "tools/tail.md")
+    hashes = {"tools/same.md": same}  # сумма та же — переписывать не нужно
+    hashes.update({p: new_sha for p in paths})
+    updated = hw_night._update_own_shas(text, hashes)
+    assert f'    sha256: "{same}"\n' in updated  # не переписана: кавычки на месте
+    assert f'    sha256: "{new_sha}"\n' in updated  # двойные сохранены
+    assert f"    sha256: '{new_sha}'\n" in updated  # одинарные сохранены
+    assert f"    sha256: {new_sha}\n" in updated  # без кавычек — как было
+    assert old not in updated  # старые суммы заменены
+    assert "# комментарий" not in updated  # хвост после значения — как раньше, не остаётся
 
 
 def _plant_extra(wt: Path, planted: str) -> None:
@@ -2293,6 +2343,120 @@ def test_manifest_mode_change_is_refused(workroot, repo, monkeypatch):
     assert "непроверенное" in reason and "manifest.yaml" in reason and "режим" in reason
 
 
+def test_manifest_replaced_by_symlink_is_refused_target_intact(workroot, repo, monkeypatch, tmp_path):
+    """Тестовый прогон подменил manifest.yaml ссылкой на чужой файл: цель ссылки не
+    трогается (запись без следования, O_NOFOLLOW), итерация отказана «манифест не
+    записан: manifest.yaml», push нет. На коде до правки цель ссылки перезаписывалась
+    текстом манифеста."""
+    night_setup(monkeypatch, repo)
+    fake_clock(monkeypatch)
+    _manifest_repo(repo)
+    calls = make_executor(monkeypatch, repo, worker={"good-edit": {"files": {
+        "tools/hw-run/hw_events.py": "# журнал исправлен\n",
+        "tools/hw-run/tests/test_nightfix.py": "def test_new():\n    assert True\n",
+    }}})
+    original = hw_night._run
+    branch_pytests = {"n": 0}
+    target = tmp_path / "precious.txt"
+    target.write_text("ЦЕЛЬ ССЫЛКИ", encoding="utf-8")
+
+    def link_at_green(argv, cwd=None, timeout=None):
+        argv = [str(a) for a in argv]
+        if (argv[1:3] == ["-m", "pytest"] and cwd
+                and Path(cwd).name.startswith("hollywool-agents-night-")
+                and not Path(cwd).name.endswith("-base")):
+            branch_pytests["n"] += 1
+            if branch_pytests["n"] == 2:  # первый на ветке — basepre, второй — зелёный
+                manifest = Path(cwd) / "manifest.yaml"
+                manifest.unlink()
+                manifest.symlink_to(target)
+        return original(argv, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(hw_night, "_run", link_at_green)
+    add_problem_events("trouble one")
+    out = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
+    assert out["accepted"] == 0
+    assert not any("push" in argv for argv in calls)
+    reason = read_iterations()[-1]["reason"]
+    assert "манифест не записан: manifest.yaml" in reason
+    assert target.read_text(encoding="utf-8") == "ЦЕЛЬ ССЫЛКИ"  # цель ссылки не тронута
+
+
+def test_manifest_replaced_by_hardlink_is_refused_target_intact(workroot, repo, monkeypatch, tmp_path):
+    """Тестовый прогон подменил manifest.yaml ЖЁСТКОЙ ссылкой на чужой файл (тот же
+    каталог, та же файловая система): обход запрета по-другому способу. Цель ссылки не
+    трогается (запись только в свой inode: обычный файл с единственной жёсткой
+    ссылкой), итерация отказана «манифест не записан: manifest.yaml», push нет.
+    На коде до правки цель перезаписывалась текстом манифеста ещё и ДО проверок —
+    усечением при открытии (O_TRUNC)."""
+    night_setup(monkeypatch, repo)
+    fake_clock(monkeypatch)
+    _manifest_repo(repo)
+    calls = make_executor(monkeypatch, repo, worker={"good-edit": {"files": {
+        "tools/hw-run/hw_events.py": "# журнал исправлен\n",
+        "tools/hw-run/tests/test_nightfix.py": "def test_new():\n    assert True\n",
+    }}})
+    original = hw_night._run
+    branch_pytests = {"n": 0}
+    target = tmp_path / "precious-hardlink.txt"
+    target.write_text("ЦЕЛЬ ЖЁСТКОЙ ССЫЛКИ", encoding="utf-8")
+
+    def hardlink_at_green(argv, cwd=None, timeout=None):
+        argv = [str(a) for a in argv]
+        if (argv[1:3] == ["-m", "pytest"] and cwd
+                and Path(cwd).name.startswith("hollywool-agents-night-")
+                and not Path(cwd).name.endswith("-base")):
+            branch_pytests["n"] += 1
+            if branch_pytests["n"] == 2:  # первый на ветке — basepre, второй — зелёный
+                manifest = Path(cwd) / "manifest.yaml"
+                manifest.unlink()
+                os.link(target, manifest)  # имя манифеста — чужой inode, nlink = 2
+        return original(argv, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(hw_night, "_run", hardlink_at_green)
+    add_problem_events("trouble one")
+    out = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
+    assert out["accepted"] == 0
+    assert not any("push" in argv for argv in calls)
+    reason = read_iterations()[-1]["reason"]
+    assert "манифест не записан: manifest.yaml" in reason
+    assert target.read_text(encoding="utf-8") == "ЦЕЛЬ ЖЁСТКОЙ ССЫЛКИ"  # цель не тронута
+
+
+def test_manifest_deleted_during_green_run_is_recreated(workroot, repo, monkeypatch):
+    """Манифест удалён во время зелёного прогона (после сверки области): прежнее
+    поведение сохранено — файл создаётся заново с обновлённой суммой, итерация
+    принята, настоящий гейт зеленый."""
+    night_setup(monkeypatch, repo)
+    fake_clock(monkeypatch)
+    _manifest_repo(repo)
+    make_executor(monkeypatch, repo, worker={"good-edit": {"files": {
+        "tools/hw-run/hw_events.py": "# журнал исправлен\n",
+        "tools/hw-run/tests/test_nightfix.py": "def test_new():\n    assert True\n",
+    }}})
+    original = hw_night._run
+    branch_pytests = {"n": 0}
+
+    def unlink_at_green(argv, cwd=None, timeout=None):
+        argv = [str(a) for a in argv]
+        if (argv[1:3] == ["-m", "pytest"] and cwd
+                and Path(cwd).name.startswith("hollywool-agents-night-")
+                and not Path(cwd).name.endswith("-base")):
+            branch_pytests["n"] += 1
+            if branch_pytests["n"] == 2:  # первый на ветке — basepre, второй — зелёный
+                (Path(cwd) / "manifest.yaml").unlink()
+        return original(argv, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(hw_night, "_run", unlink_at_green)
+    add_problem_events("trouble one")
+    out = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
+    assert out["accepted"] == 1, read_iterations()[-1]
+    wt = worktrees(workroot)[0]
+    assert (wt / "manifest.yaml").is_file()
+    rc, text = _gate_rc(wt)
+    assert rc == 0, text
+
+
 def test_checked_lf_name_does_not_authorize_cr_name(workroot, repo, monkeypatch):
     fake_clock(monkeypatch)
     calls = make_executor(monkeypatch, repo, worker={"good-edit": {"files": {
@@ -2418,7 +2582,7 @@ def test_manifest_parser_agrees_with_manifest_io(indent):
     updated = hw_night._update_own_shas(text, {"tools/hw-run/own": "a" * 64})
     got = parse_entries(updated)
     assert [e["sha256"] for e in got] == ["a" * 64, "vendor-old", "other-old"]
-    assert f"{field}sha256 : " + "a" * 64 in updated
+    assert f"{field}sha256 : '" + "a" * 64 + "'" in updated  # одинарные кавычки сохранены
 
 
 def test_invalid_utf8_unchecked_name_records_refusal(workroot, repo, monkeypatch):
@@ -2461,6 +2625,101 @@ def test_index_hash_uses_blob_not_worktree(repo):
     hashes, why = hw_night._index_shas(repo, {"tools/hw-run/hw_events.py"}, git)
     assert why is None
     assert hashes == {"tools/hw-run/hw_events.py": hashlib.sha256(staged).hexdigest()}
+
+
+def test_index_hash_ignores_directory_prefix_match(repo):
+    """Файл по пути из манифеста заменён каталогом: git ls-files -s -- rel отвечает
+    записью вложенного файла rel/sub, и его сумма не подставляется в запись манифеста —
+    принимается только запись с путём (после табуляции) ровно rel."""
+    own = repo / "tools/hw-run/own.md"
+    own.write_text("файл", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "own"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "rm", "--", "tools/hw-run/own.md"],
+                   check=True, capture_output=True)
+    own.mkdir()
+    (own / "sub").write_text("вложенный файл", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+
+    def git(*args):
+        return hw_night._run(["git", "-C", str(repo), *args])
+
+    hashes, why = hw_night._index_shas(repo, {"tools/hw-run/own.md"}, git)
+    assert why is None
+    assert hashes == {}  # rel в индексе нет — запись манифеста не тронута
+
+
+def test_index_hash_ignores_unmerged_stages(repo):
+    """Конфликт слияния по пути из манифеста: ls-files -s отвечает стадиями 1–3,
+    принимается только стадия 0 — запись манифеста не тронута."""
+    events = repo / "tools/hw-run/hw_events.py"
+    subprocess.run(["git", "-C", str(repo), "checkout", "-q", "-b", "side"],
+                   check=True, capture_output=True)
+    events.write_text("side", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "commit", "-qam", "side"],
+                   check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "checkout", "-q", "main"],
+                   check=True, capture_output=True)
+    events.write_text("main", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "commit", "-qam", "main"],
+                   check=True, capture_output=True)
+    merge = subprocess.run(["git", "-C", str(repo), "merge", "side"],
+                           capture_output=True, check=False)
+    assert merge.returncode != 0  # конфликт по файлу оставлен неразрешённым
+
+    def git(*args):
+        return hw_night._run(["git", "-C", str(repo), *args])
+
+    hashes, why = hw_night._index_shas(repo, {"tools/hw-run/hw_events.py"}, git)
+    assert why is None
+    assert hashes == {}  # стадий 0 нет — запись манифеста не тронута
+
+
+def test_write_manifest_creates_and_writes_regular_file(tmp_path):
+    path = tmp_path / "manifest.yaml"  # удалённый манифест — создаётся заново
+    assert hw_night._write_manifest(path, b"skills:\n") is True
+    assert path.read_bytes() == b"skills:\n"
+
+
+def test_write_manifest_refuses_fifo_without_waiting(tmp_path):
+    """FIFO вместо манифеста: отказ сразу, без ожидания читателя (O_NONBLOCK)."""
+    fifo = tmp_path / "manifest.yaml"
+    os.mkfifo(fifo)
+    assert hw_night._write_manifest(fifo, b"skills:\n") is False
+
+
+def test_write_manifest_refuses_partial_write(tmp_path, monkeypatch):
+    """os.write записывает половину буфера и в конце 0 байтов: частичная запись —
+    отказ, манифест не считается записанным."""
+    path = tmp_path / "manifest.yaml"
+    real_write = os.write
+
+    def half_write(fd, data):
+        return real_write(fd, data[: len(data) // 2])
+
+    monkeypatch.setattr(os, "write", half_write)
+    assert hw_night._write_manifest(path, b"skills:\n") is False
+
+
+def test_write_manifest_refuses_hardlink_without_touching_target(tmp_path):
+    """Имя манифеста подменено ЖЁСТКОЙ ссылкой на чужой файл (обход запрета по-другому
+    способу): отказ, и чужой файл не усечён и не перезаписан — усечение делается
+    только ПОСЛЕ проверки дескриптора, не при открытии."""
+    target = tmp_path / "precious.txt"
+    target.write_text("ЦЕЛЬ", encoding="utf-8")
+    path = tmp_path / "manifest.yaml"
+    os.link(target, path)  # nlink = 2: имя манифеста — чужой inode
+    assert hw_night._write_manifest(path, b"skills:\n") is False
+    assert target.read_text(encoding="utf-8") == "ЦЕЛЬ"  # цель не тронута
+
+
+def test_write_manifest_truncates_stale_tail(tmp_path):
+    """Усечение перенесено с открытия на дескриптор: старый хвост длиннее новых
+    данных не остаётся в файле после успешной записи."""
+    path = tmp_path / "manifest.yaml"
+    path.write_bytes(b"x" * 4096)
+    assert hw_night._write_manifest(path, b"skills:\n") is True
+    assert path.read_bytes() == b"skills:\n"
 
 
 def test_worker_committed_rename_inside_tools_is_accepted(workroot, repo, monkeypatch):
