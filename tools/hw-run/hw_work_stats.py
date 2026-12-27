@@ -203,7 +203,40 @@ def _number(value):
     return value
 
 
+def codex_usage(tokens):
+    """(input без кеша, cache_read, cache_write, output, reasoning_in_output, total) одного
+    события turn.completed: input_tokens ВКЛЮЧАЕТ cached_input_tokens, reasoning — часть
+    output (codex-rs TokenUsage; живой stdout и rollouts 26.12: total = input + output)."""
+    reads = _number(tokens.get("cached_input_tokens") or 0)
+    writes = _number(tokens.get("cache_write_input_tokens") or 0)
+    total_input = _number(tokens.get("input_tokens"))
+    output = _number(tokens.get("output_tokens"))
+    reasoning = _number(tokens.get("reasoning_output_tokens") or 0)
+    uncached = total_input - reads
+    total = uncached + reads + writes + output
+    if uncached < 0 or reasoning > output or not total:
+        raise ValueError("codex usage components do not add up")
+    return (uncached, reads, writes, output, reasoning, total)
+
+
+def agy_usage(tokens):
+    """То же для итогового конверта agy: input_tokens уже без кеша, output_tokens включает
+    thinking_tokens, кеша записи нет (docs/antigravity headless + живой итог 26.12)."""
+    uncached = _number(tokens.get("input_tokens"))
+    reads = _number(tokens.get("cache_read_tokens") or 0)
+    output = _number(tokens.get("output_tokens"))
+    reasoning = _number(tokens.get("thinking_tokens") or 0)
+    total = uncached + reads + output
+    if reasoning > output or not total:
+        raise ValueError("agy usage components do not add up")
+    return (uncached, reads, 0, output, reasoning, total)
+
+
 def _normalized(cli, event):
+    if cli == "codex":
+        return codex_usage(_obj(event.get("usage"))), True
+    if cli == "agy":
+        return agy_usage(_obj(event.get("usage"))), event.get("status") == "SUCCESS"
     if cli == "pi":
         msg = _obj(event.get("message"))
         api = msg.get("api")
@@ -243,6 +276,11 @@ def native_cli(argv):
         return cli
     if cli in ("opencode", "opencode2") and ("--format", "json") in pairwise(argv):
         return cli
+    # codex exec --json печатает JSONL события, agy --output-format json — итоговый конверт
+    if cli == "codex" and "--json" in argv and "exec" in argv[1:2]:
+        return cli
+    if cli == "agy" and ("--output-format", "json") in pairwise(argv):
+        return cli
     return None
 
 
@@ -267,6 +305,11 @@ class NativeTurns:
         event = dict(pairs)  # Keep the legacy last-key-wins parse, but not for native usage.
         self.duplicate |= len(event) != len(pairs)
         return event
+
+    def skips(self, head):
+        """Длинная строка Codex `item.*` (вывод инструмента, ответ) расхода не несёт: её пропуск
+        не делает счёт неполным. Любая другая длинная строка останавливает нативный учёт."""
+        return self.cli == "codex" and re.match(rb'\s*\{\s*"type"\s*:\s*"item\.', head) is not None
 
     def decode(self, raw):
         self.lines += 1
@@ -310,6 +353,21 @@ class NativeTurns:
                 self.partial = True
                 return  # A second turn_end cannot add another response without a new turn.
             self.waiting.clear()
+        elif self.cli == "codex":
+            # exec --json: один ход = одно событие turn.completed с расходом этого хода
+            if kind in ("error", "turn.failed"):
+                self.partial = True
+            if kind != "turn.completed":
+                return
+            self.turn += 1
+            key = ("turn", self.turn)
+            self.final = True
+        elif self.cli == "agy":
+            # --output-format json: единственный конверт с полем usage в конце запуска
+            if not isinstance(event.get("usage"), dict):
+                return
+            key = ("envelope",)
+            self.final = True
         else:
             if kind in ("error", "retry"):
                 self.partial = True
@@ -361,6 +419,12 @@ class NativeTurns:
             if not size:
                 break
             raw = handle.readline(min(size, LINE_LIMIT + 1))
+            if len(raw) > LINE_LIMIT and self.skips(raw):
+                size -= len(raw)
+                while size and raw and not raw.endswith(b"\n"):
+                    raw = handle.readline(min(size, LINE_LIMIT + 1))
+                    size -= len(raw)
+                continue
             if len(raw) > LINE_LIMIT or not raw.endswith(b"\n"):
                 break  # Never reinterpret a fragment of a long line as an event.
             size -= len(raw)
@@ -383,8 +447,10 @@ def _captured_usage(capture):
     capture = _obj(capture)
     totals = _obj(capture.get("totals"))
     partial = capture.get("partial")
+    children = capture.get("child_sessions")  # потомки Codex: может не быть (старые квитанции)
     if (type(capture.get("version")) is int and capture["version"] == USAGE_VERSION
-            and type(partial) is bool and totals.keys() <= set(FIELDS)):
+            and type(partial) is bool and totals.keys() <= set(FIELDS)
+            and (children is None or type(children) is int and children >= 0)):
         try:
             if (all(_number(n) >= 0 for n in totals.values())
                     and _number(totals.get("total")) == sum(_number(totals.get(k)) for k in COMPONENTS) > 0

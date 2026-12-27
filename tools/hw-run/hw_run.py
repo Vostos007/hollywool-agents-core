@@ -62,6 +62,7 @@ store.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import contextlib
 import contextvars
 import copy
@@ -84,7 +85,7 @@ import tempfile
 import threading
 import time
 import uuid
-from datetime import timedelta, timezone
+from datetime import date, timedelta, timezone
 from functools import lru_cache
 from decimal import Decimal
 from pathlib import Path
@@ -7287,6 +7288,12 @@ def _run_task_once(
         if not (defer_premature and _deferred_receipt(result)):
             try:
                 reported_output, result["native_usage"] = hw_scores.collect_run_usage(job, argv)
+                if exe == "codex" and "--json" in argv:
+                    # stdout корня не содержит расход дочерних сессий: они в rollout-файлах,
+                    # домашняя папка та же, что у сверки модели (CODEX_HOME или overlay ревью)
+                    result["native_usage"] = _codex_child_usage(
+                        result["native_usage"], _codex_sessions_home(child_env, wrap, job, cwd),
+                        verdict.get("session_id"), started, time.time())
             except Exception as exc:  # noqa: BLE001 — keep the legacy score scan on telemetry failure
                 print(f"hw-run warning: расход не измерен ({type(exc).__name__})", file=sys.stderr)
         # One terminal transition under the lock: a cancel that arrived before this point wins in
@@ -7859,6 +7866,207 @@ def codex_rollout_facts(home: Path, session: str | None, *, private: bool = Fals
 def _codex_rollout(home: Path, session: str | None) -> tuple[str | None, str | None]:
     facts = codex_rollout_facts(home, session)
     return facts["model"], facts["effort"]
+
+
+CODEX_ROLLOUT_LINE_LIMIT = 1024 * 1024  # head первой строки rollout-файла: session_meta с инструкциями бывает ~30 КиБ
+CODEX_TOKEN_PROBE = 256  # где в начале строки события искать "token_count" (живые rollouts: смещение 90)
+CODEX_SESSION_DAY = 86400  # запас окна дней в обе стороны: часовой пояс папок сессий
+
+
+def _codex_sessions_home(child_env: dict, wrap: list[str], job: Path, cwd: Path) -> Path:
+    """Домашняя папка Codex, которой пользовался сам запуск (как у сверки модели): ревью под
+    bwrap пишет сессии в верхний слой overlay своего .codex, правка — в CODEX_HOME/~/.codex."""
+    if wrap:
+        return job / "overlay" / "0" / "upper"
+    # относительный CODEX_HOME Codex читает от папки задания, а не от папки раннера
+    return Path(cwd) / (child_env.get("CODEX_HOME") or (Path.home() / ".codex"))
+
+
+def _codex_rollout_link(path: Path) -> tuple[str | None, str | None]:
+    """(своя сессия, родитель) по первой строке rollout-файла. Второй session_meta — копия
+    родителя при fork: только первая строка идентифицирует сессию. Не JSON-объект, строка сверх
+    предела — ValueError, отказ чтения — OSError: файл мог быть потомком, вызывающий ставит
+    partial. Пустой файл (сессия только создаётся) и сессия без родителя — не потомок. Читается только начало файла:
+    опознание не зависит от размера файла целиком — файл сверх предела чтения расхода
+    опознаётся как потомок и даёт partial, а не теряется молча."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    dir_fd = os.open(path.parent, flags | os.O_DIRECTORY)
+    try:
+        fd = os.open(path.name, flags, dir_fd=dir_fd)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("rollout is not a regular file")
+            head = b""
+            while len(head) <= CODEX_ROLLOUT_LINE_LIMIT:
+                chunk = os.read(fd, CODEX_ROLLOUT_LINE_LIMIT + 1 - len(head))
+                if not chunk:
+                    break
+                head += chunk
+                if b"\n" in chunk:
+                    break  # хвост после первой строки не читается
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dir_fd)
+    first = head.partition(b"\n")[0]
+    if not head:
+        return None, None
+    if len(first) > CODEX_ROLLOUT_LINE_LIMIT:
+        raise ValueError("rollout head line is too long")
+    try:
+        event = json.loads(first)
+    except RecursionError as exc:
+        raise ValueError("rollout head is not readable") from exc
+    payload = event.get("payload") if isinstance(event, dict) else None
+    if not isinstance(event, dict) or event.get("type") != "session_meta" or not isinstance(payload, dict):
+        raise ValueError("rollout head is not session_meta")
+    source = payload.get("source")
+    spawn = (source.get("subagent") or {}).get("thread_spawn") \
+        if isinstance(source, dict) and isinstance(source.get("subagent"), dict) else None
+    parent = spawn.get("parent_thread_id") if isinstance(spawn, dict) else None
+    parent = parent if isinstance(parent, str) and parent else payload.get("parent_thread_id")
+    own = payload.get("id")
+    own = own if isinstance(own, str) and own else None
+    parent = parent if isinstance(parent, str) and parent else None
+    return own, parent
+
+
+def _codex_rollout_tokens(path: Path) -> tuple[tuple | None, bool]:
+    """(расход rollout-файла, битые ли данные). Расход — последнее событие token_count с
+    payload.info.total_token_usage (накопительный счётчик сессии, у fork-сессий с нуля),
+    нормализуется той же codex_usage. Файл читается построчно в пределах общего предела файла:
+    JSON разбирается только у строк-кандидатов ("token_count" в начале строки), длинные строки
+    текста инструмента — обычное дело — не разбираются и измерение не портят. Битая строка-
+    кандидат, недоступный или недочитанный файл — флаг True: измеренное сохраняется, попытка
+    помечается неполной."""
+    import hw_work_stats
+
+    usage = None
+    broken = False
+    try:
+        handle, size = hw_scores._read_small(path, hw_scores.STDOUT_LIMIT_BYTES)
+    except (OSError, ValueError):  # симлинк, не файл, больше предела чтения
+        return None, True
+    with handle:
+        remaining = size
+        while remaining:
+            try:
+                raw = handle.readline(remaining)
+            except OSError:  # измеренное до сбоя сохраняется, остаток помечен ниже
+                break
+            if not raw:
+                break
+            remaining -= len(raw)
+            if b'"token_count"' not in raw[:CODEX_TOKEN_PROBE]:
+                continue  # не событие расхода: содержимое строки не разбирается, любой длины
+            try:
+                event = json.loads(raw)
+            except (ValueError, RecursionError):
+                broken = True
+                continue
+            payload = event.get("payload") if isinstance(event, dict) else None
+            if (isinstance(payload, dict) and payload.get("type") == "token_count"
+                    and isinstance(payload.get("info"), dict)
+                    and isinstance(payload["info"].get("total_token_usage"), dict)):
+                try:
+                    usage = hw_work_stats.codex_usage(payload["info"]["total_token_usage"])
+                except ValueError:  # негодный счётчик не затирает последнее годное измерение
+                    broken = True
+        if remaining:
+            broken = True
+    return usage, broken
+
+
+def _codex_child_usage(receipt: dict | None, home: Path, session: str | None, start: float, end: float) -> dict | None:
+    """Квитанция native_usage корня с прибавленным расходом дочерних сессий Codex.
+    Потомки — в <home>/sessions/ГГГГ/ММ/ДД/rollout-*.jsonl: связь по первой строке session_meta
+    (payload.id — своя сессия, parent из payload.source.subagent.thread_spawn.parent_thread_id
+    или payload.parent_thread_id), замыкание от сессии корня. Папки дней — от старта задания
+    до конца с запасом суток в обе стороны; целиком читаются только файлы потомков. Сбой учёта
+    не трогает результат задания: ошибка чтения потомка или папки — partial, измеренное
+    сохраняется; нет папки сессий или ничего не найдено — квитанция корня как есть. В квитанции
+    только числа: totals — вся сумма, partial, необязательное child_sessions — число потомков.
+    receipt None: корень сорвался (отказ хода, таймаут) и в stdout расхода нет — его расход
+    берётся из собственного rollout-файла, если он есть, и попытка всегда partial."""
+    import hw_work_stats
+
+    if not isinstance(session, str) or not re.fullmatch(r"[A-Za-z0-9-]+", session):
+        return receipt
+    lost_root = receipt is None
+    base = receipt if receipt is not None else {
+        "version": hw_work_stats.USAGE_VERSION, "totals": {}, "partial": True}
+    totals = base["totals"]
+    partial = bool(base.get("partial"))
+    files: dict[str, Path] = {}
+    children: dict[str, list[str]] = {}
+    sessions = home / "sessions"
+    scan: Path | None = None
+    try:
+        info = sessions.stat()
+    except FileNotFoundError:
+        pass  # нет папки сессий: ничего не найдено, квитанция корня как есть
+    except OSError:
+        partial = True  # папка есть, но не читается: корень сохраняется, попытка неполная
+    else:
+        scan = sessions if stat.S_ISDIR(info.st_mode) else None
+    if scan is not None:
+        day = date.fromtimestamp(max(0.0, min(start, end)) - CODEX_SESSION_DAY)
+        last = date.fromtimestamp(max(0.0, max(start, end)) + CODEX_SESSION_DAY)
+        while day <= last:
+            folder = scan / f"{day:%Y/%m/%d}"
+            try:
+                with os.scandir(folder) as entries:
+                    names = [entry.name for entry in entries
+                             if entry.name.startswith("rollout-") and entry.name.endswith(".jsonl")
+                             and entry.is_file(follow_symlinks=False)]
+            except FileNotFoundError:
+                day += timedelta(days=1)
+                continue
+            except OSError:  # день есть, но не читается: потомков в нём не видно
+                partial = True
+                day += timedelta(days=1)
+                continue
+            for name in names:
+                try:
+                    own, parent = _codex_rollout_link(folder / name)
+                except (OSError, ValueError):  # не опознан: мог быть потомком
+                    partial = True
+                    continue
+                if own == session:
+                    files[own] = folder / name
+                elif own is not None and parent is not None:
+                    files[own] = folder / name
+                    children.setdefault(parent, []).append(own)
+            day += timedelta(days=1)
+    seen = {session}
+    stack = [session]
+    while stack:
+        for child in children.get(stack.pop(), ()):
+            if child not in seen:  # потомки потомков — тем же замыканием
+                seen.add(child)
+                stack.append(child)
+    found = seen - {session}
+    if not found and not partial and not lost_root:
+        return receipt  # ничего не найдено и всё читалось: квитанция корня как есть
+    if not found and not lost_root:
+        # папка/день не читались: корень сохраняется, попытка неполная, потомков не видно
+        return {"version": base.get("version"),
+                "totals": {field: totals.get(field) or 0 for field in hw_work_stats.FIELDS},
+                "partial": True}
+    sums = Counter({field: totals.get(field) or 0 for field in hw_work_stats.FIELDS})
+    for own in sorted(found | ({session} & files.keys() if lost_root else set())):
+        values, broken = _codex_rollout_tokens(files[own])
+        partial = partial or broken
+        if values is None or values[5] > hw_scores.MAX_TOKENS:  # без читаемого/представимого расхода
+            partial = True
+            continue
+        sums.update(dict(zip(hw_work_stats.FIELDS, values)))
+    if any(value > hw_scores.MAX_TOKENS for value in sums.values()):
+        return None  # сумма сверх предела формата не записывается как измерение
+    if not sums["total"]:
+        return None  # ни корень, ни потомки не измерены
+    return {"version": base.get("version"), "totals": {field: sums[field] for field in hw_work_stats.FIELDS},
+            "partial": partial, **({"child_sessions": len(found)} if found else {})}
 
 
 def _runtime_vendor_families(models: list[str], *, matched_fallback: str | None = None) -> list[str]:

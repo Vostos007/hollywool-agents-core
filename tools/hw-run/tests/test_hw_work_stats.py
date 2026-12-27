@@ -51,7 +51,14 @@ def write_json(path, value):
 
 
 def trace(folder, cli, events):
-    argv = [f"/bin/{cli}", "--mode", "rpc"] if cli == "pi" else [cli, "run", "--format", "json"]
+    if cli == "pi":
+        argv = [f"/bin/{cli}", "--mode", "rpc"]
+    elif cli == "codex":
+        argv = ["codex", "exec", "--json", "prompt"]
+    elif cli == "agy":
+        argv = ["agy", "--output-format", "json", "--print", "prompt"]
+    else:
+        argv = [cli, "run", "--format", "json"]
     write_json(folder / "command.json", {"argv": argv})
     (folder / "stdout.txt").write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
 
@@ -342,3 +349,126 @@ def test_cached_partial_retry_preserves_observed_usage_without_double_counting(t
             attempt.rmdir()
         usage = report(tmp_path)["cohort_usage"]
         assert (usage["attempts"], usage["partial_attempts"], usage["measured"]["total"]) == (1, 1, 39)
+
+
+# --- нативный расход codex и agy ------------------------------------------------------------------
+
+
+def _usage(folder):
+    argv = json.loads((folder / "command.json").read_text())["argv"]
+    return stats.scores.collect_run_usage(folder, argv)[1]
+
+
+def test_codex_turn_completed_usage_is_input_without_cache(tmp_path):
+    """Живой stdout задания sol-codex 26.12: input_tokens ВКЛЮЧАЕТ cached_input_tokens,
+    reasoning — часть output; hw-run считает input без кеша и тот же total."""
+    events = [
+        {"type": "thread.started", "thread_id": "01a2b311-4a1a-7fb1-8f6d-4f58501fa181"},
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "done"}},
+        {"type": "turn.completed", "usage": {"input_tokens": 5212738, "cached_input_tokens": 5083833,
+                                            "cache_write_input_tokens": 0, "output_tokens": 37106,
+                                            "reasoning_output_tokens": 17178}},
+    ]
+    folder = job(tmp_path, START + 10, "task", cli="codex", events=events)
+    assert _usage(folder) == {"version": 1, "totals": {"input": 128905, "cache_read": 5083833,
+                                                       "cache_write": 0, "output": 37106,
+                                                       "reasoning_in_output": 17178,
+                                                       "total": 5249844},
+                              "partial": False}
+    assert report(tmp_path)["tasks"][0]["usage"]["complete_attempts"] == 1
+
+
+@pytest.mark.parametrize("separators", [(",", ":"), (", ", ": ")])
+@pytest.mark.parametrize("kind, measured", [("item.completed", True), ("turn.completed", False)])
+def test_codex_long_item_line_does_not_stop_native_usage(tmp_path, kind, measured, separators):
+    """Вывод инструмента длиннее 1 МиБ расхода не несёт; длинная строка другого вида — неизвестность."""
+    turn = {"type": "turn.completed", "usage": {"input_tokens": 30, "cached_input_tokens": 10,
+                                                "output_tokens": 6}}
+    folder = job(tmp_path, START + 10, "task", cli="codex", events=[turn])
+    lines = [{"type": kind, "item": {"text": "x" * (2 * 1024 * 1024 + 5)}}, turn]
+    (folder / "stdout.txt").write_text(
+        "".join(json.dumps(line, separators=separators) + "\n" for line in lines))
+    native = _usage(folder)
+    with open(folder / "stdout.txt", "rb") as handle:
+        totals, partial = stats.NativeTurns("codex").read(handle, (folder / "stdout.txt").stat().st_size)
+    if measured:
+        assert native["totals"]["total"] == totals["total"] == 36
+        assert native["partial"] is partial is False
+    else:
+        assert native is None and not totals and partial is True
+
+
+def test_codex_completed_turns_are_summed_and_a_failed_turn_stays_partial(tmp_path):
+    events = [{"type": "turn.completed", "usage": {"input_tokens": 30, "cached_input_tokens": 10,
+                                                   "output_tokens": 6, "reasoning_output_tokens": 2}},
+              {"type": "turn.completed", "usage": {"input_tokens": 50, "cached_input_tokens": 20,
+                                                   "output_tokens": 9, "reasoning_output_tokens": 3}}]
+    folder = job(tmp_path, START + 10, "task", cli="codex", events=events)
+    assert _usage(folder)["totals"] == {"input": 50, "cache_read": 30, "cache_write": 0,
+                                        "output": 15, "reasoning_in_output": 5, "total": 95}
+    events = [{"type": "turn.failed"},
+              {"type": "turn.completed", "usage": {"input_tokens": 30, "cached_input_tokens": 10,
+                                                   "output_tokens": 6}}]
+    folder = job(tmp_path, START + 20, "task", cli="codex", events=events, suffix="bbbbbb")
+    native = _usage(folder)
+    # провал хода помечает попытку неполной, расход завершившегося хода остаётся при ней
+    assert native["partial"] is True and native["totals"]["total"] == 36
+
+
+def test_codex_usage_components_that_do_not_add_up_give_no_number(tmp_path):
+    bad = ({"input_tokens": 5, "cached_input_tokens": 10, "output_tokens": 6},  # кеш больше входа
+           {"input_tokens": 5, "output_tokens": 1, "reasoning_output_tokens": 9},  # reasoning > output
+           {"input_tokens": 0, "output_tokens": 0},  # нулевой счётчик — не расход
+           {"input_tokens": "5", "output_tokens": 1})  # не целые числа
+    for n, usage in enumerate(bad):
+        folder = job(tmp_path, START + 10, "task", cli="codex",
+                     events=[{"type": "turn.completed", "usage": usage}], suffix=f"bad0{n}")
+        assert _usage(folder) is None
+
+
+def test_agy_final_envelope_usage_counts_thinking_inside_output(tmp_path):
+    """Живой итог agy 26.12: input без кеша, output включает thinking, cache_read отдельным
+    полем; неуспешный конверт — расход неполный, а не «полный»."""
+    envelope = {"conversation_id": "8b9e8da4-9b6b-4366-bf9a-6e9ea88d1cc5", "status": "SUCCESS",
+                "response": "done", "usage": {"input_tokens": 266508, "output_tokens": 74052,
+                                              "thinking_tokens": 45825, "cache_read_tokens": 7655750,
+                                              "total_tokens": 340560}}
+    folder = job(tmp_path, START + 10, "task", cli="agy", events=[envelope])
+    assert _usage(folder) == {"version": 1, "totals": {"input": 266508, "cache_read": 7655750,
+                                                       "cache_write": 0, "output": 74052,
+                                                       "reasoning_in_output": 45825,
+                                                       "total": 7996310},
+                              "partial": False}
+    folder = job(tmp_path, START + 20, "task", cli="agy", events=[envelope | {"status": "ERROR"}],
+                 suffix="bbbbbb")
+    native = _usage(folder)
+    assert native["partial"] is True and native["totals"]["total"] == 7996310
+    folder = job(tmp_path, START + 30, "task", cli="agy",
+                 events=[envelope | {"usage": {"input_tokens": 5, "output_tokens": 1,
+                                               "thinking_tokens": 9}}], suffix="cccccc")
+    assert _usage(folder) is None  # thinking > output: счётчики не бьются — числа нет
+
+
+def test_codex_and_agy_native_cli_recognition():
+    assert stats.native_cli(["codex", "exec", "-m", "m", "--json", "p"]) == "codex"
+    assert stats.native_cli(["codex", "exec", "p"]) is None  # без --json нет JSONL-событий
+    assert stats.native_cli(["agy", "--output-format", "json", "--print", "p"]) == "agy"
+    assert stats.native_cli(["agy", "--print", "p"]) is None
+
+
+def test_captured_usage_accepts_receipts_with_and_without_child_sessions(tmp_path):
+    """Квитанции с необязательным child_sessions (потомки Codex) и старые без него читаются
+    одинаково; чужое значение поля квитанцию бракует как раньше."""
+    root = {"version": 1, "partial": False,
+            "totals": {"input": 20, "cache_read": 6, "cache_write": 3, "output": 10,
+                       "reasoning_in_output": 4, "total": 39}}
+    with_child = {**root, "child_sessions": 2}
+    assert stats._captured_usage(root) == (root["totals"], False)
+    assert stats._captured_usage(with_child) == (root["totals"], False)
+    assert stats._captured_usage({**root, "child_sessions": -1}) == ({}, True)
+    assert stats._captured_usage({**root, "child_sessions": "2"}) == ({}, True)
+    folder = job(tmp_path, START + 10, "task", status="failed")
+    write_json(folder / "result.json", json.loads((folder / "result.json").read_text())
+               | {"native_usage": with_child})
+    usage = report(tmp_path)["cohort_usage"]
+    assert (usage["attempts"], usage["partial_attempts"], usage["measured"]["total"]) == (1, 0, 39)

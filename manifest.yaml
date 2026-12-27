@@ -436,21 +436,21 @@ orchestration:
     kind: own
     source: hollywool-agents
     version: "5"
-    sha256: "30d422f4b1a70dabf11e91687618796acc18e25f6f4ec64ded7f77f30901f1bc"
+    sha256: "afe4857cc90520efe26d7f12f26d38df6a44836d8e4389aeec5222e4dd537585"
 
   - name: hw-run-scores
     path: tools/hw-run/hw_scores.py
     kind: own
     source: hollywool-agents
     version: "2"
-    sha256: "07413cf1fa317359d3827a5748867a432db27cc80543177fa771b00735b2520f"
+    sha256: "43a74a97224bbf7e2abce7fe1000c02bc8bf81811d569c440b752a603687db5a"
 
   - name: hw-run-work-stats
     path: tools/hw-run/hw_work_stats.py
     kind: own
     source: hollywool-agents
     version: "1"
-    sha256: "9cbb6e1daaa37eb7173b1678fa59d3e1e8cc4ea0a0961aa80c7785f9f3407826"
+    sha256: "871ac6607e2dbc3853c1d449519b0aadb9ec9586d16045255529b54ba7fbf69d"
 
   - name: hw-coordinator-launcher
     path: bin/hw-coordinator

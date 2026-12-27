@@ -713,7 +713,7 @@ def stdout_output_tokens(job_dir, *, native=None) -> tuple[int | None, bool]:
         handle, size = _read_small(Path(job_dir) / "stdout.txt", STDOUT_LIMIT_BYTES)
         with handle:
             remaining = size
-            oversized = False
+            oversized = skipped = False
             while remaining:
                 raw = handle.readline(min(remaining, 1024 * 1024 + 1))
                 if not raw:
@@ -721,8 +721,9 @@ def stdout_output_tokens(job_dir, *, native=None) -> tuple[int | None, bool]:
                 remaining -= len(raw)
                 if oversized or len(raw) > 1024 * 1024:
                     complete = False
+                    skipped = skipped if oversized else native is not None and native.skips(raw)
                     oversized = not raw.endswith(b"\n")
-                    if native is not None:
+                    if native is not None and not skipped:
                         native.stopped = native.partial = True
                     continue
                 try:
