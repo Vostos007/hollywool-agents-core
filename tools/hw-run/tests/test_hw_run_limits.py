@@ -968,7 +968,11 @@ def _own_job(jobs: Path) -> Path:
     return own[0]
 
 
-def test_provider_slot_timeout_when_account_full(glm_env, tmp_path, monkeypatch):
+@pytest.mark.parametrize("slot_wait", [0.0, 0.3], ids=["zero", "short"])
+def test_provider_slot_timeout_when_account_full(glm_env, tmp_path, monkeypatch, capsys, slot_wait):
+    """Отказ по сроку ожидания слота: прежняя причина provider_slot_timeout и поля account,
+    limit, concurrent_at_start, waited_s в итоге; в stderr — строка с действием (подождать
+    дольше через --slot-wait или взять другую связку). 0 — отказ сразу, без пауз."""
     jobs = tmp_path / "jobs"
     for i in range(4):
         _hold_provider_job(jobs, f"job-busy-{i}")
@@ -977,8 +981,15 @@ def test_provider_slot_timeout_when_account_full(glm_env, tmp_path, monkeypatch)
     counter.write_text("0")
     _staged_opencode2(glm_env, counter, tmp_path)
     result = hw_run.run_task("glm-oc", "task", task_mode="implementation", workdir=tmp_path,
-                             start_timeout_s=0.3, timeout_s=10)
+                             slot_wait_s=slot_wait, timeout_s=10)
     assert result["status"] == "failed" and result["reason"] == "provider_slot_timeout"
+    assert (result["account"], result["limit"], result["concurrent_at_start"]) == ("zcode", 4, 4)
+    assert result["waited_s"] == pytest.approx(slot_wait, abs=0.05)  # шаг ≤ дедлайна
+    err = capsys.readouterr().err
+    assert "слот аккаунта zcode не освободился" in err
+    assert "--slot-wait" in err and "другую связку" in err
+    assert result["elapsed_s"] < 5
+    assert counter.read_text() == "0"  # агент не запускался
 
 
 def test_provider_slot_wait_then_start(glm_env, tmp_path, monkeypatch):
@@ -995,6 +1006,110 @@ def test_provider_slot_wait_then_start(glm_env, tmp_path, monkeypatch):
                              start_timeout_s=30, timeout_s=30)
     assert result["status"] == "ok"
     assert waits == []
+
+
+@pytest.mark.parametrize("bad", [-1, float("nan"), float("inf")], ids=["negative", "nan", "inf"])
+def test_slot_wait_value_refused_before_job_creation(glm_env, tmp_path, bad):
+    """Негодное ожидание слота — отказ до создания задания (потолок 7200 с проверяет флаг)."""
+    with pytest.raises(hw_run.HwRunError, match=r"--slot-wait: конечное число"):
+        hw_run.run_task("glm-pi", "hi", slot_wait_s=bad)
+    assert not list(hw_run.jobs_root().glob("job-*"))
+
+
+def test_slot_wait_cli_refuses_bad_value_and_plan_shows_it(glm_env, capsys):
+    """CLI: негодное --slot-wait — отказ кодом 2 до создания задания; --plan-only показывает
+    значение ожидания (умолчание 600, явное — как передано)."""
+    assert hw_run.main(["task", "--agent", "glm-pi", "--plan-only", "hi"]) == 0
+    assert json.loads(capsys.readouterr().out)["journal"]["slot_wait_s"] == hw_run.SLOT_WAIT_S
+    assert hw_run.main(["task", "--agent", "glm-pi", "--plan-only", "--slot-wait", "0", "hi"]) == 0
+    assert json.loads(capsys.readouterr().out)["journal"]["slot_wait_s"] == 0.0
+    assert hw_run.main(["task", "--agent", "glm-pi", "--slot-wait", "9000", "hi"]) == 2
+    assert "--slot-wait" in json.loads(capsys.readouterr().out)["reason"]
+    assert not list(hw_run.jobs_root().glob("job-*"))
+
+
+def test_advise_waits_for_a_slot_as_long_as_its_start_timeout(glm_env, monkeypatch, capsys):
+    """advise задаёт срок ожидания слота своим --start-timeout (своего --slot-wait у него нет):
+    потолок флага 7200 к нему не относится — ни отказа, ни урезания."""
+    import hw_limits
+    import limits as live_limits
+    monkeypatch.setattr(hw_limits, "active", lambda: {})
+    monkeypatch.setattr(live_limits, "snapshot", lambda **kw: {"available": False, "accounts": []})
+    seen = {}
+
+    def fake_run_task(agent_id, prompt, **kwargs):
+        seen.update(kwargs)
+        return {"status": "failed", "reason": "stub"}
+
+    monkeypatch.setattr(hw_run, "run_task", fake_run_task)
+    assert hw_run.main(["advise", "--shell", "codex", "--start-timeout", "9000", "advice?"]) == 1
+    assert seen["slot_wait_s"] == 9000
+    assert "--slot-wait" not in json.loads(capsys.readouterr().out).get("reason", "")
+
+
+def test_slot_wait_does_not_eat_the_model_work_limit(fleet, tmp_path, monkeypatch, capsys):
+    """Ожидание слота не тратит предел работы модели: срок (timeout_s) отсчитывается от запуска
+    агента, а не от начала задания. Слот занят 1.2 с — дольше предела работы (1 с): от начала
+    задания предел убил бы агента до его первого вывода; от запуска — агент успевает ответить
+    и завершиться. Пока ждём, stderr получает строку ожидания (аккаунт, занято/предел)."""
+    jobs = tmp_path / "jobs"
+    _hold_provider_job(jobs, "job-busy-0")
+    monkeypatch.setenv("HW_RUN_ZCODE_CONCURRENT", "1")
+    configure(fleet, failures=0)
+    _holders_alive(monkeypatch)
+
+    def hold_longer_than_the_work_limit(step):
+        time.sleep(1.2)  # ожидание длиннее timeout_s — предел работы не должен его съедать
+        hw_run.write_json(jobs / "job-busy-0" / "status.json", {"state": "done"})
+
+    monkeypatch.setattr(hw_run, "_provider_slot_sleep", hold_longer_than_the_work_limit)
+    judged, real = [], hw_run._premature_or_blocked
+    monkeypatch.setattr(hw_run, "_premature_or_blocked",
+                        lambda verdict, before, cwd, elapsed: judged.append(elapsed) or real(verdict, before, cwd, elapsed))
+    began = time.time()
+    result = hw_run.run_task("glm-pi", "ok", task_mode="implementation", workdir=committed_repo(tmp_path / "repo"),
+                             timeout_s=1, slot_wait_s=30)
+    total = time.time() - began
+    assert result["status"] == "ok", f"result is {result}"
+    assert result["slot_waited_s"] >= 1.2  # ожидание было, названо отдельно и в срок не вошло
+    assert result["elapsed_s"] <= total - 1.2 + 0.02
+    assert len(judged) == 1 and judged[0] <= total - 1.2 + 0.02  # детектор пустого финала — без очереди
+    err = capsys.readouterr().err
+    assert "слот аккаунта zcode занят (1/1)" in err and "осталось" in err
+
+
+@pytest.mark.parametrize("reason,timeout,waits,retry_wait,limits", [
+    ("rate_limited", 60, 40, 0, [60, 29]),
+    ("premature_finish", 60, 65, 0, [60, 59]),
+    ("rate_limited", 180, 40, 0, [180, 149, 88]),
+    ("rate_limited", 180, 0, 40, [180, 149, 88]),  # очередь ждал повтор
+])
+def test_queue_time_is_not_taken_from_retries(glm_env, tmp_path, monkeypatch, reason, timeout, waits, retry_wait, limits):
+    """Очередь за слотом — не время модели: остаток срока у повторов тот же, что без ожидания."""
+    t, seen = [1000.0], []
+    monkeypatch.setattr(hw_run.time, "monotonic", lambda: t[0])
+    monkeypatch.setattr(hw_run, "_rate_limit_sleep", lambda s: t.__setitem__(0, t[0] + s))
+    monkeypatch.setattr(hw_run, "_senior_1302", lambda result: False)
+    job = tmp_path / "job-x"
+    job.mkdir()
+
+    def once(agent_id, prompt, **kwargs):
+        seen.append(round(kwargs["timeout_s"]))
+        queued = retry_wait if len(seen) == 2 else waits if len(seen) == 1 else 0
+        t[0] += queued + 1
+        done = len(seen) == len(limits)
+        result = {"status": "ok" if done else "failed", "reason": None if done else reason, "rate_limit_code": "1302",
+                  "job_dir": str(job), "job_id": job.name, "agent": "glm-pi", "elapsed_s": 1.0, "answer": "",
+                  "workdir": str(tmp_path), "task_type": "code", "mode": "implementation",
+                  **({"slot_waited_s": float(queued)} if queued else {})}
+        hw_run.write_json(job / "status.json", {"state": "failed"})
+        hw_run.write_json(job / "result.json", result)
+        return result
+
+    monkeypatch.setattr(hw_run, "_run_task_once", once)
+    monkeypatch.setattr(hw_run, "_finish_retry", lambda job, current, attempts, deferred: current)
+    result = hw_run.run_task("glm-pi", "ok", timeout_s=timeout)
+    assert result["status"] == "ok" and seen == limits
 
 
 def test_provider_slot_limits_config(monkeypatch):

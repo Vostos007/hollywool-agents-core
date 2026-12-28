@@ -848,8 +848,8 @@ def _parse_task_args(args: list[str]) -> argparse.Namespace:
     аргументы (prompt и прочие) игнорируются (S1)."""
     parser = _QuietParser(add_help=False)
     for flag in ("--agent", "--model", "--effort", "--timeout", "--stall-timeout",
-                 "--start-timeout", "--workdir", "--task-mode", "--task-type", "--owner",
-                 "--prompt-file"):
+                 "--start-timeout", "--slot-wait", "--workdir", "--task-mode",
+                 "--task-type", "--owner", "--prompt-file"):
         parser.add_argument(flag)
     parser.add_argument("--write", action="store_true")
     parser.add_argument("--plan-only", action="store_true")
@@ -1155,6 +1155,7 @@ TASK_FLAGS = frozenset({
     "--no-check", "--opus-unavailable", "--owner", "--plan-only", "--preset", "--prompt-file", "--review-author-families", "--review-risk", "--reviews", "--reviews-author", "--reviews-author-model", "--school",
     "--stall-timeout",
     "--start-timeout",
+    "--slot-wait",
     "--task-id", "--task-mode", "--task-type", "--timeout", "--workdir", "--write", "-h",
 })
 # Имена флагов выносятся в подсказку только из этого белого списка: флаг ядра hw-run task
@@ -1162,7 +1163,7 @@ TASK_FLAGS = frozenset({
 # (argparse печатает неизвестные аргументы как есть), поэтому от него остаётся только счёт.
 _HINT_KNOWN_FLAGS = frozenset({
     "--agent", "--claude-worker-reason", "--effort", "--effort-reason", "--fast-ok", "--kind", "--kit", "--kit-reason", "--model", "--owner", "--preset",
-    "--prompt-file", "--review-risk", "--reviews", "--reviews-author", "--reviews-author-model", "--school", "--stall-timeout", "--start-timeout", "--task-id", "--task-mode",
+    "--prompt-file", "--review-risk", "--reviews", "--reviews-author", "--reviews-author-model", "--school", "--stall-timeout", "--start-timeout", "--slot-wait", "--task-id", "--task-mode",
     "--task-type",
     "--timeout", "--workdir", "--write", "--label",
 })

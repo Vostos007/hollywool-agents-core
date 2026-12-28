@@ -19,6 +19,9 @@ DEFAULT_CONCURRENT: dict[str, int] = {
 }
 NO_QUOTA = "none"
 
+# Строка ожидания слота в stderr: в начале ожидания и не чаще раза в минуту.
+SLOT_REPORT_INTERVAL_S = 60.0
+
 GLM_1302_SENIOR = "glm-5.4"
 GLM_1302_DOWNGRADE_EFFORTS = frozenset({"high", "xhigh", "max"})
 GLM_1302_DOWNGRADE_KINDS = frozenset({"feature", "refactor"})
@@ -162,7 +165,7 @@ def wait_for_slot(
     account: str | None,
     job,
     job_id: str,
-    start_timeout_s: float,
+    slot_wait_s: float,
     *,
     cancelled: Callable[[], bool],
     sleep: Callable[[float], None],
@@ -173,8 +176,12 @@ def wait_for_slot(
     legacy_account: Callable[[str | None], str | None],
     status_lock: Callable[[], AbstractContextManager],
     now: Callable[[], float] | None = None,
+    log: Callable[[str], None] | None = None,
 ) -> dict:
-    """Ждёт свободный слот аккаунта до start_timeout_s. Возвращает ok, waited_s, concurrent_at_start.
+    """Ждёт свободный слот аккаунта до slot_wait_s (срок ожидания слота; время старта
+    программы — отдельный start_timeout_s — к нему не относится). Возвращает ok, waited_s,
+    concurrent_at_start. Пока ждёт, log (если задан) получает строку в начале ожидания и
+    не чаще раза в минуту: аккаунт, занято/предел, сколько жду, сколько осталось.
 
     Каждый счёт занятых слотов идёт после sleep (или до первого sleep) — вызывающий держит
     свой замок задач на время счёта, а sleep получает колбэк, который на время паузы этот
@@ -186,8 +193,10 @@ def wait_for_slot(
     if limit is None:
         return {"ok": True, "waited_s": 0.0, "concurrent_at_start": None}
     now = time.time if now is None else now
-    deadline = now() + float(start_timeout_s)
+    began = now()
+    deadline = began + float(slot_wait_s)
     waited = 0.0
+    reported: float | None = None  # момент прошлой строки log: следующая — не раньше чем через минуту
     status_path = job / "status.json"
     while True:
         if cancelled():
@@ -209,6 +218,10 @@ def wait_for_slot(
                 "limit": limit,
                 "account": account,
             }
+        if log is not None and (reported is None or now() - reported >= SLOT_REPORT_INTERVAL_S):
+            reported = now()
+            log(f"hw-run: слот аккаунта {account} занят ({busy}/{limit}), "
+                f"жду: прошло {round(waited)} с, осталось {round(remaining)} с")
         try:
             with status_lock():
                 status = read_json(status_path)
@@ -230,4 +243,4 @@ def wait_for_slot(
             pass
         step = min(0.5, remaining)
         sleep(step)
-        waited += step
+        waited = max(waited + step, now() - began)  # по часам: пересчёт заданий и замок тоже время

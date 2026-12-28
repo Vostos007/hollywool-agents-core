@@ -92,13 +92,13 @@ class SlotEnv:
         return contextlib.nullcontext()
 
 
-def call_wait_for_slot(env, account, job_id, timeout_s, *, cancelled=None, sleep=None):
+def call_wait_for_slot(env, account, job_id, slot_wait_s, *, cancelled=None, sleep=None, log=None):
     return provider_slots.wait_for_slot(
-        account, env.job_path(job_id), job_id, timeout_s,
+        account, env.job_path(job_id), job_id, slot_wait_s,
         cancelled=cancelled or env.cancelled, sleep=sleep or env.sleep,
         list_jobs=env.list_jobs, jobs_root=env.jobs_root, read_json=env.read_json,
         write_json=env.write_json, legacy_account=env.legacy_account,
-        status_lock=env.status_lock, now=env.now)
+        status_lock=env.status_lock, now=env.now, log=log)
 
 
 def run_count(jobs, requests, account, *, exclude_job=None, legacy=None):
@@ -245,6 +245,42 @@ def test_wait_for_slot_timeout_after_deadline(monkeypatch):
                       "limit": 2, "account": "quota-x"}
     assert env.sleeps == [0.5, 0.5]  # шаги не длиннее 0.5 с и не дальше дедлайна
     assert len(env.written) == 2     # ожидание отмечалось перед каждой паузой
+
+
+def test_wait_for_slot_zero_refuses_immediately(monkeypatch):
+    """0 — отказ сразу, если аккаунт занят: ни паузы, ни записи ожидания."""
+    monkeypatch.setenv("HW_RUN_QUOTA_X_CONCURRENT", "2")
+    jobs = [{"job_id": "job-a", "state": "running"},
+            {"job_id": "job-b", "state": "running"}]
+    env = SlotEnv(jobs, {"job-a": {"quota": "quota-x"}, "job-b": {"quota": "quota-x"}})
+    result = call_wait_for_slot(env, "quota-x", "job-under-test", 0.0)
+    assert result == {"ok": False, "reason": "provider_slot_timeout",
+                      "waited_s": 0.0, "concurrent_at_start": 2,
+                      "limit": 2, "account": "quota-x"}
+    assert env.sleeps == [] and env.written == []
+
+
+def test_wait_for_slot_reports_progress_at_most_once_a_minute(monkeypatch):
+    """Строка ожидания: одна в начале и не чаще раза в минуту (по часам, не по шагам сна):
+    аккаунт, занято/предел, сколько жду, сколько осталось."""
+    monkeypatch.setenv("HW_RUN_QUOTA_X_CONCURRENT", "2")
+    jobs = [{"job_id": "job-a", "state": "running"},
+            {"job_id": "job-b", "state": "running"}]
+    env = SlotEnv(jobs, {"job-a": {"quota": "quota-x"}, "job-b": {"quota": "quota-x"}}, clock=1000.0)
+    lines = []
+    result = call_wait_for_slot(env, "quota-x", "job-under-test", 300.0, log=lines.append)
+    assert result == {"ok": False, "reason": "provider_slot_timeout",
+                      "waited_s": 300.0, "concurrent_at_start": 2,
+                      "limit": 2, "account": "quota-x"}
+    # строки: в начале (прошло 0, осталось 300) и дальше не чаще раза в минуту;
+    # шаги спора 0.5 с — пауз 600, строк 5: каждая минута ожидания одна
+    assert lines == [
+        "hw-run: слот аккаунта quota-x занят (2/2), жду: прошло 0 с, осталось 300 с",
+        "hw-run: слот аккаунта quota-x занят (2/2), жду: прошло 60 с, осталось 240 с",
+        "hw-run: слот аккаунта quota-x занят (2/2), жду: прошло 120 с, осталось 180 с",
+        "hw-run: слот аккаунта quota-x занят (2/2), жду: прошло 180 с, осталось 120 с",
+        "hw-run: слот аккаунта quota-x занят (2/2), жду: прошло 240 с, осталось 60 с",
+    ]
 
 
 def test_wait_for_slot_cancelled_before_wait(monkeypatch):

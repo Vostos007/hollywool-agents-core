@@ -435,8 +435,8 @@ orchestration:
     path: tools/hw-run/hw_run.py
     kind: own
     source: hollywool-agents
-    version: "5"
-    sha256: "8cbcf8fbeb3e22deaeb4fdffc006cdf075f3b1e577c357be157047d547e554fc"
+    version: "6"
+    sha256: "1b0ad0f5b1e10fec3ee1cf895cb8548c2cfa9c648588051293ce9d0971e39b65"
 
   - name: hw-run-scores
     path: tools/hw-run/hw_scores.py

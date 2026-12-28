@@ -3,7 +3,7 @@
 
 Usage:
   hw_run.py task --agent ID [--model M] [--effort E] [--timeout S] [--start-timeout S]
-                 [--stall-timeout S]
+                 [--slot-wait S] [--stall-timeout S]
                  [--task-mode review|implementation] [--school NAME] [--workdir DIR [--write]]
                  [--plan-only] PROMPT
                  [--reviews-author A] [--review-risk R1,R2]   # проверка ревьюера по риску и семейству
@@ -168,6 +168,10 @@ KILL_GRACE_S = 2.0
 # stays available as a mechanical fuse; --stall-timeout 0 turns the watch off.
 STALL_TIMEOUT_S = 1800
 PROGRESS_CHECK_S = 30
+# Ожидание свободного слота аккаунта (--slot-wait): отдельно от start_timeout_s (время
+# старта программы). 0 — отказ сразу, если аккаунт занят; верхняя граница — два часа.
+SLOT_WAIT_S = 600
+SLOT_WAIT_MAX_S = 7200
 AGY_PRINT_TIMEOUT_MARGIN_S = 5
 # agy без значения ждёт вечно; это не потолок hw-run, а обязательный аргумент agy: agy refuses
 # to start without --print-timeout, so without an explicit ceiling the adapter passes 30 days.
@@ -3928,6 +3932,7 @@ def plan_launch(
     timeout_s: float | None = None,
     stall_timeout_s: float = STALL_TIMEOUT_S,
     start_timeout_s: float = 30,
+    slot_wait_s: float = SLOT_WAIT_S,
     task_id: str | None = None,
     owner: str | None = None,
     work_kind: str | None = None,
@@ -3952,7 +3957,8 @@ def plan_launch(
     review — объявление ревью задания (автор, риски, модель автора | None) или None: его поля
     (reviews_author, reviews_author_model, review_risk) лежат в journal — план их показывает.
     claude_worker_reason — причина воркера claude последнего резерва (ADR 0004): поле журнала
-    claude_worker_reason."""
+    claude_worker_reason. slot_wait_s — срок ожидания свободного слота аккаунта (план
+    показывает его; время старта программы start_timeout_s к нему не относится)."""
     exe = plan["cli"]
     write = task_mode == "implementation"
     preamble, warnings, delivered = (prepared if prepared is not None
@@ -4006,6 +4012,7 @@ def plan_launch(
         "timeout_s": timeout_s,
         "stall_timeout_s": stall_timeout_s,
         "start_timeout_s": start_timeout_s,
+        "slot_wait_s": slot_wait_s,
         "workdir": str(workdir),
         # метка репозитория для хранилища оценок (stats --repo): пишется, пока копия на месте,
         # и служит записи run и вердикту одним источником (#663, круг 4); git не запускается
@@ -5334,6 +5341,10 @@ def _provider_slot_sleep(seconds: float) -> None:
     time.sleep(seconds)
 
 
+def _provider_slot_log(line: str) -> None:
+    print(line, file=sys.stderr)
+
+
 def _senior_1302(result: dict | str) -> bool:
     return provider_slots.is_senior_1302(result)
 
@@ -5536,6 +5547,13 @@ def _run_task(agent_id: str, prompt: str, **kwargs) -> dict:
         # Подготовка (два git-чтения до 10 с каждая) съедает бюджет повтора: остаток
         # считается после неё (review Codex #4).
         prep_started = time.monotonic()
+        queued = 0.0  # ожидание слота повторами: в срок задания не входит, как и у первой попытки
+
+        def _remaining() -> float | None:
+            """Остаток --timeout: первая попытка, подготовка, паузы и повторы — без очередей."""
+            return None if timeout_s is None else float(timeout_s) - (
+                float(result.get("elapsed_s") or 0.0) + (time.monotonic() - prep_started) - queued)
+
         if rate_retry and not rate_substitute:
             if timeout_s is not None and float(timeout_s) - float(result.get("elapsed_s") or 0.0) <= 30:
                 return _finish_first_attempt(job, result, attempts, cancelled=False)
@@ -5544,8 +5562,7 @@ def _run_task(agent_id: str, prompt: str, **kwargs) -> dict:
                         else _retry_prompt(prompt, result.get("answer") or "", Path(result["workdir"])))
         if len(retry_prompt.encode("utf-8")) > MAX_FINAL_PROMPT_BYTES - SCHOOL_SKILL_LIMIT - 1024:
             return _finish_first_attempt(job, result, attempts, cancelled=False)
-        remaining = None if timeout_s is None else float(timeout_s) - (
-            float(result.get("elapsed_s") or 0.0) + (time.monotonic() - prep_started))
+        remaining = _remaining()
         if remaining is not None and remaining <= 0:
             return _finish_first_attempt(job, result, attempts, cancelled=False)  # повтора нет
         with job_lock(job):
@@ -5587,6 +5604,7 @@ def _run_task(agent_id: str, prompt: str, **kwargs) -> dict:
                     with job_lock(job):  # процесс не стартовал: пустые файлы вывода мешают следующему
                         for name in ("stdout.txt", "stderr.txt"):
                             (job / name).unlink(missing_ok=True)
+            queued += current.get("slot_waited_s") or 0.0
             if not (deferred and current.get("reason") == "rate_limited"
                     and current.get("rate_limit_code") == "1302"):
                 return _finish_retry(job, current, attempts, deferred=deferred)
@@ -5610,13 +5628,11 @@ def _run_task(agent_id: str, prompt: str, **kwargs) -> dict:
             if cancelled:
                 return _finish_first_attempt(job, current, attempts, cancelled=True)
             delay = waits[retry_number - 1]
-            remaining = None if timeout_s is None else float(timeout_s) - (
-                float(result.get("elapsed_s") or 0.0) + (time.monotonic() - prep_started))
+            remaining = _remaining()
             if remaining is not None and remaining <= delay:
                 return _finish_first_attempt(job, current, attempts, cancelled=False)
             _rate_limit_sleep(delay)
-            remaining = None if timeout_s is None else float(timeout_s) - (
-                float(result.get("elapsed_s") or 0.0) + (time.monotonic() - prep_started))
+            remaining = _remaining()
             if remaining is not None and remaining <= 0:
                 return _finish_first_attempt(job, current, attempts, cancelled=False)
             retry_prompt = prompt if rate_retry else _retry_prompt(prompt, current.get("answer") or "", Path(current["workdir"]))
@@ -6208,6 +6224,7 @@ def _run_task_once(
     model: str | None = None,
     timeout_s: float | None = None,
     start_timeout_s: float = 30,
+    slot_wait_s: float = SLOT_WAIT_S,
     stall_timeout_s: float = STALL_TIMEOUT_S,
     workdir: Path | str | None = None,
     write: bool = False,
@@ -6246,6 +6263,8 @@ def _run_task_once(
 ) -> dict:
     started = time.time()
     check_identifiers(agent_id, effort)  # before any file operation: nothing unvalidated is echoed
+    # Потолок 7200 с — у флага --slot-wait; advise передаёт свой --start-timeout, как и раньше.
+    _finite_timeout("--slot-wait", slot_wait_s)
     if school not in SCHOOLS:
         raise HwRunError("неизвестная школа")  # значение не повторяется: может быть секретом
     if kit != DEFAULT_KIT and kit not in kits_table():
@@ -6464,6 +6483,7 @@ def _run_task_once(
     launch = plan_launch(
         plan, prompt, school=school, task_mode=task_mode, task_type=task_type, workdir=cwd,
         timeout_s=timeout_s, stall_timeout_s=stall_timeout_s, start_timeout_s=start_timeout_s,
+        slot_wait_s=slot_wait_s,
         task_id=task_id, owner=owner, work_kind=work_kind, prepared=prepared, kit=kit,
         kit_reason=kit_reason, review=review_check, admission=admission, advisor_source_vendor=advisor_source_vendor,
         claude_worker_reason=claude_worker_reason, final_path=final_path,
@@ -6532,6 +6552,12 @@ def _run_task_once(
     # Ожидание слота — перед каждым запуском агента: новый старт и повтор, сменивший аккаунт
     # (лестница квоты, шаг вниз меняют provider/quota), идут одним порядком замков (review Codex #679).
     slot_wait = new_job or _retry_changes_account(job, plan)
+    slot_waited = 0.0  # очередь за слотом: не время модели, в elapsed_s и срок задания не входит
+
+    def _worked() -> float:
+        """Время задания без очереди за слотом — единственный источник elapsed_s после ожидания."""
+        return round(max(0.0, time.time() - started - slot_waited), 2)
+
     claude_worker = exe == "claude" and task_mode == "implementation"
     lock_start = slot_wait or task_mode == "implementation"
     prior_starts = [[attempt["agent"], attempt["started_at"]] for attempt in (prior_attempts or [])
@@ -6685,11 +6711,12 @@ def _run_task_once(
                     else:
                         write_json(path, data)
 
+                slot_started = time.monotonic()
                 slot = provider_slots.wait_for_slot(
                     provider_slots.account_key(plan.get("quota"), plan.get("provider")),
                     job,
                     job_id,
-                    start_timeout_s,
+                    slot_wait_s,
                     cancelled=lambda: _cancelled(job) or _launch_cancelled(job),
                     sleep=_slot_sleep,
                     list_jobs=list_jobs,
@@ -6698,8 +6725,18 @@ def _run_task_once(
                     write_json=_slot_status_write,
                     legacy_account=_legacy_slot_account,
                     status_lock=lambda: job_lock(job),
+                    log=_provider_slot_log,
                 )
+                if slot.get("waited_s"):
+                    slot_waited = time.monotonic() - slot_started
                 if not slot.get("ok"):
+                    if slot.get("reason") == "provider_slot_timeout":
+                        waited = round(slot.get("waited_s") or 0.0, 1)
+                        busy = f"{slot.get('concurrent_at_start')}/{slot.get('limit')}"
+                        wait_flag = "--slot-wait" if advisor_source_vendor is None else "--start-timeout"
+                        print(f"hw-run: слот аккаунта {slot.get('account')} не освободился за "
+                              f"{waited} с (занято {busy}): подождите дольше ({wait_flag}) "
+                              f"или возьмите другую связку", file=sys.stderr)
                     failed = {
                         "job_id": job_id,
                         "job_dir": str(job),
@@ -6710,7 +6747,7 @@ def _run_task_once(
                         "school": school, "preset": school,
                         "work_kind": work_kind,
                         "rc": None,
-                        "elapsed_s": round(time.time() - started, 2),
+                        "elapsed_s": _worked(),
                         "answer": "",
                         "status": "failed",
                         "reason": slot.get("reason") or "provider_slot_timeout",
@@ -6770,7 +6807,7 @@ def _run_task_once(
                             "task_id": task_id, "owner": owner,
                             "agent": agent_id, "effort": effort, "school": school, "preset": school,
                             "kit": kit, "kit_reason": kit_reason, "work_kind": work_kind,
-                            "rc": None, "elapsed_s": round(time.time() - started, 2),
+                            "rc": None, "elapsed_s": _worked(),
                             "answer": "", "status": "failed", "reason": "cancelled",
                             "stderr_tail": "",
                         }
@@ -6797,7 +6834,7 @@ def _run_task_once(
                             "agent": agent_id, "mode": task_mode, "work_kind": work_kind,
                             "school": school, "preset": school, "status": "failed",
                             "reason": "board_claim_conflict", "detail": str(exc), "rc": None,
-                            "elapsed_s": round(time.time() - started, 2), "answer": "",
+                            "elapsed_s": _worked(), "answer": "",
                             **({"attempts": prior_attempts} if prior_attempts else {}),
                         }
                         failed = write_result(job, failed)
@@ -6857,7 +6894,7 @@ def _run_task_once(
                             _hermes_abort(job_id, plan, spend_guard, spend_watch)
                         return _launch_failed(
                             job, job_id=job_id, agent_id=agent_id, effort=effort,
-                            started=started, exc=exc, school=school, work_kind=work_kind,
+                            started=started, slot_waited=slot_waited, exc=exc, school=school, work_kind=work_kind,
                             task_id=task_id, owner=owner, kit=kit, kit_reason=kit_reason,
                             auto_continues=prior_continues, selection=selection,
                         )
@@ -6994,6 +7031,7 @@ def _run_task_once(
             tail = plan_launch(
                 final_plan, prompt, school=school, task_mode=task_mode, task_type=task_type, workdir=cwd,
                 timeout_s=timeout_s, stall_timeout_s=stall_timeout_s, start_timeout_s=start_timeout_s,
+                slot_wait_s=slot_wait_s,
                 task_id=task_id, owner=owner, work_kind=work_kind, prepared=prepared, kit=kit, review=review_check)
             journal = tail["journal"]
             effort = journal["requested_effort"]
@@ -7135,7 +7173,7 @@ def _run_task_once(
                 verdict["rate_limit_1302_concurrent"] = concurrent
         reached_ok = verdict["status"] == "ok"  # исходный ok: модель дошла до финала
         if task_mode == "implementation" and snapshot_before is not None and verdict["status"] == "ok":
-            demote = _premature_or_blocked(verdict, snapshot_before, cwd, round(time.time() - started, 2))
+            demote = _premature_or_blocked(verdict, snapshot_before, cwd, _worked())
             if demote:
                 # частичная работа — отдельный статус partial (не ok и не failed),
                 # автоповтора нет; пустой финал и честный блокер остаются failed
@@ -7147,7 +7185,7 @@ def _run_task_once(
         if (school == "matt" and task_mode == "implementation" and snapshot_before is not None
                 and verdict["status"] == "ok" and not _school_docs_touched(snapshot_before, cwd)):
             warnings.append("preset_docs_missing")
-        final_elapsed = round(time.time() - started, 2)
+        final_elapsed = _worked()
         # SHA до старта; поток снимка начала давно ответил или не ответит — не ждём (возврат 5):
         # в финализации одно ожидание — снимок конца, не дольше 2,5 с
         head_start, branch = head.start_fields(limit_head_before)
@@ -7269,6 +7307,7 @@ def _run_task_once(
             "label": label,
             "rc": proc.returncode,
             "elapsed_s": final_elapsed,
+            **({"slot_waited_s": round(slot_waited, 2)} if slot_waited else {}),
             "tools_used": {},
             **verdict,
             "task_id": task_id,
@@ -7365,7 +7404,7 @@ def _run_task_once(
         # Отказ/сбой нового старта после создания каталога задания не оставляет его без
         # status.json (дефект 11.11); у опубликованного задания статус уже есть — ничего не делаем.
         _abandoned_new_job(job, sys.exc_info()[1], new_job=new_job, job_id=job_id,
-                           agent_id=agent_id, effort=effort, started=started,
+                           agent_id=agent_id, effort=effort, started=started, slot_waited=slot_waited,
                            task_id=task_id, owner=owner, school=school, work_kind=work_kind,
                            kit=kit, kit_reason=kit_reason, selection=selection)
         raise
@@ -8444,10 +8483,11 @@ def _launch_failed(
     task_id: str | None, owner: str | None,
     school: str = DEFAULT_SCHOOL, work_kind: str | None = None, kit: str = DEFAULT_KIT,
     kit_reason: str | None = None, auto_continues: int = 0, selection: dict | None = None,
+    slot_waited: float = 0.0,
 ) -> dict:
     # Бронь hermes здесь не возвращается: сбой мог случиться и после старта. Её вернул тот, кто видел,
     # что процесс не создан; оборванные после Popen закрыл _hermes_abort, остальные спишет следующий запуск.
-    elapsed = round(time.time() - started, 2)
+    elapsed = round(max(0.0, time.time() - started - slot_waited), 2)
     # Сообщение HwRunError уже печатает stdout отказа; квитанция задания хранит ту же причину,
     # прошедшую общую чистку секретов и обрезанную до последних 300 знаков. Для прочих
     # исключений — только имя типа и errno: сообщение OSError несёт пути и значения аргументов.
@@ -8510,7 +8550,8 @@ def _launch_failed(
 def _abandoned_new_job(job: Path, exc: BaseException, *, new_job: bool, job_id: str, agent_id: str,
                        effort: str | None, started: float, task_id: str | None, owner: str | None,
                        school: str, work_kind: str | None = None, kit: str = DEFAULT_KIT,
-                       kit_reason: str | None = None, selection: dict | None = None) -> None:
+                       kit_reason: str | None = None, selection: dict | None = None,
+                       slot_waited: float = 0.0) -> None:
     """Сбой нового старта после создания каталога задания не оставляет его без status.json
     (дефект 11.11): пишется пара статус+квитанция с причиной — тот же путь, что у
     OSError-сбоя запуска; сам отказ (rc) сохраняется у вызывающего. Повтор (каталог
@@ -8525,7 +8566,7 @@ def _abandoned_new_job(job: Path, exc: BaseException, *, new_job: bool, job_id: 
                     return
         _launch_failed(job, job_id=job_id, agent_id=agent_id, effort=effort, started=started,
                        exc=exc, task_id=task_id, owner=owner, school=school, work_kind=work_kind,
-                       kit=kit, kit_reason=kit_reason, selection=selection)
+                       kit=kit, kit_reason=kit_reason, selection=selection, slot_waited=slot_waited)
 
 
 def job_status(job: Path) -> dict:
@@ -9228,6 +9269,15 @@ def _finite_timeout(name: str, value: float | None, *, optional: bool = False) -
     return float(value)
 
 
+def _slot_wait_arg(name: str, value: float) -> float:
+    """Ожидание слота аккаунта: конечное число секунд 0–7200; иное — отказ до создания задания
+    (значение не повторяется: может быть секретом)."""
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value) or not 0 <= value <= SLOT_WAIT_MAX_S):
+        raise HwRunError(f"{name}: конечное число секунд 0–{SLOT_WAIT_MAX_S}")
+    return float(value)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """CLI-парсер hw-run целиком; отдельно от main, чтобы плагин и его тест-сторож
     (FAIL-04) сверяли список флагов подкоманды `task` с тем, что принимает ядро."""
@@ -9258,6 +9308,10 @@ def build_parser() -> argparse.ArgumentParser:
                       help=f"stop the job after this many seconds with no visible progress "
                            f"(0 turns the watch off; default {STALL_TIMEOUT_S})")
     task.add_argument("--start-timeout", type=float, default=30)
+    task.add_argument("--slot-wait", type=float, default=SLOT_WAIT_S,
+                      help=f"сколько секунд ждать свободный слот аккаунта перед запуском: 0 — отказ "
+                           f"сразу, если занято; допустимо 0–{SLOT_WAIT_MAX_S}, по умолчанию {SLOT_WAIT_S}. "
+                           f"Время старта программы (--start-timeout) к ожиданию слота не относится")
     task.add_argument("--workdir", help="owned task worktree; required for implementation")
     task.add_argument("--school", "--preset", default=DEFAULT_SCHOOL,
                       help="школа задания: ecc, ub, matt или poteto (docs/HW_RUN_PRESETS.md); без флага ecc. "
@@ -9731,8 +9785,10 @@ def _run_advise(args: argparse.Namespace) -> tuple[int, dict]:
     stall_timeout = _finite_timeout("--stall-timeout", args.stall_timeout)
     start_timeout = _finite_timeout("--start-timeout", args.start_timeout)
     meta = {k: chosen[k] for k in ("shell", "source_vendor", "advisor", "builtin", "cross_family")}
+    # У advise нет своего --slot-wait: ожидание слота, как и раньше, — его --start-timeout.
     options = dict(effort=args.effort, timeout_s=timeout, stall_timeout_s=stall_timeout,
-                   start_timeout_s=start_timeout, workdir=args.workdir, write=False, task_mode="review",
+                   start_timeout_s=start_timeout, slot_wait_s=start_timeout,
+                   workdir=args.workdir, write=False, task_mode="review",
                    kind="council", task_id=args.task_id, owner=args.owner,
                    advisor_source_vendor=chosen["source_vendor"], auth_records=auth_records, auth_now=auth_now)
     if args.plan_only:
@@ -9845,6 +9901,7 @@ def _run_command(args: argparse.Namespace, *, check_interrupt=None) -> int:
             args.timeout = _finite_timeout("--timeout", args.timeout, optional=True)
             args.stall_timeout = _finite_timeout("--stall-timeout", args.stall_timeout)
             args.start_timeout = _finite_timeout("--start-timeout", args.start_timeout)
+            args.slot_wait = _slot_wait_arg("--slot-wait", args.slot_wait)
             prompt = args.prompt or read_prompt_file(args.prompt_file)
             if "\0" in prompt:
                 raise HwRunError("prompt contains NUL (\\0); CLI argv cannot include it")
@@ -9858,6 +9915,7 @@ def _run_command(args: argparse.Namespace, *, check_interrupt=None) -> int:
             task_options = dict(
                 effort=args.effort, effort_reason=args.effort_reason, model=args.model, timeout_s=args.timeout,
                 stall_timeout_s=args.stall_timeout, start_timeout_s=args.start_timeout,
+                slot_wait_s=args.slot_wait,
                 workdir=args.workdir, write=args.write, task_mode=args.task_mode, task_type=args.task_type, kind=args.kind,
                 task_id=args.task_id, owner=args.owner, school=args.school, kit=args.kit, kit_reason=args.kit_reason, fast_ok=args.fast_ok,
                 reviewed_job_id=args.reviews,

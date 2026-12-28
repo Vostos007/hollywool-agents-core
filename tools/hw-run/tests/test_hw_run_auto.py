@@ -400,7 +400,7 @@ def test_slot_timeout_status_keeps_selection(auto_env, tmp_path, calls_path, mon
     """Ревью #797 (блокирующее 1): тайм-аут слота провайдера пишет status.json через ту же
     единую запись — квитанция выбора не стирается (на prev-rev прямая запись её теряла)."""
     _hold_slot(hw_run.jobs_root(), monkeypatch)
-    result = _run_auto(auto_env, tmp_path, calls_path, start_timeout_s=0.2)
+    result = _run_auto(auto_env, tmp_path, calls_path, slot_wait_s=0.2)
     assert result["status"] == "failed" and result["reason"] == "provider_slot_timeout"
     job = Path(result["job_dir"])
     selection = read(job, "request.json")["selection"]
