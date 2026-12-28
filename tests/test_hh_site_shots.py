@@ -67,7 +67,7 @@ def good_run(image_bytes: bytes = SHOT):
 
 @pytest.mark.parametrize("path", [
     "//x", "/a//b", "/a\\b", "/../x", "/a/../b", "x", "", None, 5,
-    "/a b", "/a\nb", "/a\tb", "/a\x00b", "/a\x7fb", "/a#b", "/a?b",
+    "/a b", "/a\nb", "/a\tb", "/a\x00b", "/a\x7fb", "/a#b", "/a?b", "/a?section_id=1", "/a/?section_id=1&x=2", "/a/?section_id=",
     "/" + "a" * 300,
 ])
 def test_given_bad_page_path_when_captured_then_value_error(path):
@@ -383,3 +383,10 @@ def test_given_guard_set_when_probe_main_runs_then_loud_refusal(monkeypatch):
 ])
 def test_given_bad_argv_when_probe_main_runs_then_refused(argv):
     assert site_shots_probe.main(argv) == 3
+
+
+@pytest.mark.parametrize("module", [site_shots, site_shots_probe])
+def test_a_section_number_is_the_only_allowed_query(module):
+    assert module._path_ok("/lookbooks/?section_id=102")
+    for path in ("/lookbooks/?section_id=0", "/lookbooks/?section_id=1\n", "/a//?section_id=1", "/?x=1", "/a/?section_id=1#b"):
+        assert not module._path_ok(path)

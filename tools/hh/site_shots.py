@@ -65,7 +65,9 @@ class _TooLargeError(Exception):
 
 def _path_ok(path: object) -> bool:
     """Site-relative only: one leading "/", no "//", backslashes, "..",
-    query, fragment, whitespace or control characters; at most 300 chars."""
+    query (but a section number), fragment, whitespace or control characters; at most 300 chars."""
+    if isinstance(path, str) and len(path) <= PATH_MAX:  # a lookbook section: `/lookbooks/?section_id=102`
+        path = re.sub(r"/\?section_id=[1-9][0-9]{0,8}\Z", "/", path)
     return (isinstance(path, str) and 1 <= len(path) <= PATH_MAX
             and path.startswith("/") and "//" not in path
             and "\\" not in path and ".." not in path
