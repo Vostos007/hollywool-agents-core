@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -66,6 +67,13 @@ OK, SKIP, PENDING, FAIL = "ok", "skipped", "pending", "failure"
 def check(name, status="COMPLETED", conclusion="SUCCESS", rid=1):
     return {"__typename": "CheckRun", "name": name, "status": status, "conclusion": conclusion,
             "workflowName": "ci", "databaseId": rid}
+
+
+@pytest.fixture(autouse=True)
+def queue_dir(tmp_path, monkeypatch):
+    """Настоящую очередь хоста тесты не трогают."""
+    monkeypatch.setattr(hw_merge, "QUEUE_DIR", tmp_path / "merge-queue")
+    monkeypatch.delenv(hw_merge.TURN_ENV, raising=False)
 
 
 class Repo:
@@ -1645,6 +1653,187 @@ class TestPrivateManifest:
         d = repo.decide()
         assert not marker.exists(), "код из head исполнился"
         assert not d.allowed and any("импортирует из рабочего каталога" in r for r in d.reasons)
+
+
+class TestMergeTurn:
+    """Очередь на слияние: настоящий flock, держатель — отдельный процесс."""
+
+    def hw_merge(self, *args, **kw):
+        code = ("import sys; from pathlib import Path; sys.path.insert(0, sys.argv.pop(1)); import hw_merge; "
+                "hw_merge.QUEUE_DIR = Path(sys.argv.pop(1)); sys.exit(hw_merge.main())")
+        return subprocess.Popen([sys.executable, "-c", code, str(TOOLS), str(hw_merge.QUEUE_DIR), *map(str, args)],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **kw)
+
+    def holder(self, repo, pr=777, command=("sleep", "60")):
+        proc = self.hw_merge("--repo", repo.path, "--pr", pr, "--hold", *command)
+        assert "место занял" in proc.stdout.readline()
+        return proc
+
+    def merges(self, repo):
+        calls = json.loads((repo.bindir / "gh_state.json").read_text()).get("calls", [])
+        return [c for c in calls if c[:2] == ["pr", "merge"]]
+
+    @pytest.fixture
+    def ready(self, repo):
+        repo.commit("2\n")
+        repo.receipt(repo.head)
+        return repo
+
+    def apply(self, repo, pr=625):
+        return hw_merge.main(["--repo", str(repo.path), "--pr", str(pr), "--apply"])
+
+    def test_busy_queue_refuses_apply_until_the_holder_dies(self, ready, capsys):
+        proc = self.holder(ready)
+        try:
+            assert self.apply(ready) == 1
+            out = capsys.readouterr().out
+            assert "держит PR 777" in out and str(proc.pid) in out and "--hold" in out and self.merges(ready) == []
+            assert hw_merge.main(["--repo", str(ready.path), "--pr", "625"]) == 0  # наблюдение очередь не ждёт
+        finally:
+            proc.kill()  # SIGKILL: замок снимает ядро, хотя команда держателя ещё жива
+            proc.wait(timeout=30)
+        assert self.apply(ready) == 0 and len(self.merges(ready)) == 1
+
+    def test_apply_inside_hold_merges_only_its_own_pr(self, ready):
+        inner = [sys.executable, "-c",
+                 "import sys; sys.path.insert(0, sys.argv[1]); import hw_merge; from pathlib import Path; "
+                 "hw_merge.QUEUE_DIR = Path(sys.argv[2]); sys.exit(hw_merge.main(sys.argv[3:]))",
+                 str(TOOLS), str(hw_merge.QUEUE_DIR), "--repo", str(ready.path), "--apply", "--pr"]
+        foreign = self.holder(ready, 625, [*inner, "626"])
+        assert "держит PR 625" in foreign.communicate(timeout=60)[0] and foreign.returncode == 1
+        own = self.holder(ready, 625, [*inner, "625"])
+        assert "можно слить" in own.communicate(timeout=60)[0] and own.returncode == 0
+        assert len(self.merges(ready)) == 1
+
+    def test_hold_does_not_relax_the_gate(self, repo, monkeypatch, capsys):
+        repo.commit("2\n")  # квитанции нет
+        with hw_merge.merge_turn(repo.path, 625, wait=True) as turn:
+            monkeypatch.setenv(hw_merge.TURN_ENV, turn)
+            assert self.apply(repo) == 1
+        assert "нельзя" in capsys.readouterr().out and self.merges(repo) == []
+
+    def test_second_hold_waits_for_the_first(self, repo, tmp_path):
+        first = self.holder(repo, 1, ["sh", "-c", f"while [ ! -e {tmp_path}/go ]; do sleep 0.05; done"])
+        second = self.hw_merge("--repo", repo.path, "--pr", 2, "--hold", "touch", tmp_path / "second")
+        assert "держит PR 1" in second.stdout.readline()
+        assert not (tmp_path / "second").exists()
+        (tmp_path / "go").touch()
+        assert first.wait(timeout=30) == 0 and second.wait(timeout=30) == 0
+        assert (tmp_path / "second").exists()
+
+    def test_new_holder_waits_for_an_apply_that_outlived_its_holder(self, repo, tmp_path):
+        """Держателя убили во время вложенного --apply: следующий начинает только после его конца."""
+        place = hw_merge.queue_lock_path(repo.path)
+        with hw_merge.applying(repo.path):
+            proc = self.hw_merge("--repo", repo.path, "--pr", 2, "--hold", "touch", tmp_path / "second")
+            deadline = time.monotonic() + 20
+            while not (place.exists() and place.read_text()) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert place.read_text()  # место уже занято вторым, но его команда ждёт
+            with pytest.raises(subprocess.TimeoutExpired):
+                proc.wait(timeout=0.5)
+            assert not (tmp_path / "second").exists()
+        assert proc.wait(timeout=30) == 0 and (tmp_path / "second").exists()
+
+    def test_foreign_apply_during_a_merge_is_refused_at_once(self, ready):
+        """Место занято и слияние идёт: чужой --apply отказывает, а не ждёт и сливает следом."""
+        with hw_merge.merge_turn(ready.path, 1, wait=True), hw_merge.applying(ready.path):
+            assert self.apply(ready) == 1
+        assert self.merges(ready) == []
+
+    def test_place_lost_while_waiting_for_the_merge_lock(self, ready, monkeypatch, capsys):
+        with hw_merge.merge_turn(ready.path, 625, wait=True) as turn:
+            monkeypatch.setenv(hw_merge.TURN_ENV, turn)
+            real = hw_merge.applying
+
+            def late(repo):  # пока ждали, место занял другой
+                hw_merge.queue_lock_path(repo).write_text('{"pr": 2, "at": "", "pid": 1, "turn": "x"}')
+                return real(repo)
+
+            monkeypatch.setattr(hw_merge, "applying", late)
+            assert self.apply(ready) == 1
+        assert "перешло другому" in capsys.readouterr().out and self.merges(ready) == []
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_killed_apply_keeps_the_place_until_gh_merge_ends(self, ready, tmp_path, nested):
+        """SIGKILL посреди gh pr merge (сам --apply и держатель --hold): следующий ждёт конца gh."""
+        gh = ready.bindir / "gh"
+        gh.rename(ready.bindir / "gh-fake")
+        gh.write_text(f"""#!/bin/sh
+if [ "$2" = merge ]; then
+  touch {tmp_path}/merging; while [ ! -e {tmp_path}/go ]; do sleep 0.05; done; touch {tmp_path}/merged; exit 0
+fi
+exec {ready.bindir}/gh-fake "$@"
+""")
+        gh.chmod(0o755)
+        apply = ["--repo", str(ready.path), "--pr", "625", "--apply"]
+        inner = [sys.executable, "-c",
+                 "import os, sys; sys.path.insert(0, sys.argv[1]); import hw_merge; from pathlib import Path; "
+                 "Path(sys.argv[3]).write_text(str(os.getpid())); "
+                 "hw_merge.QUEUE_DIR = Path(sys.argv[2]); sys.exit(hw_merge.main(sys.argv[4:]))",
+                 str(TOOLS), str(hw_merge.QUEUE_DIR), str(tmp_path / "pid"), *apply]
+        first = self.holder(ready, 625, inner) if nested else subprocess.Popen(inner, stdout=subprocess.DEVNULL)
+        deadline = time.monotonic() + 30
+        while not (tmp_path / "merging").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        first.kill()
+        if nested:
+            os.kill(int((tmp_path / "pid").read_text()), 9)
+        first.wait(timeout=30)
+        second = self.hw_merge("--repo", ready.path, "--pr", 2, "--hold", "test", "-e", tmp_path / "merged")
+        with pytest.raises(subprocess.TimeoutExpired):
+            second.wait(timeout=1)
+        (tmp_path / "go").touch()
+        assert second.wait(timeout=30) == 0  # команда второго увидела законченное слияние
+
+    def test_apply_of_a_dead_holder_is_refused_once_the_place_is_taken(self, ready, monkeypatch):
+        with hw_merge.merge_turn(ready.path, 625, wait=True) as turn:
+            monkeypatch.setenv(hw_merge.TURN_ENV, turn)
+        proc = self.holder(ready, 777)
+        try:
+            assert self.apply(ready) == 1 and self.merges(ready) == []
+        finally:
+            proc.kill()
+            proc.wait(timeout=30)
+
+    @pytest.mark.parametrize("command,code", [(["sh", "-c", 'exit "$1"', "--", "7"], 7), (["sh", "-c", "exit 7"], 7), (["sh", "-c", "kill -TERM $$"], 143),
+                                              (["нет-такой-команды"], 1)])
+    def test_hold_returns_the_command_code_and_frees_the_turn(self, repo, command, code):
+        assert hw_merge.main(["--repo", str(repo.path), "--pr", "625", "--hold", *command]) == code
+        with hw_merge.merge_turn(repo.path, 1, wait=False) as turn:
+            assert turn
+
+    @pytest.mark.parametrize("args", [["--hold"], ["--apply", "--hold", "true"]])
+    def test_bad_hold_arguments_are_refused(self, repo, args):
+        with pytest.raises(SystemExit) as caught:
+            hw_merge.main(["--repo", str(repo.path), "--pr", "625", *args])
+        assert caught.value.code == 2
+
+    @pytest.mark.parametrize("content", ["", "{", "[]", "null", '{"pr": 1}',
+                                         '{"pr": 625, "at": "", "pid": 1, "turn": null}'])
+    def test_broken_lock_content_neither_admits_nor_crashes(self, repo, capsys, content):
+        with hw_merge.merge_turn(repo.path, 1, wait=False):
+            hw_merge.queue_lock_path(repo.path).write_text(content)
+            assert self.apply(repo) == 1
+        assert "нельзя: очередь на слияние держит" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("mode", [["--apply"], ["--hold", "true"]])
+    @pytest.mark.parametrize("place", [".", "нет-такой"])
+    def test_outside_git_is_a_plain_refusal(self, tmp_path, monkeypatch, capsys, mode, place):
+        monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
+        assert hw_merge.main(["--repo", str(tmp_path / place), "--pr", "1", *mode]) == 1
+        assert capsys.readouterr().out.startswith("нельзя: ")
+
+    def test_one_lock_for_every_copy_and_url_form(self, repo, monkeypatch):
+        urls = ["git@github.com:Org/repo.git", "https://github.com/org/repo", "https://github.com/org/repo.git/",
+                "https://user:x@github.com/org/repo.git", "ssh://git@github.com:22/org/repo.git"]
+        paths = set()
+        for n, url in enumerate([*urls, "git@github.com:org/other.git"]):
+            monkeypatch.setenv("HW_REVIEW_STATE", f"/tmp/s{n}")
+            monkeypatch.setenv("HOME", f"/tmp/h{n}")
+            monkeypatch.setattr(hw_merge, "_try_git", lambda *a, url=url: url)
+            paths.add(hw_merge.queue_lock_path(repo.path))
+        assert len(paths) == 2
 
 
 def test_background_requires_trusted_base_and_review(repo):

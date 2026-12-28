@@ -7,9 +7,17 @@
 ничего не сливает и ничего не пишет. --apply при положительном решении выполняет
 `gh pr merge N --squash --match-head-commit <SHA>`.
 
+  hw_merge.py --repo DIR --pr N --hold КОМАНДА...
+
+Место в очереди на слияние: ждёт замок репозитория и держит его, пока работает КОМАНДА (обновить
+ветку, дождаться CI, hw-merge --apply). Чужой --apply в это время отказывает; --apply того же PR
+изнутри КОМАНДЫ проходит. Допуск к слиянию замок не меняет.
+
 Exception to the default CI rules below: after approval, background_tests=true on
 unchanged main policy makes BACKGROUND_JOBS advisory, including failures and missing runs.
 All other checks and GitHub protections remain in force.
+
+Правила (ci-flow: до включения лёгкой проверки — полный CI до слияния):
 - CI: на head SHA нет FAILURE/PENDING/CANCELLED; обязательные имена из .github/merge-gate.toml
   (`required = [...]`) присутствуют и SUCCESS (SKIPPED обязательной — отказ: тестов не было),
   необязательные могут быть SKIPPED;
@@ -56,15 +64,20 @@ All other checks and GitHub protections remain in force.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import importlib.util
 import json
 import os
+import pwd
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import tomllib
+import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -82,6 +95,9 @@ ManifestRuleError = _io.ManifestRuleError
 
 GATE_CONFIG = ".github/merge-gate.toml"
 PR_VIEW_FIELDS = "headRefOid,baseRefName,statusCheckRollup,mergeStateStatus"
+# Замки очереди: папка одна на пользователя хоста и не зависит от --state и HOME, иначе замков было бы два
+QUEUE_DIR = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local" / "state" / "hw-merge-queue"
+TURN_ENV = "HW_MERGE_TURN"  # метка места: её получает КОМАНДА от --hold
 TARGET_BRANCH = "main"  # перенос ревью сверяется с историей origin/main — другие цели не поддерживаются
 OK, SKIPPED, PENDING, FAILURE = "ok", "skipped", "pending", "failure"
 PRIVATE_NAME = "manifest.private.yaml"
@@ -757,6 +773,82 @@ def gh_pr_view(repo: Path, pr: int) -> tuple[str, str, list, str]:
         raise MergeError(f"gh pr view: неожиданный JSON ({exc})") from exc
 
 
+# --- очередь на слияние -----------------------------------------------------------------------------
+
+def queue_lock_path(repo: Path) -> Path:
+    """Один замок на «владелец/репозиторий» из origin, как бы адрес ни был записан."""
+    url = (_try_git(repo, "remote", "get-url", "origin") or "").strip().lower().rstrip("/")
+    parts = [part for part in re.split(r"[/:]", url.removesuffix(".git")) if part]
+    key = "/".join(parts[-2:]) or hw_review.repo_name(repo)
+    return QUEUE_DIR / (hashlib.sha256(key.encode("utf-8")).hexdigest()[:16] + ".lock")
+
+
+def _open_lock(path: Path):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return open(os.open(path, os.O_RDWR | os.O_CREAT, 0o600), "r+", encoding="utf-8", errors="replace")
+
+
+@contextmanager
+def applying(repo: Path):
+    """Второй замок — само слияние. Берётся всегда после места; его наследует gh pr merge, поэтому
+    он занят, пока слияние идёт, даже если hw-merge убит. Новый держатель места его дожидается."""
+    with _open_lock(queue_lock_path(repo).with_suffix(".apply")) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield lock.fileno()
+
+
+def _holder(lock) -> dict | None:
+    """Кто записан в файле места; None — ещё никто или запись негодна."""
+    try:
+        lock.seek(0)
+        row = json.load(lock)
+        return row if row["turn"] and {"pr", "at", "pid"} <= row.keys() else None
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def still_ours(repo: Path, turn: str) -> bool:
+    """Место не перешло другому, пока ждали замок слияния (держателя --hold могли убить)."""
+    with _open_lock(queue_lock_path(repo)) as lock:
+        return (_holder(lock) or {}).get("turn") == turn
+
+
+@contextmanager
+def merge_turn(repo: Path, pr: int, *, wait: bool):
+    """Место в очереди: flock, который ядро снимает со смертью процесса; дочерние его не наследуют.
+    Отдаёт метку места; None — занято другим (только при wait=False)."""
+    with _open_lock(queue_lock_path(repo)) as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            holder = _holder(lock)
+            who = f"PR {holder['pr']} с {holder['at']}, процесс {holder['pid']}" if holder else "другой PR"
+            if not wait:
+                if holder and (holder["turn"], holder["pr"]) == (os.environ.get(TURN_ENV), pr):
+                    yield holder["turn"]  # мы внутри --hold этого же PR
+                    return
+                print(f"нельзя: очередь на слияние держит {who}; встать в очередь: hw-merge --repo . --pr {pr} --hold КОМАНДА")
+                yield None
+                return
+            print(f"жду очередь на слияние: держит {who}", flush=True)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        turn = uuid.uuid4().hex
+        lock.seek(0)
+        lock.truncate()
+        json.dump({"pr": pr, "at": datetime.now().strftime("%H:%M"), "pid": os.getpid(), "turn": turn}, lock)
+        lock.flush()
+        yield turn
+
+
+def hold(repo: Path, pr: int, command: list[str]) -> int:
+    with merge_turn(repo, pr, wait=True) as turn:
+        with applying(repo):
+            pass  # чужое слияние, начатое до нас, закончилось
+        print(f"очередь на слияние: место занял PR {pr}", flush=True)
+        code = subprocess.run(command, env={**os.environ, TURN_ENV: turn}).returncode
+    return code if code >= 0 else 128 - code  # убита сигналом — код как у shell
+
+
 def format_decision(decision: Decision) -> str:
     lines = [f"PR head {decision.head} · mergeStateStatus {decision.merge_state or '—'}"]
     lines.append("CI: " + (", ".join(f"{k}={v}" for k, v in sorted(decision.ci.states.items())) or "проверок нет"))
@@ -793,11 +885,43 @@ def main(argv: list[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--observe", action="store_true", help="только решение (по умолчанию)")
     mode.add_argument("--apply", action="store_true", help="выполнить gh pr merge --squash при положительном решении")
+    mode.add_argument("--hold", action="store_true",
+                      help="дождаться места в очереди и держать его, пока работает КОМАНДА — всё после --hold")
     parser.add_argument("--override", default=None, metavar="ПРИЧИНА", help="решение координатора после второго возврата")
     parser.add_argument("--state", type=Path, default=None, help="папка квитанций hw-review")
     hw_review.add_author_args(parser)
+    argv = sys.argv[1:] if argv is None else list(argv)
+    command: list[str] = []
+    if "--hold" in argv:  # команда — дословно: argparse забрал бы её «--» и ключи
+        cut = argv.index("--hold") + 1
+        argv, command = argv[:cut], argv[cut:]
     args = parser.parse_args(argv)
     args.repo = args.repo.resolve()
+    if args.hold:
+        if not command:
+            parser.error("--hold: нужна команда")
+        try:
+            return hold(args.repo, args.pr, command)
+        except (OSError, hw_review.ReviewError) as exc:
+            print(f"нельзя: {exc}")
+            return 1
+    if not args.apply:
+        return decide_and_merge(args)
+    try:
+        with merge_turn(args.repo, args.pr, wait=False) as turn:
+            if not turn:
+                return 1
+            with applying(args.repo) as merging:
+                if still_ours(args.repo, turn):
+                    return decide_and_merge(args, merging)
+                print("нельзя: место в очереди на слияние перешло другому PR")
+                return 1
+    except (OSError, hw_review.ReviewError) as exc:
+        print(f"нельзя: {exc}")
+        return 1
+
+
+def decide_and_merge(args, merging: int | None = None) -> int:
     state = args.state or hw_review.default_state_dir()
     try:
         head, target, rollup, merge_state = gh_pr_view(args.repo, args.pr)
@@ -834,7 +958,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if decision.override_reason:  # решение окончательно: квитанция обхода пишется перед слиянием
         write_override(state, args.repo, decision.head, args.pr, decision.override_reason)
-    proc = _gh(args.repo, "pr", "merge", str(args.pr), "--squash", "--match-head-commit", decision.head)
+    proc = _gh(args.repo, "pr", "merge", str(args.pr), "--squash", "--match-head-commit", decision.head,
+               pass_fds=() if merging is None else (merging,))
     return proc.returncode
 
 
