@@ -673,8 +673,7 @@ def test_shopware_unit_dispatches_shopware_and_is_installed(tmp_path):
                  "install_unit hw-nightly-dispatch-shopware.timer",
                  "systemctl --user enable --now hw-nightly-dispatch-shopware.timer"):
         assert line in install
-    # разделённый репозиторий ночью полный набор не гоняет: установка не должна вернуть таймер
-    assert "enable --now hw-nightly-dispatch.timer" not in install
+    assert install.count("systemctl --user enable --now hw-nightly-dispatch.timer") == 1
 
 
 def test_ru_night_single_dispatch(tmp_path):

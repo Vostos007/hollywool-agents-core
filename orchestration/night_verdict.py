@@ -22,14 +22,9 @@
 отчитывает и сигнала о них нет.
 
 Компоненты ночи:
-- hollywool-agents ночного прогона не имеет (разделённый репо, #923): вместо
-  окна ночи (и так же для каждого репо, где на main лежит repo-split.conf: сторож
-  находит их сам) смотрятся текущие вершины main:
-  файлы открытой копии ровно те, что задаёт repo-split.conf, и все push-прогоны
-  на её вершине зелёные. Нет прогона, он не success или
-  файлы расходятся — красное; не completed или вершина сдвинулась — «ещё идёт».
-  Итог относится к вершинам, прочитанным в начале; изменения после чтения увидит
-  следующее срабатывание.
+- hollywool-agents needs both nightly shards and the public copy. For every
+  split repository, compare the exported files and push results at the current
+  main heads. A missing run or a mismatch cannot count as success.
 - GitHub `nightly.yml` на main: shopware (route / route, nightly-full),
   hollywool-ru (nightly-full) — обязательные задания по именам, а не «минимум
   N» (живые наборы сверены 11.12: gh run view 48751939604 -R Vostos007/shopware
@@ -172,14 +167,13 @@ COMPONENT_PART_MAX = 200      # detail и ссылка одного компон
 # Обязательные задания последней попытки по именам, а не «минимум N»:
 # нет обязательного задания — не зелёное, «нет задания <имя>».
 REQUIRED_JOBS = {
+    "Vostos007/hollywool-agents": ("window-check", "full-suite (1/2)", "full-suite (2/2)"),
     "Vostos007/shopware": ("route / route", "nightly-full"),
     "Vostos007/hollywool-ru": ("nightly-full",),
 }
 
-# Разделённые репо: ночного прогона нет, полный открытый набор идёт в облаке
-# открытой копии на каждое слияние. Сторож смотрит на неё. Остальные пары он находит
-# сам (_split_pairs): разделённый репо несёт SPLIT_CONF, вручную его сюда не вписывают.
-# Эта пара названа явно, чтобы её проверка не зависела от поиска.
+# Track the known public copy even if discovery fails. A split repository
+# can also appear in REQUIRED_JOBS for independent private coverage.
 PUBLIC_COPIES = {"Vostos007/hollywool-agents": "Vostos007/hollywool-agents-core"}
 SPLIT_CONF = ".github/repo-split.conf"
 SPLIT_OWNER = "Vostos007"  # поиск видит только репо того, кем вошёл gh

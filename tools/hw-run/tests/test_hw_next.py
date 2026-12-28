@@ -436,3 +436,17 @@ def test_json_output_carries_step_and_numbers(sandbox, capsys):
     assert data["step"] == "fix" and data["returns"] == 1
     assert data["level"] == "обычный" and data["head"] == sha
     assert data["verdict"] == "return" and data["pr"] is None
+
+
+@pytest.mark.parametrize(("guard", "expected"), [("SUCCESS", "merge"), ("FAILURE", "fix")])
+def test_reviewed_background_results_leave_guards_binding(monkeypatch, sandbox, capsys, guard, expected):
+    (sandbox / ".github/merge-gate.toml").write_text('required = ["tests", "guards"]\nbackground_tests = true\n')
+    git(sandbox, "commit", "-qam", "enable background tests")
+    git(sandbox, "update-ref", "refs/remotes/origin/main", "HEAD")
+    sha = round(sandbox)
+    write_receipt(sandbox, sha, "accept")
+    monkeypatch.setattr(hw_next, "_gh", lambda workdir, *a: gh_json(sha, [
+        check("tests", "COMPLETED", "FAILURE"), check("guards", "COMPLETED", guard)]))
+    code, out = run_next(sandbox, capsys, "--pr", "7")
+    assert code == 0 and out[0] == expected
+    assert "зелёный на этом же SHA" not in out[1]

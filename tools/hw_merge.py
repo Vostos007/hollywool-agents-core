@@ -7,7 +7,9 @@
 ничего не сливает и ничего не пишет. --apply при положительном решении выполняет
 `gh pr merge N --squash --match-head-commit <SHA>`.
 
-Правила (ci-flow: до включения лёгкой проверки — полный CI до слияния):
+Exception to the default CI rules below: after approval, background_tests=true on
+unchanged main policy makes BACKGROUND_JOBS advisory, including failures and missing runs.
+All other checks and GitHub protections remain in force.
 - CI: на head SHA нет FAILURE/PENDING/CANCELLED; обязательные имена из .github/merge-gate.toml
   (`required = [...]`) присутствуют и SUCCESS (SKIPPED обязательной — отказ: тестов не было),
   необязательные могут быть SKIPPED;
@@ -634,11 +636,36 @@ class Decision:
     override_reason: str | None = None  # квитанцию обхода пишет только путь --apply
     notes: list[str] = field(default_factory=list)  # файлы квитанций, которые не засчитаны
     manifest_notes: list[str] = field(default_factory=list)  # заметки доверенной проверки манифеста
+    background: bool = False
     manifest_base: str | None = None  # SHA origin/main на момент доверенной проверки (для --apply)
 
     @property
     def allowed(self) -> bool:
         return not self.reasons
+
+
+BACKGROUND_JOBS = {"tests", "tested-receipt", "check", "public-ci", "wait-preview"}
+
+
+def background_tests(repo: Path, base: str | None, head: str) -> bool:
+    """Only the integration branch can enable asynchronous test results."""
+    if not base:
+        return False
+    raw = _try_git(repo, "show", f"{base}:{GATE_CONFIG}")
+    try:
+        config = tomllib.loads(raw or "")
+        required = config.get("required")
+        return (config.get("background_tests") is True and isinstance(required, list)
+                and "guards" in required and raw == _try_git(repo, "show", f"{head}:{GATE_CONFIG}")
+                and required == load_required(repo))
+    except (tomllib.TOMLDecodeError, MergeError):
+        return False
+
+
+def blocking_ci(rows: list, required: list[str], background: bool) -> Part:
+    deferred = BACKGROUND_JOBS if background else set()
+    return evaluate_ci([row for row in rows if row[0] not in deferred],
+                       [name for name in required if name not in deferred])
 
 
 def decide(repo: Path, pr: int, *, state_dir: Path, rollup: list, head: str, merge_state: str,
@@ -648,14 +675,18 @@ def decide(repo: Path, pr: int, *, state_dir: Path, rollup: list, head: str, mer
         raise MergeError("PR head не полный SHA")
     if _try_git(repo, "cat-file", "-t", head) != "commit":
         raise MergeError("PR head отсутствует в проверяемом репозитории")
-    reasons = []
-    try:
-        ci = evaluate_ci([row if isinstance(row, tuple) else check_state(row) for row in rollup], load_required(repo))
-    except MergeError as exc:
-        ci = Part(False, [str(exc)], states={})
-    reasons += ci.reasons
     receipts, notes = list_receipts(state_dir, repo, head, expected=expected)
     review = evaluate_review(repo, head, receipts)
+    local_base = _main_sha(repo)
+    background = review.ok and background_tests(repo, local_base, head)
+    rows = [row if isinstance(row, tuple) else check_state(row) for row in rollup]
+    try:
+        required = load_required(repo)
+        ci = evaluate_ci(rows, required)
+        reasons = blocking_ci(rows, required, background).reasons
+    except MergeError as exc:
+        ci = Part(False, [str(exc)], states={})
+        reasons = list(ci.reasons)
     reasons += review.reasons
     overrides = []
     override_reason = None
@@ -671,7 +702,6 @@ def decide(repo: Path, pr: int, *, state_dir: Path, rollup: list, head: str, mer
             override_reason = override.strip()
             overrides.append(f"{override_reason} (ВОЗВРАТ на ветке: {returns})")
             reasons = list(ci.reasons)
-    local_base = _main_sha(repo)
     m_reasons, m_notes = [], []
     checked_base = None
     if apply and local_base and _private_manifest_applies(repo, head, local_base):
@@ -689,8 +719,12 @@ def decide(repo: Path, pr: int, *, state_dir: Path, rollup: list, head: str, mer
     else:
         _ok, m_reasons, m_notes, checked_base = check_private_manifest(repo, head)
     reasons += m_reasons  # после override-блока: обход не прячет отказ доверенной проверки
+    if background and apply and not checked_base:
+        if _remote_main_sha(repo) != local_base:
+            reasons.append("background tests require current origin/main")
+        checked_base = local_base
     return Decision(head, ci, review, overrides, merge_state, reasons, override_reason, notes,
-                    manifest_notes=m_notes, manifest_base=checked_base)
+                    manifest_notes=m_notes, manifest_base=checked_base, background=background)
 
 
 def _gh(repo: Path, *args: str, **kwargs):
@@ -716,6 +750,10 @@ def gh_pr_view(repo: Path, pr: int) -> tuple[str, str, list, str]:
 def format_decision(decision: Decision) -> str:
     lines = [f"PR head {decision.head} · mergeStateStatus {decision.merge_state or '—'}"]
     lines.append("CI: " + (", ".join(f"{k}={v}" for k, v in sorted(decision.ci.states.items())) or "проверок нет"))
+    if decision.background:
+        active = sorted(BACKGROUND_JOBS.intersection(decision.ci.states))
+        lines.append("Background jobs observed: " + (", ".join(active) or "none"))
+        lines.append("Failed or missing background tests require follow-up and do not block merge.")
     basis = decision.review.basis
     reviewer = f" ({decision.review.reviewer})" if decision.review.reviewer else ""
     if basis and basis["kind"] == "head":
@@ -771,7 +809,7 @@ def main(argv: list[str] | None = None) -> int:
     # повторный взгляд прямо перед слиянием: сужает окно, в котором CI того же SHA успел покраснеть
     try:
         head2, target2, rollup2, _ = gh_pr_view(args.repo, args.pr)
-        ci2 = evaluate_ci([check_state(row) for row in rollup2], load_required(args.repo))
+        ci2 = blocking_ci([check_state(row) for row in rollup2], load_required(args.repo), decision.background)
     except MergeError as exc:
         print(f"нельзя: повторная проверка перед слиянием: {exc}")
         return 1

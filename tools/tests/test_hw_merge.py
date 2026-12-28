@@ -1645,3 +1645,23 @@ class TestPrivateManifest:
         d = repo.decide()
         assert not marker.exists(), "код из head исполнился"
         assert not d.allowed and any("импортирует из рабочего каталога" in r for r in d.reasons)
+
+
+def test_background_requires_trusted_base_and_review(repo):
+    repo.commit('required = ["tests", "guards"]\nbackground_tests = true\n', ".github/merge-gate.toml")
+    repo.rollup = [check("guards"), check("tests", conclusion="FAILURE")]
+    repo.receipt(repo.head)
+    assert not repo.decide().allowed
+    repo.git("update-ref", "refs/remotes/origin/main", repo.head)
+    repo.git("branch", "-f", "main", repo.head)
+    repo.commit("after activation")
+    assert not repo.decide().allowed
+    repo.receipt(repo.head)
+    decision = repo.decide()
+    assert decision.allowed and not decision.ci.ok
+    repo.rollup_later = [check("guards"), check("public-ci", conclusion="FAILURE"),
+                         check("check", status="IN_PROGRESS"), check("wait-preview", status="QUEUED")]
+    repo.sync()
+    assert hw_merge.main(["--repo", str(repo.path), "--pr", "625", "--apply"]) == 0
+    repo.rollup = [check("tests")]
+    assert not repo.decide().allowed

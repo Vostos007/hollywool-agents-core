@@ -1621,6 +1621,7 @@ def test_whole_line_with_the_live_settings(monkeypatch, _tmp_home, green):
     nightly = nv._run
     monkeypatch.setattr(nv, "_run", lambda argv, timeout=None: (
         copy if argv[0] == "gh" and argv[2].startswith((f"repos/{AGENTS}/", f"repos/{CORE}/"))
+        and "workflows/nightly.yml/" not in argv[2] and "/actions/runs/101/" not in argv[2]
         else nightly)(argv, timeout))
     monkeypatch.setattr(nv, "PUBLIC_COPIES", LIVE_COPIES)
     monkeypatch.setattr(nv, "REQUIRED_JOBS", LIVE_JOBS)
@@ -1628,7 +1629,7 @@ def test_whole_line_with_the_live_settings(monkeypatch, _tmp_home, green):
     if green:
         assert line == f"Ночь {KEY}: всё зелёное"
     else:
-        assert "hollywool-agents: провален: открытая копия hollywool-agents-core расходится с main: файлов 2" in line
+        assert "hollywool-agents (открытая копия): провален: открытая копия hollywool-agents-core расходится с main: файлов 2" in line
 
 
 def search(monkeypatch, *pages):
@@ -1734,7 +1735,8 @@ def test_search_goes_last_and_known_pair_is_checked_once(monkeypatch, _tmp_home)
         nv._component(nv._copy_name(repo), nv.STATUS_OK)))
     names = [c["name"] for c in nv.verdict(NOW)["components"]]
     assert names[-2:] == [nv.SPLIT_SEARCH_NAME, "new"]
-    assert names[0] == "hollywool-agents"
+    assert names[0] == "hollywool-agents (открытая копия)"
+    assert names.count("hollywool-agents") == 1
     assert "hollywool-agents" not in names[names.index(nv.SPLIT_SEARCH_NAME):]
 
 
@@ -1767,3 +1769,21 @@ def test_search_under_another_account_is_said(monkeypatch):
     page = split_page({}).replace(nv.SPLIT_OWNER, "someone")
     (_pairs, error), _calls = search(monkeypatch, page)
     assert nv.SPLIT_OWNER in error
+
+
+@pytest.mark.parametrize("outcome", ["failure", "skipped", "missing"])
+def test_private_night_cannot_hide_behind_green_copy(monkeypatch, _tmp_home, outcome):
+    write_night(_tmp_home)
+    runs, jobs = green_runs(), green_jobs()
+    if outcome == "missing":
+        runs[AGENTS] = []
+    else:
+        jobs[101][-1]["conclusion"] = outcome
+    make_runner(monkeypatch, runs=runs, jobs=jobs)
+    monkeypatch.setattr(nv, "REQUIRED_JOBS", LIVE_JOBS)
+    monkeypatch.setattr(nv, "PUBLIC_COPIES", LIVE_COPIES)
+    monkeypatch.setattr(nv, "_public_copy_component", lambda repo, copy, runner:
+                        nv._component(nv._copy_name(repo), nv.STATUS_OK))
+    data = nv.verdict(NOW)
+    assert component(data, "hollywool-agents")["status"] != nv.STATUS_OK
+    assert "всё зелёное" not in data["line"]

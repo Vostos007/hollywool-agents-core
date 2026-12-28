@@ -162,7 +162,7 @@ Markdown по-русски, простыми фразами. Читает тол
 |-------|--------|------------|
 | 23:30 | `ci-night-shift` | ночная смена shopware; итог — `$XDG_STATE_HOME/hw-morning/night.json` |
 | 00:00 | `hw-run-night` | ночной цикл улучшения hw-run; отчёт — `$XDG_STATE_HOME/hw-run/night/<дата>/REPORT.md` |
-| — | `hw-nightly-dispatch` | отключён 21.12.2026: репозиторий разделён, полный открытый набор идёт в облаке на каждый PR и push; `nightly.yml` — только вручную |
+| 01:00 Paris | `hw-nightly-dispatch` | Run both nightly shards and report independently of public CI |
 | 07:05 | `hw-run-duties-check` | доставка тревог сторожа регулярных дел, накопленных за ночь |
 | 07:10 | `hw-night-verdict` | утренняя строка итога последней закрывшейся ночи (GitHub, ci-night-shift, hw-run-night) в сток реестра дел |
 | 10:00 | `hw-night-verdict` | повтор той же строки: прогон, идущий в 07:10, к этому времени обычно завершён |
@@ -567,3 +567,25 @@ Orca и команды оболочки не ограничиваются — р
 показывает поле cap. Правило про нагрузку, не про безопасность: проверка
 идёт по снимку сессий Orca (working всегда, done — пока не старше 7200 с),
 не замок, и fail-open.
+
+### Review-first rollout
+
+The default rules above apply until the integration branch enables
+`background_tests = true` in the merge gate. With an unchanged policy and
+a verified approval, hw-merge and hw-run next treat tests, tested-receipt,
+check, wait-preview and public-ci as advisory. Missing and failed tests still
+need follow-up. Keep guards, export-guard and the publication step blocking.
+Observe and next use local origin/main. Apply checks the server again.
+
+Before setting BATCH_PRIVATE_TESTS to nightly, verify the installed
+hw-nightly-dispatch.timer at 01:00 Europe/Paris and the morning report.
+Keep the public main workflow running after export as the durable result
+when a preview is cancelled. Only replace test status requirements after
+confirming guards and export-guard are required from GitHub Actions.
+Use the existing nightly workflow dispatch for urgent full runs within
+approved runner limits. Record a failure with its run and SHA, retest the
+affected case and check the next full run, including unfinished work.
+
+To restore per-change tests, remove BATCH_PRIVATE_TESTS first, restore
+the saved GitHub checks after verifying new runs, then revert the policy.
+Restore the previous timer state last.

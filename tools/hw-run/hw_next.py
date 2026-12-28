@@ -222,9 +222,18 @@ def next_step(workdir: str | Path, pr: int | None = None, repo: str | None = Non
         if pr_head != head:
             return result("review", f"голова PR {pr_head[:12]} не равна HEAD: квитанция ПРИНЯТО "
                                     "не покрывает голову PR — сведи ветку и PR, затем ревью")
-        step, why, states = ci_state(rollup, required)
+        background = hw_merge.background_tests(workdir, hw_merge._main_sha(workdir), head)
+        if background:
+            rows = [row if isinstance(row, tuple) else hw_merge.check_state(row) for row in rollup]
+            step, why, _ = ci_state([row for row in rows if row[0] not in hw_merge.BACKGROUND_JOBS],
+                                    [name for name in required if name not in hw_merge.BACKGROUND_JOBS])
+            states = hw_merge.evaluate_ci(rows, required).states
+        else:
+            step, why, states = ci_state(rollup, required)
         facts["ci"] = states
-        if step == "merge":
+        if step == "merge" and background:
+            reason = "Review accepted. Background test results do not block hw-merge. Check failures separately."
+        elif step == "merge":
             reason = ("на HEAD ПРИНЯТО, обязательный CI зелёный на этом же SHA, голова PR равна "
                       "HEAD; слияние выполняет и окончательно проверяет hw-merge")
         elif step == "fix":

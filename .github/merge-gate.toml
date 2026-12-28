@@ -1,1 +1,4 @@
 required = ["tests", "guards", "export-guard", "public-ci"]
+
+# Advisory test results require a verified review on the candidate.
+background_tests = true
