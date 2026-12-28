@@ -150,6 +150,7 @@ if str(REPO_ROOT / "tools" / "hw-run") not in sys.path:
 
 from night_shift import STEP_FULL  # noqa: E402
 import hw_duties  # noqa: E402
+import nightly_dispatch as dispatch  # noqa: E402
 
 TZ = ZoneInfo("Europe/Paris")
 WINDOW_END_HOUR = 7
@@ -167,7 +168,7 @@ COMPONENT_PART_MAX = 200      # detail и ссылка одного компон
 # Обязательные задания последней попытки по именам, а не «минимум N»:
 # нет обязательного задания — не зелёное, «нет задания <имя>».
 REQUIRED_JOBS = {
-    "Vostos007/hollywool-agents": ("window-check", "full-suite (1/2)", "full-suite (2/2)"),
+    dispatch.DEFAULT_REPO: dispatch.AGENTS_JOBS,
     "Vostos007/shopware": ("route / route", "nightly-full"),
     "Vostos007/hollywool-ru": ("nightly-full",),
 }
@@ -353,6 +354,26 @@ def _gh_pages(base_url: str, runner: BudgetRunner, list_key: str):
     return None, f"больше {GH_MAX_PAGES} страниц ответа"
 
 
+def _verified_reuse(repo, end, runner):
+    """A missing run is acceptable only with a fresh, independently checked receipt."""
+    night = end.astimezone(TZ).date().isoformat()
+    root = _home() / ".local/state/hw-night/agents"
+    if not root.is_dir():
+        return None
+    rc, out, _ = runner.run(["gh", "api", f"repos/{repo}", "--jq", ".id"])
+    if rc or not out.strip().isdigit():
+        return None
+    repo_id = int(out.strip())
+    path = root / f"id-{repo_id}" / f"{night}.json"
+    receipt = dispatch._read_receipt(path)
+    if not receipt or receipt["night"] != night or receipt.get("state") != "reused":
+        return None
+    rc, sha, _ = runner.run(["gh", "api", f"repositories/{repo_id}/commits/main", "--jq", ".sha"])
+    if rc or not dispatch.verified_unchanged_run(f"repositories/{repo_id}", sha.strip(), receipt, runner.run):
+        return None
+    return _component(repo.split("/")[-1], STATUS_OK, "reused", receipt.get("url"))
+
+
 def _github_component(repo: str, required_jobs: tuple[str, ...],
                       start, end, runner: BudgetRunner) -> dict:
     name = repo.split("/")[-1]
@@ -381,6 +402,10 @@ def _github_component(repo: str, required_jobs: tuple[str, ...],
                                   "запуск в окне без положительного int id")
             in_window.append((run, created))
     if not in_window:
+        if repo == dispatch.DEFAULT_REPO:
+            reused = _verified_reuse(repo, end, runner)
+            if reused:
+                return reused
         # hollywool-ru: nightly никто не запускает по расписанию (cron ни
         # разу не срабатывал, таймер запуска ставится только для
         # hollywool-agents) — «не подключён ночной запуск» вместо «прогон
@@ -851,6 +876,8 @@ def verdict(now: datetime, runner: BudgetRunner | None = None) -> dict:
                 + "; ".join(_component_text(c) for c in not_ok))
     else:
         line = f"Ночь {key}: всё зелёное"
+        if any(c.get("detail") == "reused" for c in components):
+            line += " (hollywool-agents: без изменений, подтверждён прошлый прогон)"
     return {"key": key, "start": start, "end": end,
             "components": components, "line": _clean_line(line)}
 

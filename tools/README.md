@@ -574,7 +574,9 @@ The default rules above apply until the integration branch enables
 `background_tests = true` in the merge gate. With an unchanged policy and
 a verified approval, hw-merge and hw-run next treat tests, tested-receipt,
 check, wait-preview and public-ci as advisory. Missing and failed tests still
-need follow-up. Keep guards, export-guard and the publication step blocking.
+need follow-up. Keep guards and export-guard blocking. When export-guard is
+mandatory, push-preview is also advisory unless explicitly required.
+The export workflow still enforces its own checks before publishing.
 Observe and next use local origin/main. Apply checks the server again.
 
 Before setting BATCH_PRIVATE_TESTS to nightly, verify the installed
@@ -589,3 +591,10 @@ affected case and check the next full run, including unfinished work.
 To restore per-change tests, remove BATCH_PRIVATE_TESTS first, restore
 the saved GitHub checks after verifying new runs, then revert the policy.
 Restore the previous timer state last.
+
+For hollywool-agents, dispatch can reuse yesterday's receipt only when main
+is unchanged and the latest nightly run, exact attempt, window check and
+both shards are verified successful on that SHA. The morning report reads
+the receipt and checks GitHub again. Missing evidence at dispatch means a
+normal full run. A missing or invalid receipt in the morning never counts
+as coverage. Other repositories retain their own nightly contracts.

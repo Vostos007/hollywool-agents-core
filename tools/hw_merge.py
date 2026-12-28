@@ -637,6 +637,7 @@ class Decision:
     notes: list[str] = field(default_factory=list)  # файлы квитанций, которые не засчитаны
     manifest_notes: list[str] = field(default_factory=list)  # заметки доверенной проверки манифеста
     background: bool = False
+    deferred: set[str] = field(default_factory=set)
     manifest_base: str | None = None  # SHA origin/main на момент доверенной проверки (для --apply)
 
     @property
@@ -662,8 +663,15 @@ def background_tests(repo: Path, base: str | None, head: str) -> bool:
         return False
 
 
+def background_jobs(required: list[str]) -> set[str]:
+    """Preview preparation is advisory only with a separate mandatory export guard."""
+    if "export-guard" in required and "push-preview" not in required:
+        return BACKGROUND_JOBS | {"push-preview"}
+    return BACKGROUND_JOBS
+
+
 def blocking_ci(rows: list, required: list[str], background: bool) -> Part:
-    deferred = BACKGROUND_JOBS if background else set()
+    deferred = background_jobs(required) if background else set()
     return evaluate_ci([row for row in rows if row[0] not in deferred],
                        [name for name in required if name not in deferred])
 
@@ -679,6 +687,7 @@ def decide(repo: Path, pr: int, *, state_dir: Path, rollup: list, head: str, mer
     review = evaluate_review(repo, head, receipts)
     local_base = _main_sha(repo)
     background = review.ok and background_tests(repo, local_base, head)
+    required = []
     rows = [row if isinstance(row, tuple) else check_state(row) for row in rollup]
     try:
         required = load_required(repo)
@@ -724,7 +733,8 @@ def decide(repo: Path, pr: int, *, state_dir: Path, rollup: list, head: str, mer
             reasons.append("background tests require current origin/main")
         checked_base = local_base
     return Decision(head, ci, review, overrides, merge_state, reasons, override_reason, notes,
-                    manifest_notes=m_notes, manifest_base=checked_base, background=background)
+                    manifest_notes=m_notes, manifest_base=checked_base, background=background,
+                    deferred=background_jobs(required) if background else set())
 
 
 def _gh(repo: Path, *args: str, **kwargs):
@@ -751,7 +761,7 @@ def format_decision(decision: Decision) -> str:
     lines = [f"PR head {decision.head} · mergeStateStatus {decision.merge_state or '—'}"]
     lines.append("CI: " + (", ".join(f"{k}={v}" for k, v in sorted(decision.ci.states.items())) or "проверок нет"))
     if decision.background:
-        active = sorted(BACKGROUND_JOBS.intersection(decision.ci.states))
+        active = sorted(decision.deferred.intersection(decision.ci.states))
         lines.append("Background jobs observed: " + (", ".join(active) or "none"))
         lines.append("Failed or missing background tests require follow-up and do not block merge.")
     basis = decision.review.basis

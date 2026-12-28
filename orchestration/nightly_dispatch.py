@@ -404,6 +404,54 @@ def _poll_new_run(repo: str, sent_at: datetime, budget_s: float,
         time.sleep(interval_s)
 
 
+AGENTS_JOBS = ("window-check", "full-suite (1/2)", "full-suite (2/2)")
+
+
+def verified_unchanged_run(repo_api, sha, receipt, run):
+    """Reuse only a previously recorded, still green, latest full run of this main SHA."""
+    if not receipt or not _is_sha(sha) or receipt.get("repo") != DEFAULT_REPO:
+        return False
+    if receipt.get("head_sha") != sha or receipt.get("expected_sha") != sha:
+        return False
+    rid, attempt = receipt.get("run_id"), receipt.get("attempt")
+    if any(type(n) is not int or n < 1 for n in (rid, attempt)):
+        return False
+
+    def read(path):
+        rc, out, _ = run(["gh", "api", f"{repo_api}/{path}"])
+        return json.loads(out) if not rc else None
+
+    try:
+        latest = read(f"actions/workflows/{WORKFLOW}/runs?branch=main&per_page=1")["workflow_runs"][0]
+        if (latest["id"] != rid or latest["run_attempt"] != attempt or latest["head_sha"] != sha
+                or latest["head_branch"] != "main" or latest["event"] != "workflow_dispatch"
+                or latest["status"] != "completed" or latest["conclusion"] != "success"):
+            return False
+        data = read(f"actions/runs/{rid}/attempts/{attempt}/jobs?per_page=100")
+        jobs = data["jobs"]
+        return (len(jobs) == data["total_count"] == len(AGENTS_JOBS)
+                and {job["name"] for job in jobs} == set(AGENTS_JOBS)
+                and all(job["status"] == "completed" and job["conclusion"] == "success"
+                        and job["head_sha"] == sha for job in jobs))
+    except (ValueError, KeyError, TypeError, IndexError, OSError):
+        return False
+
+
+def reuse_previous_night(directory, night, repo_api, expected, now):
+    yesterday = (datetime.fromisoformat(night) - timedelta(days=1)).date().isoformat()
+    try:
+        previous = _read_receipt(directory / f"{yesterday}.json")
+    except ReceiptUnreadable:
+        return None
+    if not previous or previous["night"] != yesterday or previous.get("state") not in ("dispatched", "reused"):
+        return None
+    if not verified_unchanged_run(repo_api, expected, previous, lambda args: _run(args, timeout=GH_TIMEOUT_S)):
+        return None
+    if _main_sha(DEFAULT_REPO) != expected:
+        return None
+    return {**previous, "night": night, "state": "reused", "verified_at": _to_paris(now).isoformat()}
+
+
 def dispatch(now: datetime, repo: str = DEFAULT_REPO, *,
              poll_budget_s: float = POLL_BUDGET_S,
              poll_interval_s: float = POLL_INTERVAL_S,
@@ -484,6 +532,12 @@ def dispatch(now: datetime, repo: str = DEFAULT_REPO, *,
             print(f"ночь {night}: отправка уже была ({receipt['send_attempted_at']}), запуск в "
                   "run list не виден — второй запрос не шлю", file=sys.stderr)
             return 1
+        if repo == DEFAULT_REPO and receipt is None:
+            reused = reuse_previous_night(directory, night, repo_api, expected, now)
+            if reused:
+                _write_json_private(receipt_path, reused)
+                print(f"Unchanged main {expected}, verified nightly run {reused['run_id']}")
+                return 0
         # Окно — по часам непосредственно перед отправкой: ожидание flock и сети могло
         # увести за 07:00 (ревью #805).
         fresh = (clock or (lambda: now))()

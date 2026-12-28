@@ -691,3 +691,36 @@ def test_ru_night_single_dispatch(tmp_path):
     for suffix in (".service", ".timer"):
         assert installer.count("install_unit " + name + suffix) == 1
     assert installer.count("systemctl --user enable --now " + name + ".timer") == 1
+
+
+@pytest.mark.parametrize("case", ["green", "changed", "failed", "skipped", "missing", "newer", "retry", "offline"])
+def test_dispatch_verified_unchanged_main(monkeypatch, case):
+    old = nd._receipt_from_run("2026-12-10", REPO_NAME, RUN_IN_WINDOW, SHA_A, NIGHT_0100)
+    nd._write_json_private(agents_dir() / "2026-12-10.json", old)
+    state = make_runner(monkeypatch, main_sha="b" * 40 if case == "changed" else SHA_A,
+                        on_workflow_run=lambda runs: runs.append(RUN_IN_WINDOW))
+    base = nd._run
+
+    def fake(argv, timeout=None):
+        if "runs?branch=main" in argv[2]:
+            if case == "offline":
+                return 1, "", "offline"
+            latest = dict(id=12346 if case == "newer" else 12345, run_attempt=2 if case == "retry" else 1,
+                          head_sha=SHA_A, head_branch="main", event="workflow_dispatch", status="completed",
+                          conclusion="failure" if case == "failed" else "success")
+            return 0, json.dumps({"workflow_runs": [latest]}), ""
+        if "/attempts/1/jobs" in argv[2]:
+            jobs = [dict(name=name, head_sha=SHA_A, status="completed", conclusion="success")
+                    for name in nd.AGENTS_JOBS]
+            if case == "missing":
+                jobs.pop()
+            if case == "skipped":
+                jobs[-1]["conclusion"] = "skipped"
+            return 0, json.dumps({"jobs": jobs, "total_count": len(jobs)}), ""
+        return base(argv, timeout)
+
+    monkeypatch.setattr(nd, "_run", fake)
+    assert nd.dispatch(NIGHT_0100, poll_interval_s=0, poll_budget_s=1) == 0
+    receipt = json.loads((agents_dir() / f"{NIGHT}.json").read_text())
+    assert receipt["state"] == ("reused" if case == "green" else "dispatched")
+    assert state.counters["workflow_run"] == int(case != "green")

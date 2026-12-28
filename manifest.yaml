@@ -415,7 +415,7 @@ orchestration:
     kind: own
     source: hollywool-agents
     version: "1"
-    sha256: "341988e0fe9d600e9e638ae157d38ba8063ac9241236865904962fd4684d0a22"
+    sha256: "3de40ed15db95d30b25fd296bf8a54651aaa36179253680ccab86862ba46fef6"
 
   - name: hw-m1-launcher
     path: bin/hw-m1

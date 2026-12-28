@@ -1665,3 +1665,28 @@ def test_background_requires_trusted_base_and_review(repo):
     assert hw_merge.main(["--repo", str(repo.path), "--pr", "625", "--apply"]) == 0
     repo.rollup = [check("tests")]
     assert not repo.decide().allowed
+
+
+@pytest.mark.parametrize("required,guard,allowed", [
+    (["guards", "export-guard"], "SUCCESS", True),
+    (["guards", "export-guard"], "FAILURE", False),
+    (["guards", "export-guard"], "SKIPPED", False),
+    (["guards"], "SUCCESS", False),
+    (["guards", "export-guard", "push-preview"], "SUCCESS", False),
+])
+def test_preview_needs_independent_export_guard(repo, required, guard, allowed):
+    repo.commit(f'required = {json.dumps(required)}\nbackground_tests = true\n', ".github/merge-gate.toml")
+    repo.git("update-ref", "refs/remotes/origin/main", repo.head)
+    repo.git("branch", "-f", "main", repo.head)
+    repo.commit("reviewed change")
+    repo.receipt(repo.head)
+    repo.rollup = [check("guards"), check("export-guard", conclusion=guard),
+                   check("push-preview", status="QUEUED")]
+    decision = repo.decide()
+    assert decision.allowed is allowed
+    assert not decision.ci.ok
+    if allowed:
+        assert "push-preview" in decision.deferred
+        repo.rollup_later = [check("guards"), check("push-preview", status="QUEUED")]
+        repo.sync()
+        assert hw_merge.main(["--repo", str(repo.path), "--pr", "625", "--apply"]) == 1

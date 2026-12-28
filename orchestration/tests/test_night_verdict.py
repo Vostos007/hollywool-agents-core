@@ -1787,3 +1787,31 @@ def test_private_night_cannot_hide_behind_green_copy(monkeypatch, _tmp_home, out
     data = nv.verdict(NOW)
     assert component(data, "hollywool-agents")["status"] != nv.STATUS_OK
     assert "всё зелёное" not in data["line"]
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_morning_rechecks_reuse_on_current_main(monkeypatch, _tmp_home, valid):
+    start, end, night = nv.night_window(NOW)
+    path = _tmp_home / ".local/state/hw-night/agents/id-1001" / f"{night}.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(dict(night=night, state="reused", repo=AGENTS, head_sha="a"*40,
+                                    expected_sha="a"*40, run_id=101, attempt=1)))
+
+    def run(argv):
+        if argv[-1] == ".id":
+            return 0, "1001", ""
+        if argv[-1] == ".sha":
+            return 0, "a"*40, ""
+        if "runs?branch=main&per_page=1" in argv[2]:
+            latest = dict(id=101, run_attempt=1, head_sha="a"*40, head_branch="main",
+                          event="workflow_dispatch", status="completed", conclusion="success")
+            return 0, json.dumps({"workflow_runs": [latest]}), ""
+        if "/attempts/1/jobs" in argv[2]:
+            jobs = [dict(job, head_sha="a"*40) for job in green_jobs()[101]]
+            if not valid:
+                jobs[-1]["conclusion"] = "failure"
+            return 0, json.dumps({"jobs": jobs, "total_count": len(jobs)}), ""
+        return 0, '{"workflow_runs":[]}', ""
+
+    result = nv._github_component(AGENTS, LIVE_JOBS[AGENTS], start, end, SimpleNamespace(run=run))
+    assert (result["status"] == nv.STATUS_OK) is valid

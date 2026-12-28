@@ -225,8 +225,9 @@ def next_step(workdir: str | Path, pr: int | None = None, repo: str | None = Non
         background = hw_merge.background_tests(workdir, hw_merge._main_sha(workdir), head)
         if background:
             rows = [row if isinstance(row, tuple) else hw_merge.check_state(row) for row in rollup]
-            step, why, _ = ci_state([row for row in rows if row[0] not in hw_merge.BACKGROUND_JOBS],
-                                    [name for name in required if name not in hw_merge.BACKGROUND_JOBS])
+            deferred = hw_merge.background_jobs(required)
+            step, why, _ = ci_state([row for row in rows if row[0] not in deferred],
+                                    [name for name in required if name not in deferred])
             states = hw_merge.evaluate_ci(rows, required).states
         else:
             step, why, states = ci_state(rollup, required)
