@@ -803,6 +803,15 @@ class TestUpdateBranchCarry:
         hw_review.write_receipt(path, receipt)
         return reviewed
 
+    def test_owner_exception_is_not_carried_to_another_sha(self, repo, monkeypatch):
+        """Решение владельца — на один точный коммит: слияние main даёт другой SHA, и квитанция
+        с исключением на него не переносится; обычная — переносится."""
+        monkeypatch.setattr(hw_merge, "_mechanical_main_merges", lambda *a: True)
+        usual = {"sha": "a" * 40, "verdict": "accept", "review_context": {}, "reviewer": {"kind": "sol-pi"}}
+        excepted = {**usual, "review_context": {"owner_exception": {"sha": "a" * 40}}}
+        assert hw_merge._carried_review(repo.path, "b" * 40, [excepted]) is None
+        assert hw_merge._carried_review(repo.path, "b" * 40, [excepted, usual]).ok
+
     def test_accept_on_r_carries_over_a_clean_update_branch_merge(self, repo, capsys):
         reviewed = self._reviewed(repo)
         repo.main_change()

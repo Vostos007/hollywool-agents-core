@@ -1396,6 +1396,71 @@ def _names(values, allowed, flag: str) -> list[str]:
     return sorted(set(values))
 
 
+REVIEW_EXCEPTIONS = Path(__file__).resolve().parents[1] / "config" / "review-exceptions.json"
+_EXCEPTION_FIELDS = {"sha", "subject", "reviewer", "author_families", "risks", "decided_at", "decision"}
+
+
+def _exceptions_text() -> str | None:
+    """Запись действует только слитой: в рабочей копии git читается origin/main, а не файл на диске, иначе
+    ветка с новой записью разрешила бы себе ревью до слияния. Имя ссылки полное: тег или ветку
+    «origin/main» git предпочёл бы ей. В папке без git (релиз hw-update, собранный из main) читается
+    файл. Нет ссылки, записи или файла — исключений нет."""
+    root = REVIEW_EXCEPTIONS.parents[1]
+    if (root / ".git").exists():
+        proc = subprocess.run(_git_argv("cat-file", "blob", f"refs/remotes/origin/main:config/{REVIEW_EXCEPTIONS.name}"),
+                              cwd=root, capture_output=True, encoding="utf-8", check=False,
+                              env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")})
+        return proc.stdout if proc.returncode == 0 else None
+    try:
+        return REVIEW_EXCEPTIONS.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+
+
+def owner_exception(head: str) -> dict | None:
+    """Решение владельца допустить ревьюера семейства автора для одного точного коммита (ADR 0003).
+    Флага и переменной окружения нет, чтобы агент не выдал исключение себе. Негодный файл —
+    ReviewError, а не «исключений нет» и не допуск."""
+    try:
+        text = _exceptions_text()
+    except (OSError, UnicodeError) as exc:
+        raise ReviewError(f"{REVIEW_EXCEPTIONS.name}: cannot be read") from exc
+    if text is None:
+        return None
+    try:
+        data = json.loads(text)
+        found = {}
+        # Одна форма записи: повтор поля, NaN, суррогат и прочее, что json принял бы молча, при
+        # обратной записи дают другой текст или ошибку.
+        if text != json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n":
+            raise ValueError("not canonical")
+        if set(data) != {"schema", "exceptions"} or type(data["schema"]) is not int or data["schema"] != 1 or not isinstance(data["exceptions"], list):
+            raise ValueError("schema")
+        for row in data["exceptions"]:
+            if set(row) != _EXCEPTION_FIELDS or not FULL_SHA_RE.fullmatch(row["sha"]):
+                raise ValueError("fields")
+            if any(not isinstance(row[k], str) or not row[k].strip() for k in ("subject", "decided_at", "decision")):
+                raise ValueError("text")
+            if (row["reviewer"] not in HW_RUN_REVIEWERS
+                    or REVIEWER_FAMILY[row["reviewer"]] not in row["author_families"]):
+                raise ValueError("reviewer")
+            for key, allowed in (("author_families", VENDOR_FAMILIES), ("risks", REVIEW_RISKS)):
+                if row[key] != _names(row[key], allowed, key):
+                    raise ValueError(key)
+            if row["sha"] in found:
+                raise ValueError("duplicate")
+            found[row["sha"]] = row
+    except (ValueError, KeyError, TypeError, RecursionError, ReviewError) as exc:
+        raise ReviewError(f"{REVIEW_EXCEPTIONS.name}: invalid record") from exc
+    return {**found[head], "cross_family": False} if head in found else None
+
+
+def exception_allows(exception: dict | None, kind: str, authors, risks) -> bool:
+    """Исключение действует только для названного ревьюера, тех же авторов и не шире тех же рисков."""
+    return (exception is not None and exception["reviewer"] == kind
+            and sorted(authors) == exception["author_families"] and set(risks) <= set(exception["risks"]))
+
+
 def review_context(repo: Path, head: str, *, author_families=(), author_jobs=(), review_risks=(),
                    opus_unavailable=False, exact_authors: list | None = None) -> dict:
     declared = _names(author_families, VENDOR_FAMILIES, "--author-family")
@@ -1453,10 +1518,23 @@ def review_context(repo: Path, head: str, *, author_families=(), author_jobs=(),
             "opus_unavailable": opus_unavailable}
 
 
+def with_owner_exception(context: dict, head: str, kind: str) -> dict:
+    """Контекст ревью; решение владельца попадает в него, только когда без него этот ревьюер
+    получил бы отказ. Обычное межсемейное ревью того же коммита от записи не зависит."""
+    if reviewer_policy(kind, REVIEWER_FAMILY.get(kind), context) is None:
+        return context
+    exception = owner_exception(head)
+    if not exception_allows(exception, kind, context["author_families"], context["risks"]):
+        return context
+    return {**context, "owner_exception": exception}
+
+
 def reviewer_policy(kind: str, family: str, context: dict) -> str | None:
     authors = context["author_families"]
     if family != REVIEWER_FAMILY.get(kind):
         return "reviewer: native family does not match the selected route"
+    if exception_allows(context.get("owner_exception"), kind, authors, context["risks"]):
+        return None  # решение владельца на этот SHA; квитанция хранит его с cross_family: false
     if family in authors:
         return f"reviewer is of the same vendor family as an author ({family}; ADR 0003)"
     if context["risks"]:
@@ -1945,6 +2023,7 @@ def _review_context_problem(receipt: dict, repo: Path, kind: str, family: str | 
         rechecked = review_context(repo, receipt["sha"], author_jobs=context["author_jobs"],
                                    author_families=context["declared_families"],
                                    review_risks=context["declared_risks"], opus_unavailable=context["opus_unavailable"])
+        rechecked = with_owner_exception(rechecked, receipt["sha"], kind)
     except (ReviewError, KeyError) as exc:
         return f"review_context: cannot verify authors and risk ({exc})"
     if rechecked != context:
@@ -2974,7 +3053,8 @@ def run_review(repo: Path, brief: Path, *, runner, state_dir: Path, sessions_dir
         _m1_fail(str(exc))
     exact_authors = []
     try:
-        context = review_context(repo, head, **authorship, exact_authors=exact_authors)
+        context = with_owner_exception(review_context(repo, head, **authorship, exact_authors=exact_authors),
+                                       head, reviewer)
     except ReviewError as exc:
         return None, [str(exc)]
     if problem := reviewer_policy(reviewer, REVIEWER_FAMILY[reviewer], context):
@@ -3260,6 +3340,8 @@ def main(argv: list[str] | None = None) -> int:
         for reason in reasons:
             print(f"- {reason}")
         return 1
+    if (receipt.get("review_context") or {}).get("owner_exception"):
+        print("hw-review: исключение владельца для этого SHA — ревью НЕ межсемейное", file=sys.stderr)
     print(json.dumps(receipt, ensure_ascii=False, indent=1, sort_keys=True))
     return 0
 

@@ -4954,12 +4954,28 @@ def review_author_vendors() -> frozenset[str]:
     return hw_run.model_registry().vendor_families() - {"auto"}
 
 
+def _owner_exception(agent: str, head: str, author_vendors: list[str], risks: list[str]) -> bool:
+    folder = str(Path(__file__).resolve().parents[1])
+    if folder not in sys.path:
+        sys.path.append(folder)  # append, не insert: тёзки из tools/ не перекрывают модули hw-run
+    import hw_review
+
+    try:
+        return hw_review.exception_allows(hw_review.owner_exception(head), agent, author_vendors, risks)
+    except hw_review.ReviewError as exc:
+        raise ScoresError(str(exc)) from exc
+
+
 def check_exact_reviewer(plan: dict, author_vendors: list[str], risks: list[str],
-                         opus_unavailable: bool) -> None:
-    """Admission for the named hw-review routes, not a picker or substitution policy."""
+                         opus_unavailable: bool, head: str | None = None) -> None:
+    """Admission for the named hw-review routes, not a picker or substitution policy.
+    head — точный коммит папки ревью: только для него действует записанное решение владельца
+    (hw_review.owner_exception). Оно снимает правило семейства и риска, не проверку маршрута и роли."""
     agent, cli, model = plan["agent"], plan["cli"], plan["resolved_model_id"]
     families, vendors = _families_of(model), _vendors_of(model)
-    if vendors & set(author_vendors):
+    same_family = bool(vendors & set(author_vendors))
+    excepted = same_family and head is not None and _owner_exception(agent, head, author_vendors, risks)
+    if same_family and not excepted:
         raise ScoresError("exact reviewer has the same vendor family as an author (ADR 0003)")
     valid = {
         SOL_PI_ROUTE: cli == "pi" and vendors == {GPT_VENDOR} and CODEX_FAMILY in families,
@@ -4969,7 +4985,7 @@ def check_exact_reviewer(plan: dict, author_vendors: list[str], risks: list[str]
     }
     if not valid.get(agent):
         raise ScoresError("exact reviewer does not resolve to its admitted native route")
-    if risks:
+    if risks and not excepted:
         if GPT_VENDOR not in author_vendors and agent != SOL_PI_ROUTE:
             raise ScoresError("high-risk non-GPT change requires the Codex review class (ADR 0003)")
         if GPT_VENDOR in author_vendors:

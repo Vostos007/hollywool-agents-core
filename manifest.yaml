@@ -394,7 +394,7 @@ orchestration:
     kind: own
     source: hollywool-agents
     version: "6"
-    sha256: "05477e2a8c0220732e119c92b4792eb1212a78aa6c8b3f86810beba835554abc"
+    sha256: "1e5a458d4622cbad4caaec935806e599a905d5119737fc1e8dca2d81c301bda0"
 
   - name: hw-review-runtime
     path: tools/hw_review_runtime.py
@@ -415,7 +415,7 @@ orchestration:
     kind: own
     source: hollywool-agents
     version: "1"
-    sha256: "df76f163d882cf79ea9a9c8359ee8cbb59def5905a49a7d446f05631e096817c"
+    sha256: "d05ad01a3f0b095cd822985c8c5706c399c5ecb8528f2ddec6cc0197d820cea8"
 
   - name: hw-m1-launcher
     path: bin/hw-m1
@@ -436,14 +436,14 @@ orchestration:
     kind: own
     source: hollywool-agents
     version: "5"
-    sha256: "39b4ac25611895debe173fb64c0e840faec62c8a1826ab567d0584a178f73341"
+    sha256: "8cbcf8fbeb3e22deaeb4fdffc006cdf075f3b1e577c357be157047d547e554fc"
 
   - name: hw-run-scores
     path: tools/hw-run/hw_scores.py
     kind: own
     source: hollywool-agents
     version: "2"
-    sha256: "43a74a97224bbf7e2abce7fe1000c02bc8bf81811d569c440b752a603687db5a"
+    sha256: "9d3545e523408553d80f9aaf7441aee93464f7c9870f1707952e4f68a82f2db1"
 
   - name: hw-run-work-stats
     path: tools/hw-run/hw_work_stats.py

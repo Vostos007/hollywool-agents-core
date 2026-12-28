@@ -6359,7 +6359,8 @@ def _run_task_once(
                             effort_reason=effort_reason, proposed=effort_proposed, adopt=adopt,
                             confirmed_only=_risk_review(review_check) or bool(risks), work_kind=work_kind)
         if admission is not None:
-            hw_scores.check_exact_reviewer(plan, admission["author_families"], admission["risks"], opus_unavailable)
+            hw_scores.check_exact_reviewer(plan, admission["author_families"], admission["risks"], opus_unavailable,
+                                           head=_head_info(Path(workdir or "."))[0])
             if not plan_only and hw_scores._reviewer_quota_refusal(plan):
                 raise HwRunError("exact reviewer unavailable: quota blocked; no substitution")
         if advisor_source_vendor is not None:

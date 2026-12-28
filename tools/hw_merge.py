@@ -523,6 +523,8 @@ def _carried_review(repo: Path, head: str, receipts: list[dict]) -> Part | None:
         reviewed = receipt["sha"]
         if reviewed == head or receipt.get("verdict") != "accept":
             continue
+        if (receipt.get("review_context") or {}).get("owner_exception"):
+            continue  # решение владельца — на один точный SHA, на слияние с main не переносится (ADR 0003)
         if not _mechanical_main_merges(repo, reviewed, head):
             continue
         return Part(True, [], basis={"kind": "main-merges", "sha": reviewed},

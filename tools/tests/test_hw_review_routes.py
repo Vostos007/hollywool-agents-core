@@ -1,5 +1,6 @@
 """Offline receipt issuance and merge readback at the hw-run CLI seam."""
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -8,8 +9,114 @@ from test_hw_review import World
 import hw_review
 
 
+def exception(sha: str, **change) -> dict:
+    return {"sha": sha, "subject": "пример", "reviewer": "sol-pi", "author_families": ["claude", "gpt"],
+            "risks": ["large", "security"], "decided_at": "2026-12-27", "decision": "слова владельца", **change}
+
+
+def canonical(data) -> str:
+    return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+
+
+def write_exceptions(tmp_path, monkeypatch, *rows) -> Path:
+    path = tmp_path / "tool" / "config" / "review-exceptions.json"  # папка без git — как релиз
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(canonical({"schema": 1, "exceptions": list(rows)}))
+    monkeypatch.setattr(hw_review, "REVIEW_EXCEPTIONS", path)
+    return path
+
+
+SHA = "a" * 40
+SOL = {"agent": "sol-pi", "cli": "pi", "resolved_model_id": "gpt-6.2-sol"}
+
+
+@pytest.mark.parametrize("sha,kind,authors,risks,allowed", [
+    (SHA, "sol-pi", ["claude", "gpt"], ["security", "large"], True),
+    (SHA, "sol-pi", ["claude", "gpt"], ["security"], True),
+    ("b" * 40, "sol-pi", ["claude", "gpt"], ["security"], False),            # другой коммит
+    (SHA, "codex", ["claude", "gpt"], ["security"], False),                  # другой ревьюер
+    (SHA, "sol-pi", ["gpt"], ["security"], False),                           # другие авторы
+    (SHA, "sol-pi", ["claude", "glm", "gpt"], ["security"], False),
+    (SHA, "sol-pi", ["claude", "gpt"], ["security", "money"], False),        # риск шире решения
+])
+def test_owner_exception_is_exact(tmp_path, monkeypatch, sha, kind, authors, risks, allowed):
+    import hw_scores
+
+    write_exceptions(tmp_path, monkeypatch, exception(SHA))
+    context = {"author_families": authors, "risks": sorted(risks), "opus_unavailable": False}
+    context = hw_review.with_owner_exception(context, sha, kind)
+    assert ("owner_exception" in context) is allowed
+    assert (hw_review.reviewer_policy(kind, "gpt", context) is None) is allowed
+    if kind == "sol-pi":
+        if allowed:
+            hw_scores.check_exact_reviewer(SOL, authors, risks, False, head=sha)
+        else:
+            with pytest.raises(hw_scores.ScoresError, match="same vendor family"):
+                hw_scores.check_exact_reviewer(SOL, authors, risks, False, head=sha)
+    with pytest.raises(hw_scores.ScoresError, match="same vendor family"):
+        hw_scores.check_exact_reviewer(SOL, authors, risks, False)  # коммит неизвестен — исключения нет
+
+
+@pytest.mark.parametrize("text", [
+    "{", "[]", '{"schema": 2, "exceptions": []}', '{"schema": 1}',
+    canonical({"schema": True, "exceptions": [exception(SHA)]}),
+    canonical({"schema": 1, "exceptions": [exception("b" * 40)]}).replace(
+        '"subject"', f'"sha": "{SHA}", "subject"'),  # повтор поля: json взял бы последнее
+    canonical({"schema": 1, "exceptions": []}).replace("{", '{"exceptions": [],', 1),
+    canonical({"schema": 1, "exceptions": [exception(SHA)], "x": float("nan")}),
+    canonical({"schema": 1, "exceptions": [exception(SHA)], "x": 1}),
+    json.dumps({"schema": 1, "exceptions": [exception(SHA, decision="\ud800")]}, indent=2) + "\n",
+    json.dumps({"schema": 1, "exceptions": [exception(SHA)]}),  # не каноническая запись
+    canonical({"schema": 1, "exceptions": [exception(SHA), exception(SHA)]}),
+    canonical({"schema": 1, "exceptions": [exception(SHA), exception("b" * 40), exception("b" * 40)]}),
+    *(canonical({"schema": 1, "exceptions": [{**exception(SHA), **change}]}) for change in (
+        {"sha": "aaaa"}, {"reviewer": "codex"}, {"author_families": []}, {"author_families": ["claude"]}, {"author_families": ["gpt", "claude"]},
+        {"risks": ["other"]}, {"decision": " "}, {"extra": 1}))])
+def test_invalid_exceptions_file_refuses(tmp_path, monkeypatch, text):
+    write_exceptions(tmp_path, monkeypatch).write_text(text)
+    with pytest.raises(hw_review.ReviewError, match="invalid record"):
+        hw_review.owner_exception(SHA)
+
+
+def test_only_a_merged_record_counts_in_a_git_checkout(tmp_path, monkeypatch):
+    path = write_exceptions(tmp_path, monkeypatch, exception(SHA))
+    root = path.parents[1]
+
+    def git(*args):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=root, check=True,
+                       capture_output=True)
+
+    git("init", "-q")
+    assert hw_review.owner_exception(SHA) is None  # ссылки origin/main нет
+    git("commit", "-q", "--allow-empty", "-m", "main")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    git("add", ".")
+    git("commit", "-q", "-m", "запись в ветке")
+    assert hw_review.owner_exception(SHA) is None  # запись есть только в ветке
+    git("tag", "origin/main")
+    git("branch", "origin/main")
+    assert hw_review.owner_exception(SHA) is None  # тёзки ссылки не подменяют её
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    assert hw_review.owner_exception(SHA)["reviewer"] == "sol-pi"
+    path.unlink()
+    assert hw_review.owner_exception(SHA)["reviewer"] == "sol-pi"  # решает слитое, а не диск
+
+
+def test_cross_family_review_does_not_depend_on_the_record(tmp_path, monkeypatch):
+    write_exceptions(tmp_path, monkeypatch, exception(SHA)).write_text("{")
+    context = {"author_families": ["claude", "gpt"], "risks": ["security"], "opus_unavailable": True}
+    assert hw_review.reviewer_policy("gemini-4-neon", "gemini", context) is None
+    assert hw_review.with_owner_exception(context, SHA, "gemini-4-neon") is context
+
+
+def test_no_exceptions_file_means_no_exceptions(tmp_path, monkeypatch):
+    write_exceptions(tmp_path, monkeypatch).unlink()
+    assert hw_review.owner_exception(SHA) is None
+
+
 @pytest.mark.parametrize("route,agent,cli,model,authors", [
     ("sol-pi", "sol-pi", "pi", "gpt-6.2-sol", ["glm"]),
+    ("sol-pi", "sol-pi", "pi", "gpt-6.2-sol", ["claude", "gpt"]),  # только по записи владельца на SHA
     ("agy", "agy", "agy", "gemini-4-neon-low", ["glm"]),
     ("gemini-4-neon", "gemini-4-neon", "agy", "gemini-4-neon-high", ["gpt", "claude"]),
     ("glm-5.4", "glm-oc", "opencode2", "zai-coding-plan/glm-5.4", ["gpt"]),
@@ -18,6 +125,8 @@ import hw_review
                                    "flag-as-uid", "different-result"])
 def test_confined_review_needs_actual_native_witnesses(tmp_path, monkeypatch, route, agent, cli, model, authors, fault):
     world = World(tmp_path, monkeypatch)
+    excepted = route == "sol-pi" and "gpt" in authors
+    exceptions = write_exceptions(tmp_path, monkeypatch, *([exception(world.head)] if excepted else []))
     jobs = tmp_path / "jobs"
     monkeypatch.setenv("HW_RUN_JOBS", str(jobs))
     job = jobs / "job-review"
@@ -105,6 +214,13 @@ def test_confined_review_needs_actual_native_witnesses(tmp_path, monkeypatch, ro
     else:
         assert not attribution.exists()
     assert hw_review.receipt_evidence_problem(receipt, state_dir=world.state, repo=world.repo) is None
+    assert ("owner_exception" in receipt["review_context"]) is excepted
+    if excepted:
+        assert receipt["review_context"]["owner_exception"]["cross_family"] is False
+        kept = exceptions.read_text()
+        exceptions.write_text(canonical({"schema": 1, "exceptions": []}))  # решение отозвано
+        assert hw_review.receipt_evidence_problem(receipt, state_dir=world.state, repo=world.repo)
+        exceptions.write_text(kept)
     path = hw_review.receipt_path(world.state, world.repo, world.head)
     evidence = next(path.parent.glob("*.hw-run.json"))
     evidence.write_bytes(evidence.read_bytes() + b" ")
