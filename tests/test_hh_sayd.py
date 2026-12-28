@@ -165,6 +165,48 @@ def test_mask_case_text_masks_labeled_contact_through_end_of_line(line):
     assert "Москва" not in masked and "Иванов" not in masked
 
 
+@pytest.mark.parametrize("line", [
+    "• Телефон: рамка 358×520 px (примерно 2 : 3). Загружай 716×1040 px.",
+    "Телефон: 1080x1350",
+    "Телефон: 716×1040 или 1080×1350 px",
+    "Телефон: рамка 358×520px, в 2 раза больше",
+    "Телефон: картинка 8×8 px",
+    "Телефон: размер: 358×520 px",
+    "Телефон: 358×520 / 716×1040 px!",
+    "Телефон: рамка 358  ×  520 px",
+])
+def test_mask_case_text_keeps_picture_sizes_for_phones(line):
+    # 27.12: the banner answer lost its phone sizes as «Телефон: [контакт скрыт]».
+    assert sayd.mask_case_text(line) == line
+
+
+@pytest.mark.parametrize("line, secret", [
+    ("Телефон: 89991234567, фото 600x600", "89991234567"),
+    ("Телефон: 999 123 45 67, баннер 600x600", "123"),
+    ("Телефон: Мария Иванова, фото 600x600", "Мария"),
+    ("Телефон: 600x600 доб. 4512", "4512"),
+    ("Телефон: 8999x1234 567", "567"),
+    ("Телефон: 8999x1234567", "4567"),
+    ("Телефон: Иван600x600", "Иван"),
+    ("Телефон: 600x600Иван", "Иван"),
+    ("Телефон: 600x600 @ivan_k", "ivan"),
+    ("Телефон: рамка 358×520 px, @800x600px", "800"),
+    ("Клиент: 600x600 Мария", "Мария"),
+    ("Адрес: дом 12x14", "12x14"),
+    ("Телефон: 600x600 / t.me/ivan_k", "ivan"),
+    ("Телефон: 600x600: +7 (999) 123", "999"),
+])
+def test_mask_case_text_still_hides_contacts_next_to_sizes(line, secret):
+    assert secret not in sayd.mask_case_text(line)
+
+
+def test_mask_case_text_stays_fast_on_a_long_line_with_sizes():
+    started = time.monotonic()
+    assert "Иван" not in sayd.mask_case_text("Телефон:" + " " * 3970 + "600x600 Иван")
+    assert "Иван" not in sayd.mask_case_text("Телефон: " + "10x10 до на " * 330 + "Иван")
+    assert time.monotonic() - started < 1
+
+
 def test_slot_picks_among_the_trusted_targets_only(tmp_path):
     st, poster, style_fn = make(tmp_path, targets=(["C1", "1.0"], ["C2", "5.0"]))
     assert sayd.handle_request(st, poster, "O", style_fn, {"turn_id": "T1", "text": "x", "slot": 2}) == {"ok": True}

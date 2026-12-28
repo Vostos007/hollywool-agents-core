@@ -128,7 +128,33 @@ _CASE_LINK_RE = re.compile(
 _CASE_CONTACT_LABEL = (
     r"(?:фио|клиент|имя(?:\s+клиента)?|адрес(?:\s+доставки)?|name|client|address|телефон|почта)"
 )
-_CASE_CONTACT_RE = re.compile(rf"(?iu)({_CASE_CONTACT_LABEL})\s*[:=]\s*[^\r\n]*")
+_CASE_CONTACT_RE = re.compile(rf"(?iu)({_CASE_CONTACT_LABEL})\s*[:=]\s*([^\r\n]*)")
+# «Телефон: рамка 358×520 px»: a picture size for phones, not a phone number.
+# Only these words may stand around the sizes; anything else is masked whole.
+_PICTURE_SIZE_RE = re.compile(r"(?i)(?<![^\W_])[0-9]{1,4} {0,3}[×xх] {0,3}[0-9]{1,4}(?![0-9×xх])")
+_PICTURE_RATIO_RE = re.compile(r"(?<![^\W_])[0-9]{1,2}(?:[.,][0-9])? ?: ?[0-9]{1,2}(?![^\W_])")
+_PICTURE_TIMES_RE = re.compile(r"(?i)(?<![^\W_])в [23] раза(?![^\W_])")
+_PICTURE_WORDS = frozenset(
+    "px пикс пиксель пикселя пикселей рамка размер кадр картинка картинки картинку баннер фото загружай "
+    "загружайте примерно около лучше больше тогда она будет чёткой или и до на с для".split()
+)
+
+
+def _only_picture_sizes(value: str) -> bool:
+    rest, sizes = _PICTURE_SIZE_RE.subn(" ", value)
+    if not sizes or "@" in value:  # a nickname may look like a size
+        return False
+    rest = _PICTURE_TIMES_RE.sub(" ", _PICTURE_RATIO_RE.sub(" ", rest))
+    # Signs name nobody; every word and number left must be a known one.
+    return all(word in _PICTURE_WORDS for word in re.findall(r"\w+", rest.casefold()))
+
+
+def _mask_case_contact(match: re.Match) -> str:
+    if match.group(1).casefold() == "телефон" and _only_picture_sizes(match.group(2)):
+        return match.group(0)
+    return f"{match.group(1)}: [контакт скрыт]"
+
+
 _OWNER_MENTION_TAIL = r"(?:\|[^>\r\n]+)?>"
 CASE_LIMIT = 1500
 SITE_DIGEST_ACK = "Записал, передал в работу."
@@ -212,7 +238,7 @@ def mask_case_text(text: str) -> str:
     """Mask contacts and disable Slack links, user and broadcast mentions in untrusted case text."""
     try:
         text = _SLACK_MARKUP_RE.sub("[метка скрыта]", context._sanitize(text))
-        text = _CASE_CONTACT_RE.sub(r"\1: [контакт скрыт]", text)
+        text = _CASE_CONTACT_RE.sub(_mask_case_contact, text)
         text = mask_emails(mask_credentials(text))
         text = route.scrub(_CASE_LINK_RE.sub("[ссылка скрыта]", text))
         for _ in range(3):
