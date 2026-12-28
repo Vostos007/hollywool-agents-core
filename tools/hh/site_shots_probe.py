@@ -19,6 +19,9 @@ elements with their transfer sizes, errors counts uncaught page errors
 the navigation (0 when it never answered).
 
 Guarantees:
+- a page is opened once before its screens: right after a cache reset the
+  site builds the page's shared styles on the first visit, and visits that
+  come together may get a page without them;
 - the screens of one page are captured in parallel (async playwright);
   every screen gets a fresh empty context — no cookies, no clicks;
 - the route layer lets through only GET/HEAD to the page's own host
@@ -56,6 +59,7 @@ SHOT_MAX_BYTES = 4 * 1024 * 1024
 SHOT_HEIGHT_MAX = 8000  # css px: the full-page shot is clipped to this height
 JPEG_QUALITY = 70
 NAV_TIMEOUT_MS = 25000
+WARM_UP_TIMEOUT_MS = 10000
 
 VIEWS = ("desktop", "tablet", "phone")
 VIEW_SETTINGS = {
@@ -299,6 +303,19 @@ async def _shoot_view(browser, guard, base_url: str, path: str,
         await context.close()
 
 
+async def _warm_up(browser, guard, url: str) -> None:
+    """One visit whose result nobody reads: it lets the site build what the screens will share."""
+    with contextlib.suppress(Exception):  # Whatever is wrong here is described by the shots themselves.
+        context = await browser.new_context(service_workers="block")
+        try:
+            await context.route("**/*", guard)
+            await context.route_web_socket("**/*", lambda socket: socket.close())
+            page = await context.new_page()
+            await page.goto(url, wait_until="domcontentloaded", timeout=WARM_UP_TIMEOUT_MS)
+        finally:
+            await context.close()
+
+
 async def run(base_url: str, out_dir: Path, host_map: tuple[str, str] | None,
               paths: list[str], timeout: int) -> dict:
     """The full probe flow; playwright is imported here, not at module load."""
@@ -325,6 +342,7 @@ async def run(base_url: str, out_dir: Path, host_map: tuple[str, str] | None,
         browser = await pw.chromium.launch(headless=True, args=launch_args, chromium_sandbox=True)
         try:
             for index, path in enumerate(paths):
+                await _warm_up(browser, guard, base_url + path)
                 views = await asyncio.gather(*(
                     _shoot_view(browser, guard, base_url, path, view,
                                 out_dir, f"p{index}-{view}", settle_ms)
