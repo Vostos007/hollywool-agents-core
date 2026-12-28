@@ -329,3 +329,71 @@ def test_bg_log_uses_slot_dir_at_grant_time(hw, monkeypatch, tmp_path):
         time.sleep(0.02)
     assert (first / "waits.jsonl").exists()
     assert not (other / "waits.jsonl").exists()
+
+
+# --- #1144: ожидание, прерванное сигналом до выдачи слота ------------------------
+
+
+def test_sigterm_during_wait_leaves_one_line_and_signal_death(hw, tmp_path):
+    """Внешний `timeout` (SIGTERM) во время ожидания слота: в stderr одна строка —
+    слот не выдан, команда не запускалась, сколько ждали, последняя причина;
+    процесс завершается самим сигналом (rc -15), как без обработчика, — коды
+    выхода и порядок завершения не меняются. Строка «жду слот» идёт отдельным
+    стоком, поэтому stderr содержит только строку прерывания."""
+    import re
+    import select
+    import signal
+    import subprocess
+    import sys
+
+    sink = tmp_path / "announce-sink"
+    code = (
+        "import fcntl, importlib.util, os, sys\n"
+        f"spec = importlib.util.spec_from_file_location('h', {str(MODULE)!r})\n"
+        "m = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(m)\n"
+        "m.resources = lambda kind=None: {\n"
+        "    'available_mb': 30000, 'load1': 1.0, 'cores': 8, 'mem_ok': True,\n"
+        "    'load_ok': True, 'cpu_ok': True, 'io_ok': True, 'cpu_psi': 0.0, 'io_psi': 0.0}\n"
+        "os.makedirs(str(m.SLOT_DIR), exist_ok=True)\n"
+        "hold = os.open(str(m._slot_path('tests', 0)), os.O_RDWR | os.O_CREAT, 0o600)\n"
+        "fcntl.flock(hold, fcntl.LOCK_EX)\n"
+        "print('READY', flush=True)\n"
+        "sink = open(sys.argv[1], 'w', encoding='utf-8')\n"
+        "m.acquire('tests', ['команда'], announce=sink)\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code, str(sink)],
+        env=dict(os.environ, HW_PERMIT_SLOTS_TESTS="1"),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        ready, _r, _e = select.select([proc.stdout], [], [], 30)
+        assert ready, "потомок не дошёл до ожидания слота"
+        assert proc.stdout.readline().strip() == "READY"
+        # строка ожидания с причиной доказывает: причина круга уже посчитана
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if sink.exists() and "слоты заняты" in sink.read_text(encoding="utf-8"):
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail("потомок не начал ждать слот")
+        time.sleep(1.2)  # ждали не меньше секунды
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=30)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    assert proc.returncode == -signal.SIGTERM, f"rc={proc.returncode}"
+    lines = [x for x in proc.stderr.read().splitlines() if x]
+    assert len(lines) == 1, lines
+    line = lines[0]
+    assert line.startswith("error: вид tests: ждали ")
+    assert "(пришёл сигнал SIGTERM)" in line
+    assert "слот не выдан" in line and "команда не запускалась" in line
+    assert re.search(r"ждали [1-9]\d* с", line), line
+    assert "последняя причина: слоты заняты" in line
+    announced = sink.read_text(encoding="utf-8")
+    assert "жду слот tests" in announced  # ожидание было видно и до сигнала

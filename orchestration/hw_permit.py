@@ -415,17 +415,27 @@ def _parent_head_mb() -> int | None:
 
 
 def _blocked_memory_detail(group: MemoryGroup) -> str:
-    """Diagnostic only. Never count potentially reclaimable cache as free here."""
+    """Diagnostic only. Never count potentially reclaimable cache as free here.
+
+    #1144: чем занята память группы — anon, inactive_file, active_file и оба slab,
+    каждое в МиБ. Нет поля или оно негодно — этого поля в строке нет, остальные
+    печатаются; anon и inactive_file, больше самой группы, недостоверны и не печатаются."""
     name = "orca-worker.service" if group.path == (
         CGROUP_ROOT / "system.slice" / "orca-worker.service"
     ) else "caller/ancestor"
     try:
-        stats = dict(line.split() for line in _read_small(group.path / "memory.stat").splitlines())
-        anon, inactive = (int(stats[key]) for key in ("anon", "inactive_file"))
-        if min(anon, inactive) >= 0 and anon + inactive <= group.current:
-            return f"{name}, anon={anon // 2**20} MiB, inactive_file={inactive // 2**20} MiB"
-    except (OSError, UnicodeError, KeyError, ValueError):
-        pass
+        rows = [line.split() for line in _read_small(group.path / "memory.stat").splitlines()]
+    except (OSError, UnicodeError, ValueError):
+        return name
+    stats = dict(row for row in rows if len(row) == 2)  # строка без значения не прячет остальные
+    sizes = {key: int(stats[key]) for key in
+             ("anon", "inactive_file", "active_file", "slab_reclaimable", "slab_unreclaimable")
+             if re.fullmatch(r"[0-9]{1,20}", stats.get(key, ""))}
+    if sizes.get("anon", 0) + sizes.get("inactive_file", 0) > group.current:
+        sizes = {key: size for key, size in sizes.items() if key not in ("anon", "inactive_file")}
+    parts = [f"{key}={size // 2**20} MiB" for key, size in sizes.items()]
+    if parts:
+        return f"{name}, " + ", ".join(parts)
     return name
 
 
@@ -2654,10 +2664,21 @@ def _consistent_room(kind: str, holders: list[dict], upper_mb: int | None = None
     return min(free0, free1) - slack, _reserve_outstanding(holders, currents)
 
 
+# Причины отказа допуска под замком вида — для строки ожидания (#1144).
+REFUSED_LOCK = "замок допуска занят"
+REFUSED_URGENT_BUSY = "срочный прогон уже идёт"
+REFUSED_URGENT_AHEAD = "впереди срочный прогон"
+REFUSED_REPO_LIMIT = "лимит репозитория"
+REFUSED_RESERVE = "резерв памяти"
+
+
 @contextmanager
 def _repo_admission(kind: str, index: int, need_mb: int = 0, free_mb: int | None = None,
-                    urgent: bool = False, waiter: Path | None = None):
+                    urgent: bool = False, waiter: Path | None = None,
+                    refused: list[str] | None = None):
     """Допуск по лимиту репозитория, атомарно с записью держателя.
+
+    refused — список вызывающего: при отказе сюда пишется его причина (#1144).
 
     Короткий замок вида сериализует «проверил чужих держателей» и «записал
     себя»: иначе два прогона одного репозитория на разных слотах прошли бы
@@ -2677,16 +2698,25 @@ def _repo_admission(kind: str, index: int, need_mb: int = 0, free_mb: int | None
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
+            if refused is not None:
+                refused.append(REFUSED_LOCK)
             yield False  # замок занят: не ждём под замком слота, вернёмся в цикл с проверкой срока
             return
         holders = _live_holders(kind, skip_index=index)
-        ok = not any(_urgent_of(h) for h in holders) if urgent else not _repo_blocked(repo, run, holders)
-        if ok and not urgent and waiter is not None and _ci_admissible(kind, waiter, urgent_only=True):
-            ok = False
-        if ok and need_mb > 0:
+        reason = None
+        if urgent:
+            reason = REFUSED_URGENT_BUSY if any(_urgent_of(h) for h in holders) else None
+        elif _repo_blocked(repo, run, holders):
+            reason = REFUSED_REPO_LIMIT
+        if reason is None and not urgent and waiter is not None and _ci_admissible(kind, waiter, urgent_only=True):
+            reason = REFUSED_URGENT_AHEAD
+        if reason is None and need_mb > 0:
             free_now, outstanding = _consistent_room(kind, holders, free_mb)
-            ok = free_now - outstanding >= need_mb
-        yield ok
+            if free_now - outstanding < need_mb:
+                reason = REFUSED_RESERVE
+        if reason is not None and refused is not None:
+            refused.append(reason)
+        yield reason is None
     finally:
         os.close(lock_fd)  # закрытие снимает flock
 
@@ -2921,7 +2951,7 @@ def _slot_holders(kind: str) -> list[str]:
         if holder:
             holders.append(
                 f"слот {slot_index}: pid {holder['pid']} "
-                f"{str(holder.get('cmd'))[:60]} "
+                f"{' '.join(str(holder.get('cmd')).split())[:60]} "
                 f"({holder.get('age_sec', '?')} с)"
             )
     return holders
@@ -2955,6 +2985,64 @@ def _slot_holders_brief(kind: str) -> list[str]:
     return brief
 
 
+def _wait_reasons(kind, res, take_slot, fd, load_ok, load_limit,
+                  cpu_ok, io_ok, deferred, refused, serialized) -> list[str]:
+    """Причины, по которым слот не выдан в этом круге ожидания (#1144).
+
+    Берутся из тех же решений, что выдают слот в acquire (значения и пороги — из
+    них же): вторая логика не пишется. Пустой список — все гейты круга пройдены.
+    «память» без чисел — блок не по хостовой памяти: подробности (cgroup/unknown)
+    уже несёт строка ожидания и сообщение таймаута через _memory_wait_note."""
+    why: list[str] = []
+    if take_slot and fd is None:
+        why.append("слоты заняты")
+    if not load_ok and kind not in ("lane", "review"):
+        why.append(f"нагрузка {res['load1']:g} выше порога {load_limit:g}")
+    if not res["mem_ok"]:
+        why.append(f"память {res['available_mb']:g} МБ ниже порога {MIN_AVAILABLE_MB} МБ"
+                   if res["available_mb"] < MIN_AVAILABLE_MB else "память")
+    if not cpu_ok:
+        why.append(f"cpu psi {res['cpu_psi']:g} > {_cpu_psi_limit(kind):g}"
+                   if res.get("cpu_psi") is not None else "cpu psi unknown")
+    if not io_ok and res.get("io_psi") is not None:
+        why.append(f"io psi {res['io_psi']:g} > {MAX_IO_PSI:g}")
+    if deferred:
+        why.append("очередь впереди")
+    if serialized:
+        why.append("сериализация")
+    if refused:
+        why.append(refused)
+    return why
+
+
+def _arm_wait_signal(handler) -> list[int]:
+    """Поставить обработчик на сигналы завершения со штатной реакцией (SIG_DFL).
+
+    Только в главном потоке и только там, где реакции ещё нет: чужой обработчик
+    вызывающего не подменяется. Не главный поток (панель в потоке) — пусто,
+    поведение прежнее. #1144: ожидание, прерванное сигналом, оставляет строку."""
+    armed = []
+    if threading.current_thread() is not threading.main_thread():
+        return armed
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        try:
+            if signal.getsignal(signum) == signal.SIG_DFL:
+                signal.signal(signum, handler)
+                armed.append(signum)
+        except (OSError, ValueError, RuntimeError):
+            continue
+    return armed
+
+
+def _disarm_wait_signal(signum, handler) -> None:
+    """Снять наш обработчик (только наш — чужой не трогаем) — реакция снова штатная."""
+    try:
+        if signal.getsignal(signum) is handler:
+            signal.signal(signum, signal.SIG_DFL)
+    except (OSError, ValueError, RuntimeError):
+        pass
+
+
 def acquire(kind: str, cmd: list[str], announce=None, sleep=None, take_slot=True,
             timeout_s: float | None = None, claim_token: str | None = None,
             refresh_s: float = 60.0, urgent: bool = False, plan: dict | None = None,
@@ -2974,6 +3062,13 @@ def acquire(kind: str, cmd: list[str], announce=None, sleep=None, take_slot=True
     ждавших секунд, держателями слотов и числом живых ждущих впереди.
     Умолчание None сохраняет прежнее поведение «ждать бесконечно» для всех
     существующих вызовов.
+
+    #1144: строка ожидания и отказ называют причину, по которой слот не выдан
+    именно сейчас (память, нагрузка и давление — со значением и порогом, очередь,
+    лимит репозитория, занятые слоты), — из тех же проверок, что выдают слот.
+    Ожидание, прерванное сигналом до выдачи слота, оставляет одну строку в stderr
+    (слот не выдан, команда не запускалась, сколько ждали, последняя причина)
+    и завершается самим сигналом: коды выхода и порядок завершения прежние.
 
     Повторный вход: если слот этого вида уже держит процесс-предок текущего
     (см. _slot_held_by_ancestor), сразу возвращает (None, index) чужого слота
@@ -3030,6 +3125,27 @@ def acquire(kind: str, cmd: list[str], announce=None, sleep=None, take_slot=True
     started = time.monotonic()
     deadline = None if timeout_s is None else started + timeout_s
     refreshed = 0.0 if claim_token else None
+    # #1144: ожидание, прерванное сигналом ДО выдачи слота (внешний `timeout` шлёт
+    # SIGTERM), оставляет одну строку в stderr вместо немой гибели; после строки
+    # реакция сигнала восстанавливается — коды выхода и порядок завершения прежние.
+    wait_state = {"done": False, "why": None}
+
+    def _say_interrupted(name):
+        if not wait_state["done"]:
+            why = wait_state["why"]
+            _say_best_effort(
+                f"error: вид {kind}: ждали {round(time.monotonic() - started)} с "
+                f"(пришёл сигнал {name}), слот не выдан, "
+                f"команда не запускалась"
+                + (f"; последняя причина: {'; '.join(why)}" if why else "")
+            )
+
+    def _wait_interrupted(signum, _frame):
+        _say_interrupted(signal.Signals(signum).name)
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+
+    armed = _arm_wait_signal(_wait_interrupted)
     try:
         announced = None
         while True:
@@ -3049,11 +3165,11 @@ def acquire(kind: str, cmd: list[str], announce=None, sleep=None, take_slot=True
                     kind == "tests" and host_psi is not None
                     and host_psi >= TESTS_MAX_HOST_MEM_PSI
                 )
-                load_ok = res["load_ok"] or (
-                    my_priority == "ci"
-                    and not pressure_high
-                    and res["load1"] <= CI_MAX_LOAD_PER_CORE * res["cores"]
-                )
+                ci_relief = my_priority == "ci" and not pressure_high
+                # порог строки ожидания — тот же, что решает допуск (#1144)
+                load_limit = (CI_MAX_LOAD_PER_CORE if ci_relief
+                              else MAX_LOAD_PER_CORE) * res["cores"]
+                load_ok = res["load_ok"] or (ci_relief and res["load1"] <= load_limit)
                 # PSI гейтит все виды (голод CPU службы тормозит и панели, и pytest);
                 # Existing CI priority may bypass measured pressure, not unknown
                 # capacity when the reviewed strict mode is enabled.
@@ -3098,12 +3214,14 @@ def acquire(kind: str, cmd: list[str], announce=None, sleep=None, take_slot=True
                     if ahead and 1 + free_slots(kind, except_index=index) <= ahead:
                         deferred = True
                 limited = False
+                refused: list[str] = []
                 if take_slot:
                     if fd is not None and ready and not deferred:
                         granted_here = False
                         with _repo_admission(kind, index, reserve_mb,
                                             res.get("available_mib", res.get("available_mb")),
-                                            urgent=urgent, waiter=waiter if claim_token is None else None) as allowed:
+                                            urgent=urgent, waiter=waiter if claim_token is None else None,
+                                            refused=refused) as allowed:
                             # Recheck under the admission lock, before publishing our holder.
                             # Two contenders can have selected different free slots.
                             if allowed and serialize_ci:
@@ -3116,6 +3234,8 @@ def acquire(kind: str, cmd: list[str], announce=None, sleep=None, take_slot=True
                                         f"резерв {claim_token} не дожил до занятия слота: "
                                         "истёк, снят или процесс резерва умер"
                                     )
+                                # слот выдан: сигнал дальше — прежняя немая реакция
+                                wait_state["done"] = True
                                 _write_json(
                                     _holder_path(kind, index),
                                     _record(cmd=" ".join(cmd), kind=kind, slot=index,
@@ -3138,13 +3258,13 @@ def acquire(kind: str, cmd: list[str], announce=None, sleep=None, take_slot=True
                         if reserve_mb:
                             reserve_note = _reserve_note(kind, index, reserve_mb,
                                                          res.get("available_mib", res.get("available_mb")))
-                        # слот свободен, но репозиторий уже держит другой прогон (или замок допуска
-                        # занят); если не хватило резерва памяти, виноват не лимит репозитория
-                        limited = not reserve_note and not serialized
+                        limited = REFUSED_REPO_LIMIT in refused
                     if fd is not None:  # ресурсов нет или уступаем CI — отпустим
                         fcntl.flock(fd, fcntl.LOCK_UN)
                         os.close(fd)
                 elif ready:
+                    # допуск получен: сигнал дальше — прежняя немая реакция
+                    wait_state["done"] = True
                     waiter.unlink(missing_ok=True)
                     return None, None
             except BaseException:
@@ -3154,6 +3274,11 @@ def acquire(kind: str, cmd: list[str], announce=None, sleep=None, take_slot=True
                     finally:
                         os.close(fd)
                 raise
+            # #1144: причины круга — из тех же решений, что решают выдачу; помечается
+            # строка ожидания, отказ по сроку и строка прерывания сигналом.
+            why = _wait_reasons(kind, res, take_slot, fd, load_ok, load_limit,
+                                cpu_ok, io_ok, deferred, refused[0] if refused else None, serialized)
+            wait_state["why"] = why or None
             if deadline is not None and time.monotonic() >= deadline:
                 if reaped_late:  # нагруженная машина съела срок на очистке: один круг сверх срока
                     reaped_late = False
@@ -3165,7 +3290,7 @@ def acquire(kind: str, cmd: list[str], announce=None, sleep=None, take_slot=True
                 _log_slot_wait_bg(kind, waited, False)  # наблюдение — в потоке, отказ не ждёт
                 raise PermitTimeout(
                     f"вид {kind}: ждали {waited} с (лимит {timeout_s} с), "
-                    f"допуск не получен; держат: "
+                    f"слот не выдан, команда не запускалась; держат: "
                     + ("; ".join(holders) if holders else "никто (ждём ресурсы)")
                     + f"; живых ждущих впереди: {ahead}"
                     + ("; не удалось подтвердить старшинство" if turn_unavailable else "")
@@ -3175,14 +3300,7 @@ def acquire(kind: str, cmd: list[str], announce=None, sleep=None, take_slot=True
                     + ("; сериализация: другой прогон tests держит слот" if serialized else "")
                     + _memory_wait_note(res)
                     + reserve_note
-                    + (
-                        "; io psi %g > %g" % (res["io_psi"], MAX_IO_PSI)
-                        if not io_ok and res.get("io_psi") is not None else ""
-                    )
-                    + (
-                        "; cpu psi unknown"
-                        if not cpu_ok and res.get("cpu_psi") is None else ""
-                    )
+                    + (f"; последняя причина: {'; '.join(why)}" if why else "")
                 )
             if announced is None or time.monotonic() - announced >= ANNOUNCE_SEC:
                 ahead = _ahead(kind, waiter, serialize_ci=pressure_high and aged) if take_slot else 0
@@ -3210,6 +3328,7 @@ def acquire(kind: str, cmd: list[str], announce=None, sleep=None, take_slot=True
                         f"жду слот {kind}, впереди {ahead}, "
                         f"нагрузка {res['load1']}, память {res['available_mb']} МБ"
                         f"{psi_note}{_memory_wait_note(res)}"
+                        + (f"; причина: {'; '.join(why)}" if why else "")
                         + (f"; держат: {'; '.join(holders_now)}" if holders_now else ""),
                         file=stream,
                         flush=True,
@@ -3221,6 +3340,8 @@ def acquire(kind: str, cmd: list[str], announce=None, sleep=None, take_slot=True
                 refreshed = time.monotonic()
             (sleep or time.sleep)(1.0)
     finally:
+        for signum in armed:
+            _disarm_wait_signal(signum, _wait_interrupted)
         waiter.unlink(missing_ok=True)
 
 
