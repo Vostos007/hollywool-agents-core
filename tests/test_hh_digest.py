@@ -81,7 +81,7 @@ def test_shipped_routes_turn_the_digest_on_with_paris_schedule():
     routes = tomllib.loads((Path(__file__).resolve().parents[1] / "tools/hh/routes.toml").read_text())
     cfg = digest.sink_settings(routes)
     assert cfg.on and cfg.times == ((10, 0), (13, 0), (16, 0), (19, 0))
-    assert cfg.weekdays == frozenset(range(5)) and cfg.urgent_outside_hours
+    assert cfg.weekdays == frozenset(range(7)) and cfg.urgent_outside_hours
     assert str(cfg.tz) == "Europe/Paris"
 
 

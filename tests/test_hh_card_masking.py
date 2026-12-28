@@ -1,8 +1,12 @@
 """Pin the two egress boundaries using synthetic card and contact text."""
+import html
+import re
+
 import pytest
 from test_hh_complaint import render
 from test_hh_slack_ops import FakeWeb
 
+from tools.hh import pii
 from tools.hh.slack_ops import Slack, guard_outgoing
 
 
@@ -121,3 +125,94 @@ def test_slack_masks_only_luhn_valid_card_spans(raw, expected):
 def test_snapshot_also_masks_non_card_digit_runs_across_whitespace(separator):
     raw = separator.join(("Код: 123", "45", "67"))
     assert render(raw) == "Жалоба: Код: [номер скрыт]\n\n".encode()
+
+
+@pytest.mark.parametrize("text", [
+    "Встреча 28.12.2026 в 19:00, 1 500 ₽", "2026-12-28 19:00:00", "28.12.2026 19:00 - 21:00",
+    "Цены 1 500 ₽ / 2 500 ₽ / 3 500 руб.", "Размеры 36 38 40 42 44 46", "Размеры 36/38/40/42/44/46", "Размеры 36 38 40 42 44 46.",
+    "В наличии размеры: 36 38 40 42 44 46",
+    "от 1 500 рублей", "1 500 руб.", "10 500/12 500/14 500 ₽",
+    "10 500 – 12 500 ₽", "28.12.2026 – 30.12.2026, 19:00-21:00", "28.12.2026 19:00:00",
+])
+def test_shop_text_keeps_dates_prices_and_sizes(text):
+    assert pii.mask_shop_text(text) == text
+
+
+@pytest.mark.parametrize("text", [
+    "4111 1111 1111 1111", "06 12 34 56 78", "06.12.34.56.78", "+49 151 23456789", "+7 916 123-45-67",
+    "8 (916) 123 45 67 ₽", "anna28.12.2026@example.org", "anna＠example.org", ("token" "=28.12.2026abcdef19:00"),
+    "90 91 92 93 94", "Телефон: 90 91 92 93 94", "1 500 рублей89161234567", "1 500 рублей_4111111111111111",
+    "4111/1111/1111/1111 рубашка", "4111/1111/1111/1111 ₽", "06.12.2026 78 90", "06.12.2026 (78) 90", "06.12.2026-7890", "19:00 06.12.2026 7",
+    "+49 (30)    12 14 16 18", "+49 (30) / - .. 12 14 16 18.", "+49 30 2020-12-34", "+49 30 2020-12-14", "+49 30 20.12.2026", "+7 916 12:34 567", "8 916 123 4567 ₽",
+])
+def test_shop_text_still_hides_contacts_and_secrets(text):
+    for around in ("{}", "28.12.2026 {}, 19:00", "1 500 ₽, {}"):
+        assert text not in pii.mask_shop_text(around.format(text))
+
+
+@pytest.mark.parametrize("text", [
+    "Телефон +7&nbsp;(916)&nbsp;123-45-67", "+7&amp;nbsp;916&amp;nbsp;123-45-67", "+7 9<b>16</b> 123-45-67",
+    '<a href="tel:+79161234567">Звоните</a>', "<td>+7 916</td><td>123-45-67</td>", "8 916 123&shy;45&#8203;67",
+    "anna&#64;example.org", "anna<b>@example.org</b>", '<a href="mailto:anna@example.org">Анна</a>',
+    "+7 916 <b>123</b> 45 67, почта anna<b>@example.org</b>", "anna<b>@example.org</b>, 4111 <i>1111</i> 1111 1111",
+    "anna@example.org, +7 9<b>16</b> 123-45-67", "+7 916 123-45-67, anna<b>@example.org</b>",
+    "4111&nbsp;1111<br>1111&nbsp;1111", "&#43;&#55; 916 123 45 67",
+])
+def test_contacts_in_html_are_hidden(text):
+    shown = html.unescape(html.unescape(pii.mask_shop_html("<p>Встреча 28.12.2026,</p>" + text)))
+    words = "".join(char for char in re.sub("<[^<>]*>", "", shown) if char.isalnum() or char == "@")
+    assert not any(part in words for part in ("916123", "9161234567", "anna@", "41111111"))
+    assert "79161234567" not in shown and "anna@" not in shown and "28.12.2026" in shown
+
+
+@pytest.mark.parametrize(("text", "words"), [
+    ("<p>Встреча&nbsp;28.12.2026 в&nbsp;19:00, 1&nbsp;500&nbsp;₽</p>", "Встреча 28.12.2026 в 19:00, 1 500 ₽"),
+    ("<table><tr><td>28.12.2026</td><td>19:00</td></tr></table>", "28.12.2026 19:00"),
+    ("<span>10:00</span><span>28.12.2026</span><span>19:00</span>", "10:00 28.12.2026 19:00"),
+    ('<a href="/hollyclub/">Клуб &laquo;Холли&raquo;</a>', "Клуб «Холли»"), ("Вя&shy;жем вместе", "Вяжем вместе"),
+    ("<li>Размеры 36 38 40 42 44 46</li>", "Размеры 36 38 40 42 44 46"), ("Пряжа 100 г < 200 м", "Пряжа 100 г < 200 м"), ("Скидка 10%, 100% хлопок", "Скидка 10%, 100% хлопок"),
+    ("28.12.2026 19:00<br>1 500,00 ₽", "28.12.2026 19:00 1 500,00 ₽"),
+    ("28.12.26 19.00-21.00 1500 р. 12+", "28.12.26 19.00-21.00 1500 р. 12+"),
+    ("28 декабря 2026 19:00<br>1 500 ₽", "28 декабря 2026 19:00 1 500 ₽"),
+    ("<p>Звонить +7 916 123-45-67</p><p>19:00–21:00</p>", "Звонить …45-67 19:00–21:00"),
+    ("Состав 50%25%25% +7 916 123-45-67", "Состав 50%25%25% …45-67"),
+    ("<p>+7 916 123 45 67</p><p>12 мест</p>", "…45-67 12 мест"),
+    ("от 850,00–1 200,00 ₽, 28.12.2026 50–100 ₽", "от 850,00–1 200,00 ₽, 28.12.2026 50–100 ₽"),
+    ("<p>Состав: 50%25%25%</p>", "Состав: 50%25%25%"), ("шерсть 50%50% акрил", "шерсть 50%50% акрил"),
+    ("<p>28.12.2026</p><p>19:00-21:00</p><p>1 500 ₽</p>", "28.12.2026 19:00-21:00 1 500 ₽"),
+    ("<td>28–30.12.2026</td><td>19:00 – 21:00</td><td>12 мест</td>", "28–30.12.2026 19:00 – 21:00 12 мест"),
+    ("28.12.2026 - 30.12.2026 100 г 200 м 1 500 ₽", "28.12.2026 - 30.12.2026 100 г 200 м 1 500 ₽"),
+    ("28.12.2026 19:00 1 500 ₽", "28.12.2026 19:00 1 500 ₽"),
+])
+def test_html_without_contacts_gives_its_words(text, words):
+    assert pii.mask_shop_html(text).strip() == words
+
+
+@pytest.mark.parametrize("text", [
+    "anna&copy@example.org", "anna@<br>example.org", "anna<br>@example<br>.org", "anna<b>@exa</b>mple.org",
+    "Ключ<b>sk-abcdefghijkl</b>, почта anna@example.org", "sk-abcd<b>efghijkl</b>, anna<b>@example.org</b>",
+    "+7 9<b><i><u><s><em>\n\n      </em></s></u></i></b>16 123 45 67",
+    'Клуб <a title="1 > 0" href="https://example.org/invite/abcDEF',  # the server cuts a long text anywhere
+    "<p>token=<br>abcdefghijkl</p>", "sk-abcd\u200befghijkl",
+    "anna@exam\u00adple.org", "anna\u200b@example.org", "<p>token=x<wbr>abcdefghijklmnop</p>", "<p>token=x<wbr>abcd<b>efgh</b>, anna<i>@example</i>.org</p>",
+    '<a title="Цена &gt; 100" href="https://example.org/invite/abcDEF">Клуб</a>',
+    '&lt;a title="1 &amp;gt; 0" href="https://example.org/invite/abcDEF"&gt;Клуб&lt;/a&gt;', "<!-- anna@example.org -->",
+    "<span>Ключ</span><code>sk-abcd<wbr>efghijkl</code>", "Ключ<br>sk-abcd<br>efghijkl", "Ключ\u200bsk-abcdefghijkl",
+    "anna%40example.org.jpg", "exa.abcd+<br>shop@mail.example", "exa<br>abcd@mail.example",
+    "<code>sk-abcd<wbr>\nefghijklmnopqrstuvwx</code>", "<p>sk-abcd </p>\r\n<p> efghijkl</p>", "token= <b>abcdefgh</b>",
+    "Bearer <b>abcd</b>efghijkl", "<p>Bearer </p><p>abcd<wbr>efghijkl</p>", "Bearer<br>abcd<b>efghijkl</b>", "Bearer:<br>\nabcdefgh", "Bearer: abcdefgh", "<p>Bearer : <b>abcd</b>efgh</p>", "bearer=abcdefgh",
+    "exa.abcd\n+shop@mail.example", "sk-abcd\r\n5678efghijkl", "50%25%25% exa%40mail.example", "exa%4<wbr>0mail.example", "sk%2<b>D</b>abcdefghijkl",
+    "8 916–123–4567 р.", "8 916/123/4567 р", "495 916-45-67 р.", "812 916-45-67 ₽", "800 916-45-67 руб", "8 916-123.45-67 ₽", "916 123.45-67 р", "495-916-4567 ₽", "812/9164/567 р.", "09.16.12.20 21.25", "Телефон 09.16.12 20.21.", "09.16.12–20.21", "(09) 16 – 12 — 20/21", "09.16.12<br>20.21", "Телефон.09.16.12 20.21, до 19:00", "28.12.2026 09.16.20.21 25",
+    '<a href="tel:0916122021">09.16.12 20.21</a>', "09.12.20 21.25 916 123 45 67", "8 916 – 123 456 – 7 ₽", "/invite?to=Anna%20%3Cexa%40mail.example%3E", "Authorization%3A Basic abcdefgh", "me@mail.example<br>+<b>exa</b>shop@mail.example", "Cookie%253A sid=1 abcdefgh", "bearer%3A abcdefgh", 'token=&lt;span class="code"&gt;abcdefghijkl&lt;/span&gt;',
+    'Bearer &amp;lt;a href="/x/exa"&amp;gt;abcdefgh&amp;lt;/a&amp;gt;', "Bearer%20 abcdefgh", "Authorization%EF%BC%9A Basic abcdefgh",
+    "Author%C2%ADization%3A Basic abcdefgh", "Cookie%E2%80%8B: sid=1 abcdefgh", "Ключ<b>Authorization%3A Basic abcdefgh</b>",
+    "Ключ\u200bCookie%3A sid=1 abcdefgh",
+    "%D0%A4%FFtoken%3D%22 abcd%40mail.example", "/x?a=%253Cexa%2540mail.example%253E", "89 161–234 567 руб.",
+    "19:00-21:00 916 123 45 67", "+7 916 123 45 67 мест", "28-30.12.2026 8 916 123 45 67 г", "https://shop.ru/?token=x%26abcdefgh", "?token=<b>x</b>y%2526abcdefgh", "token=x%20abcdefgh", "sk-xxxxxxxxxx%65abcdefgh", "Bearer xxxx&amp;#101;abcdefgh",
+    "abcdefghijkl%2F" + "x" * 45, "x" * 45 + "%2Babcdefghijkl", "Bearer abcdefgh%2Cefghijkl", "sk-xxxxxxxxxx&amp;#101;abcdefgh", "%D0%A4%D0%BE%D1%82%D0%BE anna&#37;40example.org", "tel:%2B7%20916%20123-45-67", "sk%2Dabcdefghijkl", "код<i>token=<b>abcd</b>efgh</i>",
+    '<script>window.link="https://example.org/invite/abcDEF";</script>', "<style>.abcd{}</style>Клуб",
+    "token=<b>abcdefghijkl</b>, +7 916 <b>123</b> 45 67", '<img alt="anna@example.org" title="sk-abcdefghijkl">',
+])
+def test_nothing_of_a_broken_up_secret_is_left(text):
+    shown = pii.mask_shop_html(text)
+    assert "@" not in shown and not any(part in shown for part in ("abcd", "efgh", "exa", "45 67", "916"))

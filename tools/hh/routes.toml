@@ -189,7 +189,7 @@ max_per_day = 5
 # не пишет владельцу. legacy mode = "owner_dm_digest" (личка владельца через
 # sayd) и mode = "none" (всё выключено) продолжают работать. urgency=now
 # уходит сразу после записи в очередь (тик слушателя, ~5 с), остальное сводкой
-# в times по tz в weekdays; пустая очередь = ничего. Ночные и выходные пункты
+# в times по tz в weekdays; пустая очередь = ничего. Ночные пункты
 # ждут ближайшей сводки. urgent_outside_hours = true: срочное и вне рабочих
 # часов сразу. Секция перечитывается при изменении файла; битая секция =
 # ничего не шлётся. Работает только после установки релиза с этим кодом.
@@ -197,7 +197,7 @@ max_per_day = 5
 mode = "coordinator_inbox"
 times = ["10:00", "13:00", "16:00", "19:00"]
 tz = "Europe/Paris"
-weekdays = ["mon", "tue", "wed", "thu", "fri"]
+weekdays = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 urgent_outside_hours = true
 
 # Зонд оформления заказа (операция `hh-ops site-checkout`, задача hh-probe).

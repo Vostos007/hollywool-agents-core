@@ -389,7 +389,7 @@ class Listener:
         profile, authority = admitted
         channel, ts = event["channel"], event["ts"]
         thread_ts = event.get("thread_ts") or ts
-        owned = channel in self._lead_channels and routing.lead_owns(self.store, self.routes, channel, thread_ts)
+        owned = channel in self._lead_channels and routing.lead_takes(self.store, self.routes, channel, thread_ts)
         if not owned and self.watcher is not None:
             # Review #68 (B1): a thread with a route row belongs to the router,
             # before the bot-thread gate - the route's own posts are in it.
@@ -401,7 +401,8 @@ class Listener:
         # in. Nothing is claimed before this gate, so the plain copy of a
         # mention cannot swallow the mention itself.
         reaches = owned or self._reaches_model(event, channel)
-        if (reaches and not owned and event.get("channel_type") != "im"
+        if (reaches and event.get("channel_type") != "im"
+                and not (owned and self._lead_asked(channel, thread_ts, ts))
                 and (event.get("thread_ts") or ts) != ts
                 and roles.addresses_someone_else(event.get("text"), self.bot_user)):
             # «@Светлана, посмотри» in a thread the bot serves is for her:
@@ -719,7 +720,7 @@ class Listener:
         """
         ts = event["ts"]
         if thread_ts != ts:
-            return self._awaits_in(channel, thread_ts) is True
+            return self._awaits_in(channel, thread_ts, ts) is True
         if event.get("channel_type") != "im":
             return False
         # A DM: the newest earlier thread WITH a bot message decides (a
@@ -727,13 +728,13 @@ class Listener:
         # in). Bounded; the walk not finding one inside the bound is doubt,
         # and doubt keeps the message for the model.
         for thread in self.store.latest_threads(channel, before_ts=ts, limit=DM_THREAD_LOOKBACK):
-            verdict = self._awaits_in(channel, thread)
+            verdict = self._awaits_in(channel, thread, ts)
             if verdict is not None:
                 return verdict
         return bool(self.store.latest_threads(channel, before_ts=ts, limit=DM_THREAD_LOOKBACK + 1)[
             DM_THREAD_LOOKBACK:])
 
-    def _awaits_in(self, channel: str, thread: str) -> bool | None:
+    def _awaits_in(self, channel: str, thread: str, ts: str) -> bool | None:
         """True/False for a thread with a bot message (or a pending proposal), None without one.
 
         The cardinal-action notice counts wherever it sits in the thread:
@@ -742,6 +743,8 @@ class Listener:
         """
         if self.store.pending_adjust_proposals(channel, thread):
             return True
+        if routing.lead_awaits_answer(self.store.lead_run(channel, thread)):  # its words need no "?"
+            return self._lead_asked(channel, thread, ts)
         texts = self._bot_texts(channel, thread)
         if not texts:
             return None
@@ -749,21 +752,36 @@ class Listener:
             return True
         return "?" in texts[-1]
 
+    def _lead_asked(self, channel: str, thread: str, ts: str) -> bool:
+        """The lead waits for an answer, and this message came after its question: catch-up brings older ones again."""
+        row = self.store.lead_run(channel, thread)
+        if not routing.lead_awaits_answer(row):
+            return False
+        try:
+            asked = [message.get("ts") for message in self._bot_messages(channel, thread)
+                     if routing.lead_wrote(row, message)]
+        except SlackError:
+            return True  # doubt means the model sees it
+        return not asked or float(asked[-1]) < float(ts)
+
     def _bot_texts(self, channel: str, thread_ts: str) -> list[str]:
+        return [text if isinstance(text := message.get("text"), str) else ""
+                for message in self._bot_messages(channel, thread_ts)]
+
+    def _bot_messages(self, channel: str, thread_ts: str) -> list[dict]:
         """The bot's own messages in the thread, oldest first (SlackError propagates)."""
-        texts: list[str] = []
+        found: list[dict] = []
         cursor = None
         seen: set[str] = set()
         for _ in range(20):
             messages, cursor = unpack_replies(self.poster.replies(channel, thread_ts, 200, cursor))
             for message in messages:
                 if isinstance(message, dict) and message.get("user") == self.bot_user:
-                    text = message.get("text")
-                    texts.append(text if isinstance(text, str) else "")
+                    found.append(message)
             if not cursor or cursor in seen:
                 break
             seen.add(cursor)
-        return texts
+        return found
 
     def _hold_window(self, event: dict) -> float:
         """The batch window of this message: DMs and @H_H mentions have their own.
@@ -1123,21 +1141,25 @@ def _make_lead(*, routes, store, poster, bot_user, gh, audit, now, dispatcher, h
     settings = routing.lead_settings(routes)
     if not settings["enabled"]:
         return None
-    from tools.hh import lead, site_client, site_review
+    from tools.hh import lead, site_client, site_review, site_shots
 
-    site = reviewer = None
+    site = reviewer = shots = None
     config = settings.get("site")
-    if (isinstance(config, dict) and set(config) == {"host", "key"}
-            and all(isinstance(value, str) and value for value in config.values())):
+    if (isinstance(config, dict) and {"host", "key"} <= config.keys() <= {"host", "key", "shots_host"}
+            and all(isinstance(config[key], str) and config[key] for key in ("host", "key"))):
         try:
             site = site_client.SiteClient(config["host"], config["key"], cancel=dispatcher._stop)
         except ValueError:
             logger.warning("Некорректная настройка [lead.site]; установка выключена")
         else:
             reviewer = site_review.Reviewer(cancel=dispatcher._stop)
+            if config.get("shots_host"):
+                name = lead.SITE_ORIGIN.partition("://")[2]  # The tunnel ends behind the server's TLS.
+                shots = lambda urls: site_shots.capture(  # noqa: E731 - one bound call
+                    f"http://{name}", urls, host_map=(name, config["shots_host"]))
     return lead.Lead(store=store, routes=routes, poster=poster, bot_user=bot_user, gh=gh, audit=audit,
                      now=now, model=lead.IsolatedModel(dispatcher, handoff), site=site.copy if site else None,
-                     hands=site, reviewer=reviewer, cancel=dispatcher._stop)
+                     hands=site, reviewer=reviewer, cancel=dispatcher._stop, shots=shots)
 
 
 def main() -> int:

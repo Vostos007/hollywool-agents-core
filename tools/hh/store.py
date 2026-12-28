@@ -1739,6 +1739,14 @@ class Store:
                 " ORDER BY state != 'working', updated_at, id", tuple(channels),
             )
 
+    def lead_waiting(self, channels, *, before):
+        """Questions asked before `before` and not answered yet."""
+        marks = ",".join("?" for _ in channels)
+        with self._lock:
+            return self._lead_rows(
+                f"channel IN ({marks}) AND state IN ('waiting_staff', 'waiting_svetlana')"
+                " AND external_action IS NULL AND updated_at < ? ORDER BY updated_at, id", (*channels, before))
+
     def _migrate_lead_runs(self):
         self._db.execute(LEAD_RUNS_SCHEMA)
         (schema,) = self._db.execute("SELECT sql FROM sqlite_master WHERE name = 'lead_runs'").fetchone()
@@ -1757,12 +1765,26 @@ class Store:
                 (channel, thread_ts, author, risk, str(uuid.uuid4()), now, now, message_ts, channel, thread_ts),
         ).rowcount:
             return "lead-created"
+        # A request added after the coordinator closed the first one: a new round with its own markers.
+        if self._db.execute(
+                "UPDATE lead_runs SET state = 'queued', session_id = ?, session_attempted = 0, steps = 0,"
+                " failures = 0, deadline = NULL,"
+                " site_status = CASE site_status WHEN 'unknown' THEN 'unknown' ELSE 'not_applied' END, reason = 'reopened',"
+                " result = '{\"outcome\": \"reopened\", \"dialog\": \"answered\"}', author = ?, updated_at = ?,"
+                " latest_human_ts = ?, risk = MIN(risk, ?)"
+                " WHERE channel = ? AND thread_ts = ? AND state = 'handed_off' AND external_action IS NULL"
+                " AND ? > MAX(latest_human_ts, last_human_ts) AND EXISTS (SELECT 1 FROM cases c WHERE c.channel = lead_runs.channel"
+                " AND c.thread_ts = lead_runs.thread_ts AND c.state = 'closed')",
+                (str(uuid.uuid4()), author, now, message_ts, risk, channel, thread_ts, message_ts),
+        ).rowcount:
+            return "lead-created"
+        # A late event of a word the lead has read already belongs to its handoff: nobody answers it again.
         if self._db.execute(
                 "UPDATE lead_runs SET latest_human_ts = MAX(latest_human_ts, ?), risk = MIN(risk, ?),"
                 " state = CASE WHEN state IN ('waiting_staff', 'waiting_svetlana', 'done')"
                 " AND ? > last_human_ts THEN 'queued' ELSE state END"
-                " WHERE channel = ? AND thread_ts = ? AND state != 'handed_off'",
-                (message_ts, risk, message_ts, channel, thread_ts),
+                " WHERE channel = ? AND thread_ts = ? AND (state != 'handed_off' OR ? <= last_human_ts)",
+                (message_ts, risk, message_ts, channel, thread_ts, message_ts),
         ).rowcount:
             return "lead-touched"
         return None
@@ -1772,12 +1794,14 @@ class Store:
         seconds, fraction = divmod(observed, 1_000_000)
         return f"{seconds}.{fraction:06d}"
 
-    def lead_pending(self, channel, thread_ts, observed):
-        """An unseen reply is still being decided; it has not advanced the lead watermark."""
+    def lead_pending(self, channel, thread_ts, observed, passed=()):
+        """An unseen reply is still being decided; it has not advanced the lead watermark.
+        `passed`: words the lead has seen in the thread and knows to start nothing."""
         with self._lock:
             return self._db.execute(
-                "SELECT 1 FROM inbox WHERE channel = ? AND thread_ts = ? AND ts > ? LIMIT 1",
-                (channel, thread_ts, self._lead_ts(observed)),
+                "SELECT 1 FROM inbox WHERE channel = ? AND thread_ts = ? AND ts > ?"
+                " AND ts NOT IN (SELECT value FROM json_each(?)) LIMIT 1",
+                (channel, thread_ts, self._lead_ts(observed), json.dumps(list(passed))),
             ).fetchone() is not None
 
     def lead_release(self, run_id, *, now, intent):
@@ -1840,7 +1864,7 @@ class Store:
             )
             return True
 
-    def lead_set(self, run_id, *, now, observed=None, min_risk=None, **values):
+    def lead_set(self, run_id, *, now, observed=None, passed=(), min_risk=None, **values):
         """Dispatcher-owned fields. An effect requires no newer admitted or undecided reply."""
         if values.keys() - {"state", "last_human_ts", "risk", "deadline", "external_action", "reason",
                             "failures", "result", "site_status", "session_attempted"}:
@@ -1859,8 +1883,9 @@ class Store:
         params.append(run_id)
         if observed is not None:
             where += (" AND latest_human_ts <= ? AND NOT EXISTS (SELECT 1 FROM inbox i"
-                      " WHERE i.channel = lead_runs.channel AND i.thread_ts = lead_runs.thread_ts AND i.ts > ?)")
-            params.extend((observed, self._lead_ts(observed)))
+                      " WHERE i.channel = lead_runs.channel AND i.thread_ts = lead_runs.thread_ts AND i.ts > ?"
+                      " AND i.ts NOT IN (SELECT value FROM json_each(?)))")
+            params.extend((observed, self._lead_ts(observed), json.dumps(list(passed))))
         if min_risk is not None:
             where += " AND risk >= ?"
             params.append(min_risk)

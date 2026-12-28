@@ -4,6 +4,7 @@ Authority comes from tools/hh.roles ONLY (enh-4b6492-noauto): role_of reads
 verified Slack metadata against routes.toml; nothing here grants rights by
 itself.
 """
+import json
 import math
 import os
 import pwd
@@ -53,12 +54,27 @@ def lead_settings(routes: dict) -> dict:
     if not isinstance(section, dict) or not required <= section.keys() <= required | {"site"}:
         return {"enabled": False}
     channels = section["channels"]
+    site = section.get("site")
+    if site is not None and not _site_settings(site):
+        return {"enabled": False}
     if (type(section["enabled"]) is not bool or not isinstance(channels, list)
             or not channels or not all(isinstance(c, str) and roles.CHANNEL_ID_RE.fullmatch(c) for c in channels)
             or type(section["daily_cap"]) is not int or section["daily_cap"] < 0
             or type(section["max_steps"]) is not int or section["max_steps"] < 1):
         return {"enabled": False}
     return dict(section)
+
+
+SHOTS_HOST = re.compile(r"[A-Za-z0-9.\-]{1,100}:\d{1,5}")
+
+
+def _site_settings(site) -> bool:
+    """[lead.site]: host and key, plus the optional pair for screenshots of the test site."""
+    keys = {"host", "key"}
+    return (isinstance(site, dict) and (set(site) == keys or set(site) == keys | {"shots_host"})
+            and all(isinstance(site[key], str) for key in keys)
+            and ("shots_host" not in site or isinstance(site["shots_host"], str)
+                 and SHOTS_HOST.fullmatch(site["shots_host"])))
 
 
 def with_local_lead(routes: dict, path: Path) -> dict:
@@ -89,6 +105,33 @@ def lead_owns(store, routes, channel, thread_ts) -> bool:
         return False
     row = store.lead_run(channel, thread_ts)
     return row is not None and row["state"] != "handed_off"
+
+
+def lead_takes(store, routes, channel, thread_ts) -> bool:
+    """Also a thread whose request the coordinator answered and closed: what staff write next is the
+    lead's again. Until they do, the case loop keeps watching the issue (`lead_owns` is False)."""
+    if lead_owns(store, routes, channel, thread_ts):
+        return True
+    settings = lead_settings(routes)
+    if not settings["enabled"] or channel not in settings["channels"]:
+        return False
+    row = store.lead_run(channel, thread_ts)
+    if row is None:
+        return False
+    case = store.case(channel, thread_ts)
+    return row["external_action"] is None and case is not None and case["state"] == "closed"
+
+
+def lead_wrote(row, message) -> bool:
+    """A post of the lead itself in this round of the request, not a service answer of the bot."""
+    return any(isinstance(block, dict) and str(block.get("block_id")).startswith(f"hh-lead-{row['session_id']}-")
+               for block in message.get("blocks") or [])
+
+
+def lead_awaits_answer(row) -> bool:
+    """The bot's last word in the thread was a question (or one is still owed)."""
+    return (row is not None and row["state"] not in ("handed_off", "failed")  # a person has the thread since
+            and json.loads(row["result"]).get("dialog") == "waiting")
 
 
 def session_authority(authority: str, user: str) -> str:

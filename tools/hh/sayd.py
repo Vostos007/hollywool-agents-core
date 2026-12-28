@@ -1360,6 +1360,14 @@ def queue_site_handoff(store, poster, key, *, watch_item, audit, routes, gh, lea
             if lead:
                 # The lead supplies its own one acknowledgement, even for an adopted case.
                 store.case_set(channel, thread_ts, worker=0, ack_due=0)
+                case = store.case(channel, thread_ts)
+                if (available and case["state"] == "closed" and case["issue"] is not None
+                        and case["repo"] in work_repos(routes)):
+                    # Staff added a request after the answer: the same issue goes on, as when a person reopens it.
+                    if not _gh_ok(gh.run(["issue", "reopen", str(case["issue"]), "-R", case["repo"]])):
+                        raise RuntimeError("issue not reopened")
+                    store.case_set(channel, thread_ts, state="open", closed_at=None, raised_why=None,
+                                   seen_at=time.time())
         queued = store.watch_enqueue_item(
             watch_item, now=time.time(), carried=available and ticket is None and not lead,
             later_in=thread_ts if ticket is not None and (not lead or later) else None, claim=key if claim else None)

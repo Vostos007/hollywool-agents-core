@@ -1,8 +1,11 @@
 """Redaction shared by staff posts, complaint snapshots and the hh-ops server."""
 import re
+from bisect import bisect_left
 from collections.abc import Iterator
+from html.parser import HTMLParser
 from itertools import pairwise
 from unicodedata import category, decimal, normalize
+from urllib.parse import unquote
 
 _EMAIL_LOCAL = r"[\w.!#$%&'*+/=?^\x60{|}~-]"
 _EMAIL_RE = re.compile(
@@ -13,15 +16,18 @@ _EMAIL_RE = re.compile(
 CREDENTIAL_MASK = "[учётные данные скрыты]"
 _CREDENTIAL_RE = re.compile(
     r"(?i)\b(?:(?:(?:proxy-)?authorization|(?:set-)?cookie|(?:x-)?api-key)[ \t]*[:=][^\r\n]*"
-    r"|bearer[ \t]+[^\s,;]+"
+    r"|bearer(?:[ \t]*[:=][ \t]*|[ \t]+)[^\s,;]+"
     r"|(?:xox[abposr]|xapp|sk|ghp|gho|github_pat)[-_][A-Za-z0-9_\-]{8,}"
     r"|\btoken=[^\s&'\"]+"
     r"|[A-Za-z0-9+/]{40,}={0,2})",
 )
 
 
+EMAIL_MASK = "[почта скрыта]"
+
+
 def mask_emails(text: str) -> str:
-    return _EMAIL_RE.sub("[почта скрыта]", text)
+    return _EMAIL_RE.sub(EMAIL_MASK, text)
 
 
 def mask_credentials(text: str) -> str:
@@ -290,3 +296,207 @@ def mask_free_text(text: str) -> str:
     text = mask_credentials(text)
     return mask_digit_sequences(
         mask_international_phones(mask_phones(mask_cards(mask_emails(text)))))
+
+
+# What a page of the shop is made of: dates, hours, prices in roubles, rows of sizes.
+_PRICE = r"\d{1,3}(?:[ \u00a0\u202f]?\d{3})?(?:[.,]\d\d(?!\d))?"
+_DAY, _MONTH, _TO = r"(?:0?[1-9]|[12]\d|3[01])", r"(?:0[1-9]|1[0-2])", r" ?[–—-] ?"
+_DATE = rf"{_DAY}\.(?:{_MONTH}|[1-9])\.(?:(?:19|20)\d\d|2\d(?!\d))"
+_HOUR = r"(?:(?:[01]?\d|2[0-3]):[0-5]\d|(?:[01]?\d|2[0-3])\.[0-5][05])"
+_ALONE = r"(?![\w\-/:]|\.\d)"
+_SHOP_NUMBERS = re.compile(
+    r"(?<![\w.\-/+])(?:"
+    rf"(?:(?:{_DATE}|{_DAY}(?:\.{_MONTH})?){_TO})?{_DATE}{_ALONE}"
+    rf"|{_DAY}/{_MONTH}/20\d\d{_ALONE}|(?:19|20)\d\d-{_MONTH}-(?:0[1-9]|[12]\d|3[01]){_ALONE}"
+    rf"|(?P<price>{_PRICE}(?: ?[–—/-] ?{_PRICE}){{0,2}}) ?(?:[₽€]|р(?!\w)|руб(?:л[а-яё]+)?(?!\w))"
+    r"|\d{1,3}%(?: ?\d{1,3}%)+"
+    r"|\d{1,3}(?:[.,]\d{1,2})? ?(?:мест[а-я]*|чел[а-я]*|час[а-я]*|мин[а-я]*|шт|ч|кг|г|гр|мм|см|м|%)(?!\w)"
+    rf"|(?:{_DAY}\.{_MONTH}{_TO})?{_DAY}\.{_MONTH}{_ALONE}"
+    rf"|{_HOUR}(?:{_TO}{_HOUR}|:[0-5]\d)?(?![\w:]|[.\-]\d)"
+    rf"|20[23]\d(?: ?г(?:од[а-я]*)?(?!\w)|{_ALONE})|(?:0|6|12|16|18)\+(?!\d)"
+    rf"|(?:{_DAY}{_TO})?{_DAY} ?(?:январ|феврал|март|апрел|ма[йя]|июн|июл|август|сентябр|октябр|ноябр|декабр)[а-я]*)")
+_WHOLE_PHONE = re.compile(r"[78]\d{10}|9\d{9}")
+_PAIRS = re.compile(r"(?<!\d)(?<!\d\.)0[1-9](?:[^\w,;:]{1,3}\d\d){4}(?![\d:]|\.\d)")  # 06.12.20 21.25 is rather a phone than a date
+_SHARES = re.compile(r"(?<![\w%])\d{1,3}%(?: ?\d{1,3}%)+")  # 50%25%25%, a yarn
+_SHARE = "\ue000"  # stands for % in it while encoded words are looked for
+_ROW = re.compile(r"(?<![\w.\-/+])[1-9]\d{1,2}(?:(?:[ /]| / )[1-9]\d{1,2}){3,}(?![\w\-/]|[^\w,;]*\d)")
+_BLOCK_TAGS = frozenset("p br div table thead tbody tr td th ul ol li dl dt dd h1 h2 h3 h4 h5 h6 hr".split())
+_BORDER, _BLOCK = "\u2028", "\u2029"  # spaces for every mask, and neither is met in the text itself
+_SOFT = "\u00ad"  # stands for every invisible character: a soft hyphen in a number, a zero-width space
+_ENCODED = re.compile(r"%[0-9a-f]{2}|&#?\w+;", re.IGNORECASE)
+_NEAR_AT = re.compile(r"(?<![^\s@])[^\s@]* ?@ ?\S*")  # whatever is left of an address
+_SIZES = re.compile(r"(?<!\w)размер[а-яё]*[ :–—-]*$", re.IGNORECASE)  # a row of numbers alone may be a phone
+_NUMBERS = re.compile(r"\d(?:[^\w,;]*\d)*")  # numbers with neither a word nor a comma between them
+
+
+def _is_row(match, before) -> bool:
+    row = [int(number) for number in re.findall(r"\d+", match[0])]
+    steps = {after - before for before, after in zip(row, row[1:], strict=False)}
+    return _SIZES.search(before) is not None and len(steps) == 1 and 0 < steps.pop() <= 10
+
+
+class _Words(HTMLParser):
+    """The text of HTML with the borders of its tags; attributes, comments, scripts and styles are not text."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+
+    def handle_data(self, data):
+        if self.cdata_elem not in ("script", "style"):
+            self.parts.append(data)
+
+    def handle_starttag(self, tag, attrs):
+        self.parts.append(_BLOCK if tag in _BLOCK_TAGS else _BORDER)
+
+    handle_endtag = handle_startendtag = lambda self, tag, attrs=(): self.handle_starttag(tag, attrs)
+
+    @classmethod
+    def of(cls, text):
+        parser = cls()
+        parser.feed(text)
+        parser.close()
+        return "".join(parser.parts)
+
+
+# What is taken out before the search: the borders alone, then with the spaces and line ends of the markup around them.
+_BORDERS = [re.compile(pattern) for pattern in (
+    _SOFT, f"[{_SOFT}{_BORDER}]", f"[{_SOFT}{_BORDER}{_BLOCK}]",
+    rf"[^\S{_BLOCK}]*[{_SOFT}{_BORDER}](?:[^\S{_BLOCK}]|{_SOFT})*", rf"\s*[{_SOFT}{_BORDER}{_BLOCK}](?:\s|{_SOFT})*")]
+_BEARER = re.compile(r"bearer\s*(?:[:=]\s*)?[^\s,;]+", re.IGNORECASE)  # the space after it may have gone with a border
+
+
+def _kept(gone: re.Pattern, text: str) -> Iterator[tuple[int, int]]:
+    written = 0
+    for match in gone.finditer(text):
+        yield written, match.start()
+        written = match.end()
+    yield written, len(text)
+
+
+def _percent_views(text: str) -> Iterator[tuple[str, list[tuple[int, int]]]]:
+    """The text as it is and after each decoding of its percents, with the place of every character in the text."""
+    places = [(index, index + 1) for index in range(len(text))]
+    yield text, places
+    for _ in range(3):
+        chars, moved, written = [], [], 0
+        for run in re.finditer(r"(?:%[0-9A-Fa-f]{2})+", text):
+            chars += text[written:run.start()]
+            moved += places[written:run.start()]
+            at = run.start()
+            for char in unquote(run[0], errors="surrogateescape"):
+                size = 3 * len(char.encode("utf-8", "surrogateescape"))
+                for plain in normalize("NFKC", char) if category(char) != "Cf" else "":  # as in the text itself
+                    chars.append(plain)
+                    moved.append((places[at][0], places[at + size - 1][1]))
+                at += size
+            written = run.end()
+        if not written:
+            return
+        text, places = "".join(chars) + text[written:], moved + places[written:]
+        yield text, places
+
+
+def _hide_secrets(text: str) -> str:
+    """Addresses and passwords in the words of `_Words`, looked for both across the borders and between them."""
+    text = normalize("NFKC", "".join(_SOFT if category(char) == "Cf" else char for char in text))
+    text = re.sub(r"[\r\n]+", _BLOCK, text)  # a new line of the text is a line like any other
+    text = _SHARES.sub(lambda match: match[0].replace("%", _SHARE) if sum(
+        map(int, re.findall(r"\d+", match[0]))) == 100 else match[0], text)
+    spans = []
+    # Across lines a word right before or after an address goes with it: it may be a part of the address.
+    for gone in _BORDERS:
+        inside = [index for start, end in _kept(gone, text) for index in range(start, end)]
+        joined = "".join(text[index] for index in inside)
+        # A key may begin at any border, though the word before that border now stands right against it.
+        borders = [at for at in range(1, len(inside)) if inside[at] - inside[at - 1] > 1]
+        found = []
+        for view, places in _percent_views(joined):
+            starts = [0, *(bisect_left(places, (at, 0)) for at in borders)]
+            for pattern, mask in ((_CREDENTIAL_RE, CREDENTIAL_MASK), (_BEARER, CREDENTIAL_MASK), (_EMAIL_RE, EMAIL_MASK)):
+                hits = [match.span() for match in pattern.finditer(view)]
+                hits += [(at, at + match.end()) for at in starts if (match := pattern.match(view[at:]))]
+                found += [(places[start][0], places[end - 1][1], mask) for start, end in hits]
+        for word in re.finditer(r"\S*%[0-9A-Fa-f]{2}\S*", joined):
+            starts = [word.start(), *(at for at in borders if word.start() < at < word.end())]
+            if any(_hides_behind_percents(joined[start:word.end()]) for start in starts):
+                found.append((word.start(), word.end(), CREDENTIAL_MASK))
+        for start, end, mask in found:
+            left, right = start, end
+            while left and not joined[left - 1].isspace():
+                left -= 1
+            while right < len(joined) and not joined[right].isspace():
+                right += 1
+            if _ENCODED.search(joined, left, right):  # a part of the secret may be on the other side of %2F
+                start, end = left, right
+            spans.append((inside[start], inside[end - 1] + 1, mask))
+    pieces, written = [], 0
+    for start, end, mask in sorted(spans):
+        if end > written:
+            pieces += text[written:max(start, written)], mask
+            written = end
+    return ("".join(pieces) + text[written:]).replace(_SHARE, "%")
+
+
+def _hides_behind_percents(word: str) -> bool:
+    """A link or a file name has %40 for @, while «50%25%25%» is a yarn: such a word is only looked behind."""
+    for _ in range(3):
+        word = unquote(word)
+        if _hides(word) or _hides(word := _Words.of(word)):  # <anna@example.org> looks like a tag and goes with them
+            return True
+    return False
+
+
+def _hides(word: str) -> bool:
+    word = normalize("NFKC", "".join(char for char in word if category(char) != "Cf" and char not in _BORDER + _BLOCK))
+    return "@" in word or mask_shop_text(word) != word
+
+
+def mask_shop_html(value: str) -> str:
+    """`mask_shop_text` for what Bitrix keeps as HTML: its words only, never the markup, which may hide a contact
+    or break it up."""
+    text = value
+    for _ in range(4):  # Bitrix may have encoded it more than once
+        text = _Words.of(text)  # nothing is hidden before the last one: that would break the markup of the next
+    words = " ".join(_hide_secrets(text).replace(_SOFT, "").split())  # as a browser shows it; the borders are spaces
+    return _NEAR_AT.sub(EMAIL_MASK, mask_shop_text(words))
+
+
+def mask_shop_text(text: str) -> str:
+    """`mask_free_text` for the shop's own pages: it reads a date with an hour or a row of sizes as a phone.
+    What goes past the mask says itself what it is: a date, an hour, ₽ or «мест» after it, «размеры» before it. One digit
+    more next to them, and the whole run of numbers goes through the mask."""
+    text = mask_emails(mask_credentials(normalize("NFKC", text)))  # whole, before a date cuts them
+    pairs = [match.span() for match in _PAIRS.finditer(text)]
+    rows = [match.span() for match in _ROW.finditer(text) if _is_row(match, text[:match.start()])]
+    known = sorted(rows + [match.span() for match in _SHOP_NUMBERS.finditer(text)
+                           if not any(match.start() < end and start < match.end() for start, end in rows + pairs)
+                           and (match["price"] is None or _is_price(match["price"]))])
+    pieces, written = [], 0
+    for run in _NUMBERS.finditer(text):
+        start = max(run.start() - text.startswith("+", max(run.start() - 1, 0)), written)
+        inside = [span for span in known if span[0] < run.end() and span[1] > start]
+        end = max([run.end(), *(right for _, right in inside)])
+        left, right = start, end  # what is left of the run without the known numbers at its two ends
+        while inside and not _digits(text[left:inside[0][0]]):
+            left = inside.pop(0)[1]
+        while inside and not _digits(text[inside[-1][1]:right]):
+            right = inside.pop()[0]
+        digits = _digits(text[left:right])
+        if start < end and (not digits or _WHOLE_PHONE.fullmatch(digits)):  # nothing, or one whole phone
+            pieces += mask_free_text(text[written:start]), text[start:left], mask_free_text(text[left:right]), text[right:end]
+            written = end
+    return "".join(pieces) + mask_free_text(text[written:])
+
+
+def _is_price(text: str) -> bool:
+    """A few digits, or prices close to one another: «495 123-45-67 р.» is a phone."""
+    whole = [_digits(part) for part in re.split("[–—/-]", re.sub(r"[.,]\d\d(?!\d)", "", text))]
+    prices = [int(part) for part in whole]
+    return len(_digits(text)) < 10 or (100 <= min(prices) and max(prices) <= 20 * min(prices)
+                                       and not _WHOLE_PHONE.fullmatch("".join(whole))
+                                       and not (len(whole) == 3 and re.fullmatch(r"[3489]\d{9}", "".join(whole))))
+
+
+def _digits(text: str) -> str:
+    return "".join(char for char in text if char.isdecimal())

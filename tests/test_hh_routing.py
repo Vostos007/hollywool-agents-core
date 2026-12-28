@@ -6,6 +6,8 @@ _HH_SITE = _hh_routing_mod.SITE_INTAKE_CHANNEL
 _HH_INTAKE = next(c for c in _hh_routing_mod.load_routes(_hh_routing_mod.ROUTES_FILE)['intake']['channels'] if c != _HH_SITE)
 from pathlib import Path
 
+import pytest
+
 from tools.hh.routing import classify, load_routes
 
 ROUTES = load_routes(Path(__file__).resolve().parents[1] / "tools/hh/routes.toml")
@@ -39,3 +41,23 @@ def test_authority_only_follows_slack_user_id():
 def test_missing_identity_or_target_is_not_routed():
     for changes in ({"user": ""}, {"channel": ""}, {"ts": ""}):
         assert classify(event(**changes), "UBOT", ROUTES) is None
+
+
+@pytest.mark.parametrize("site", [
+    {"host": "h.example.invalid", "key": "/k", "shots_host": "127.0.0.1:28093"},
+    {"host": "h.example.invalid", "key": "/k", "shots_host": "test.site.example:443"},
+])
+def test_lead_site_may_name_the_shots_host(site):
+    settings = _hh_routing_mod.lead_settings({"lead": {"enabled": True, "channels": ["C0AMCNSPVDY"], "daily_cap": 1,
+                                                 "max_steps": 1, "site": site}})
+    assert settings["enabled"] and settings["site"] == site
+
+
+@pytest.mark.parametrize("site", [
+    {"host": "h", "key": "/k", "shots_host": "127.0.0.1"}, {"host": "h", "key": "/k", "shots_host": "a b:80"},
+    {"host": "h", "key": "/k", "shots_host": "x:80", "other": 1}, {"host": "h", "key": "/k", "other": 1},
+    {"host": "h", "key": "/k", "shots_host": 80}, {"host": "h", "key": "/k", "shots_host": "хост:80"},
+])
+def test_lead_site_with_a_bad_optional_key_is_off(site):
+    assert not _hh_routing_mod.lead_settings({"lead": {"enabled": True, "channels": ["C0AMCNSPVDY"], "daily_cap": 1,
+                                                 "max_steps": 1, "site": site}})["enabled"]
