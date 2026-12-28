@@ -1461,6 +1461,15 @@ def exception_allows(exception: dict | None, kind: str, authors, risks) -> bool:
             and sorted(authors) == exception["author_families"] and set(risks) <= set(exception["risks"]))
 
 
+def _committed_later(repo: Path, base: str, head: str, finished) -> bool:
+    """The job edited files without a commit of its own and the coordinator committed them (#1256):
+    the reviewed change has a commit made after the job finished. This only adds the job's families
+    to the authors, so it can narrow the choice of reviewer but never widen it."""
+    if type(finished) is not int:
+        return False
+    return any(int(at) >= finished for at in _git(repo, "log", "--format=%ct", f"{base}..{head}").split())
+
+
 def review_context(repo: Path, head: str, *, author_families=(), author_jobs=(), review_risks=(),
                    opus_unavailable=False, exact_authors: list | None = None) -> dict:
     declared = _names(author_families, VENDOR_FAMILIES, "--author-family")
@@ -1498,7 +1507,8 @@ def review_context(repo: Path, head: str, *, author_families=(), author_jobs=(),
                     if probe.returncode:
                         raise ReviewError(f"git merge-base --is-ancestor {sha} {head}: "
                                           f"{probe.stderr.strip()[:200]}")
-                    if base == sha or sha not in _git(repo, "rev-list", f"{base}..{head}").splitlines():
+                    if ((base == sha or sha not in _git(repo, "rev-list", f"{base}..{head}").splitlines())
+                            and not _committed_later(repo, base, head, record.get("uncommitted_at"))):
                         raise ValueError("author head outside reviewed change")
                 observed = _names(record["families"], VENDOR_FAMILIES, "author evidence")
                 if not observed:

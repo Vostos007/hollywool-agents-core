@@ -394,14 +394,14 @@ orchestration:
     kind: own
     source: hollywool-agents
     version: "6"
-    sha256: "1e5a458d4622cbad4caaec935806e599a905d5119737fc1e8dca2d81c301bda0"
+    sha256: "55d79b90f0ae36867de92d3d2f746506eea607ec8e311be49ef4445338ddf930"
 
   - name: hw-review-runtime
     path: tools/hw_review_runtime.py
     kind: own
     source: hollywool-agents
     version: "1"
-    sha256: "3e571ce8f9102250c69f5d72da55122662d1b416c85f6c5186dc9a3db77b4fe7"
+    sha256: "63bd8d107a299bc7449d71de77ac216ce3262555704ba8ed1b1480e97e3baca3"
 
   - name: hw-merge-launcher
     path: bin/hw-merge

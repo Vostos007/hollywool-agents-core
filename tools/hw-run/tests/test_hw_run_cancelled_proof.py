@@ -92,6 +92,10 @@ class TestCancelledProof:
         record = hw_review_runtime.authors([job.name])[0]
         assert record["job_id"] == job.name and record["head_end"] == result["head_end"]
         assert record["families"] == ["glm"] and record["risks"] == []
+        saved = read(job, "result.json")
+        assert record["uncommitted_at"] == int(saved["started_at"] + saved["elapsed_s"])  # коммита не делало (#1256)
+        (job / "result.json").write_text(json.dumps({**saved, "head_start": "a" * 40}), encoding="utf-8")
+        assert hw_review_runtime.authors([job.name])[0]["uncommitted_at"] is None
 
     def test_cancelled_before_native_start_keeps_proof_empty_and_authors_refuse(self, env, real_registry, tmp_path):
         """Отмена до старта агента (в stdout нет ни одного хода модели): доказательство

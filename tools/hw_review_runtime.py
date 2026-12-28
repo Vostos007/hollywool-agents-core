@@ -50,6 +50,17 @@ def review_facts(job_id: str) -> dict:
     return hw_run.confined_review_facts(result, job_dir=job)
 
 
+def _uncommitted_at(directory: Path, job: str) -> int | None:
+    """When a job that made no commit of its own finished (epoch seconds); None if it committed
+    or its receipt does not say. Its work can only be in a commit made after that moment (#1256)."""
+    result = hw_run.hw_scores._read_receipt_strict(directory / "result.json", "result.json", job)
+    times = [result.get("started_at"), result.get("elapsed_s")]
+    if (result.get("head_start") != result.get("head_end")
+            or any(type(value) not in (int, float) for value in times)):
+        return None
+    return int(sum(times))
+
+
 def authors(jobs: list[str]) -> list[dict]:
     records = []
     registry = hw_run.model_registry()
@@ -81,7 +92,8 @@ def authors(jobs: list[str]) -> list[dict]:
         if not observed or any(not families or not families <= supported for families in by_model):
             raise ValueError("unrecognized author vendor family")
         families = set().union(*by_model)
-        records.append({"job_id": job, "head_end": target["head_end"], "families": sorted(families),
+        records.append({"job_id": job, "head_end": target["head_end"],
+                        "uncommitted_at": _uncommitted_at(directory, job), "families": sorted(families),
                         "risks": hw_run.hw_scores.review_risk_gates(target["risks"])})
     return records
 

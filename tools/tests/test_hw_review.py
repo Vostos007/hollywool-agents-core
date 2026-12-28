@@ -277,6 +277,25 @@ class TestAuthorJobAncestry:
             hw_review.review_context(world.repo, head, author_jobs=["job-one"])
         assert str(exc.value) == "hw-run author evidence is invalid or not for this change"
 
+    @pytest.mark.parametrize("shift, accepted", [(0, True), (-60, True), (60, False), (None, False)])
+    def test_a_job_without_its_own_commit_needs_a_later_commit(self, world, monkeypatch, shift, accepted):
+        """Файлы правило задание, коммит сделал координатор (#1256): head_end равен базе."""
+        world.git("commit", "--allow-empty", "-qm", "coordinator commit")
+        head = world.git("rev-parse", "HEAD").strip()
+        committed = int(world.git("log", "-1", "--format=%ct").strip())
+        record = {"job_id": "job-one", "head_end": world.head, "families": ["glm"], "risks": ["security"],
+                  "uncommitted_at": None if shift is None else committed + shift}
+        monkeypatch.setattr(hw_review, "_runtime_call", lambda args, cwd: (0, json.dumps([record]), ""))
+        if not accepted:
+            with pytest.raises(hw_review.ReviewError, match="not for this change"):
+                hw_review.review_context(world.repo, head, author_jobs=["job-one"], author_families=["gpt"])
+            return
+        exact = []
+        context = hw_review.review_context(world.repo, head, author_jobs=["job-one"],
+                                           author_families=["claude"], exact_authors=exact)
+        assert context["author_families"] == ["claude", "glm"] and context["risks"] == ["security"]
+        assert exact == []  # вердикт к самому заданию не привязывается: его head_end — не этот SHA
+
     def test_a_valid_ancestor_is_accepted_as_before(self, world, monkeypatch):
         world.git("commit", "--allow-empty", "-qm", "author slice")
         author_head = world.git("rev-parse", "HEAD").strip()
