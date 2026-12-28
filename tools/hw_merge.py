@@ -1,11 +1,23 @@
 #!/usr/bin/env python3
 """hw-merge: машинное решение о слиянии PR — ревью Codex с квитанцией + CI итогового SHA.
 
-  hw_merge.py --repo DIR --pr N [--apply] [--override "причина"] [--state DIR]
+  hw_merge.py --repo DIR --pr N [--apply] [--wait] [--override "причина"] [--state DIR]
 
 По умолчанию наблюдение (--observe): печатает «можно слить» или «нельзя: причины» и код 0/1,
 ничего не сливает и ничего не пишет. --apply при положительном решении выполняет
 `gh pr merge N --squash --match-head-commit <SHA>`.
+
+Очередь на слияние: все сессии сливают через --apply на одном хосте, а main требует
+свежести ветки — параллельные слияния ломают CI друг друга. --apply берёт без ожидания
+замок flock (один файл на репозиторий GitHub в ~/.local/state/hw-merge-queue;
+одинаковый для всех worktree и клонов, от --state не зависит). Занято —
+отказ «добавьте --wait», ничего не сливается. --apply --wait сначала без замка проверяет
+PR (ревью, доверенная проверка манифеста, цель main, открыт, без конфликта и красного CI;
+идущий CI и BEHIND — не отказ), потом ждёт замок и под ним делает до 5 попыток:
+fetch main и головы PR, при BEHIND — gh pr update-branch и новая голова, ожидание CI
+именно этой головы существующим tools/hw_ci.py (до 60 минут), полное решение decide и
+повторная проверка перед слиянием; main ушла вперёд — следующая попытка. Замок снимает
+ядро при завершении или убийстве процесса; дочерние процессы его не наследуют.
 
 Правила (ci-flow: до включения лёгкой проверки — полный CI до слияния):
 - CI: на head SHA нет FAILURE/PENDING/CANCELLED; обязательные имена из .github/merge-gate.toml
@@ -54,15 +66,20 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import importlib.util
 import json
 import os
+import pwd
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -79,8 +96,15 @@ parse_manifest_pair = _io.parse_manifest_pair
 ManifestRuleError = _io.ManifestRuleError
 
 GATE_CONFIG = ".github/merge-gate.toml"
-PR_VIEW_FIELDS = "headRefOid,baseRefName,statusCheckRollup,mergeStateStatus"
+PR_VIEW_FIELDS = "headRefOid,baseRefName,statusCheckRollup,mergeStateStatus,state,isDraft"
 TARGET_BRANCH = "main"  # перенос ревью сверяется с историей origin/main — другие цели не поддерживаются
+# Очередь на слияние: папка замков одна на пользователя хоста — не от --state, HOME или окружения,
+# иначе две сессии с разными папками состояния получили бы два замка
+QUEUE_DIR = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local" / "state" / "hw-merge-queue"
+QUEUE_ATTEMPTS = 5  # попыток обновиться и слить, пока main уходит вперёд
+CI_WAIT_MIN = 60  # предел ожидания CI одной попытки (hw-ci wait)
+HEAD_WAIT_SEC = 600  # сколько ждать новую голову PR после gh pr update-branch
+HEAD_POLL_SEC = 5
 OK, SKIPPED, PENDING, FAILURE = "ok", "skipped", "pending", "failure"
 PRIVATE_NAME = "manifest.private.yaml"
 # Доверенный код проверки закрытого манифеста: берётся только из origin/main (круг 2).
@@ -699,7 +723,7 @@ def _gh(repo: Path, *args: str, **kwargs):
     return subprocess.run(["gh", *args], cwd=repo, env=env, **kwargs)
 
 
-def gh_pr_view(repo: Path, pr: int) -> tuple[str, str, list, str]:
+def gh_pr_view(repo: Path, pr: int) -> tuple[str, str, list, str, str]:
     proc = _gh(repo, "pr", "view", str(pr), "--json", PR_VIEW_FIELDS, capture_output=True, text=True)
     if proc.returncode != 0:
         raise MergeError(f"gh pr view: {proc.stderr.strip()[:200]}")
@@ -708,9 +732,204 @@ def gh_pr_view(repo: Path, pr: int) -> tuple[str, str, list, str]:
         head, rollup = data["headRefOid"], data["statusCheckRollup"]
         if not isinstance(head, str) or not hw_review.FULL_SHA_RE.fullmatch(head) or not isinstance(rollup, list):
             raise ValueError("invalid PR head or CI rollup")
-        return (head, str(data["baseRefName"]), rollup, str(data.get("mergeStateStatus", "")))
+        return (head, str(data["baseRefName"]), rollup, str(data.get("mergeStateStatus", "")),
+                "DRAFT" if data.get("isDraft") else str(data.get("state", "")).upper())
     except (ValueError, KeyError, TypeError) as exc:
         raise MergeError(f"gh pr view: неожиданный JSON ({exc})") from exc
+
+
+# --- очередь на слияние -------------------------------------------------------------------------
+
+def _queue_key(repo: Path) -> str:
+    """Ключ очереди — «владелец/репозиторий» из origin, как бы адрес ни был записан (SSH, HTTPS,
+    имя пользователя, порт, «.git», «/» в конце). Нет удалённика — имя репозитория."""
+    url = (_try_git(repo, "remote", "get-url", "origin") or "").strip().lower().rstrip("/")
+    parts = [part for part in re.split(r"[/:]", url.removesuffix(".git")) if part]
+    return "/".join(parts[-2:]) or hw_review.repo_name(repo)
+
+
+def queue_lock_path(repo: Path) -> Path:
+    digest = hashlib.sha256(_queue_key(repo).encode("utf-8")).hexdigest()[:16]
+    return QUEUE_DIR / f"{digest}.lock"
+
+
+def _lock_holder(fd: int) -> dict:
+    """Содержимое файла замка (номер PR, время) — только для сообщений: пустое или битое
+    содержимое не мешает работе, занятость решает flock."""
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        raw = os.read(fd, 4096).decode("utf-8", errors="replace")
+        data = json.loads(raw) if raw.strip() else {}
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _holder_text(holder: dict) -> str:
+    text = ""
+    pr = holder.get("pr")
+    if isinstance(pr, int) and pr > 0:
+        text = f"PR {pr}"
+    try:
+        moment = datetime.fromisoformat(str(holder.get("at", "")))
+        text += f" с {moment.strftime('%H:%M')}"
+    except ValueError:
+        pass
+    return text
+
+
+def _write_holder(fd: int, pr: int) -> None:
+    try:
+        os.ftruncate(fd, 0)
+        os.write(fd, json.dumps({"pr": pr, "at": datetime.now().isoformat(timespec="seconds")}).encode("utf-8"))
+    except OSError:
+        pass  # содержимое нужно только для сообщений очереди
+
+
+@contextmanager
+def merge_queue_lock(repo: Path, pr: int, wait: bool):
+    """Замок очереди на слияние: flock на файл (папка 0700, файл 0600). Ядро снимает замок,
+    когда процесс закончился или убит; O_CLOEXEC — дочерние процессы (gh, hw-ci) его не
+    наследуют. wait=False: занят — сообщение и yield False; wait=True: печатает, кого ждёт,
+    и ждёт освобождения."""
+    path = queue_lock_path(repo)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    held = False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            held = True
+        except OSError:
+            if not wait:
+                text = _holder_text(_lock_holder(fd))
+                print((f"нельзя: очередь на слияние держит {text}; " if text
+                       else "нельзя: очередь на слияние занята; ") + "встать в очередь: добавьте --wait")
+                yield False
+                return
+            text = _holder_text(_lock_holder(fd))
+            print("ждёт очередь на слияние: " + text if text else "ждёт очередь на слияние (держатель неизвестен)",
+                  flush=True)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            held = True
+        _write_holder(fd, pr)
+        yield True
+    finally:
+        if held:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _fetch(repo: Path, *refs: str) -> None:
+    """git fetch origin без замка: обновляет локальные объекты и origin/main, параллельные
+    сессии ему не мешают (в отличие от слияния)."""
+    for ref in refs:
+        _git(repo, "fetch", "-q", "origin", ref)
+
+
+def _expected_context(args, head: str) -> dict | None:
+    authorship = hw_review.context_args(args)
+    return hw_review.review_context(args.repo, head, **authorship) if any(authorship.values()) else None
+
+
+def _behind(repo: Path, head: str) -> bool:
+    """Отстала ли голова от полученной origin/main. По git, а не по mergeStateStatus: сразу после
+    чужого слияния GitHub ещё отвечает UNKNOWN."""
+    return not _is_ancestor(repo, MAIN_REF, head)
+
+
+def queue_admission(args, state: Path) -> str | None:
+    """Допуск (--apply --wait) до замка и в начале каждой попытки; голова PR или None: PR открыт, цель main, нет конфликта
+    (mergeStateStatus DIRTY) и красного CI, ревью и доверенная проверка манифеста проходят.
+    Идущий CI (PENDING) и BEHIND — не отказ: их дождётся попытка под замком. Негодный PR
+    очередь не занимает. С --override вместо ACCEPT нужны два ВОЗВРАТ, как в decide."""
+    head, target, rollup, merge_state, pr_state = gh_pr_view(args.repo, args.pr)
+    reasons = []
+    if pr_state != "OPEN":
+        reasons.append(f"PR не открыт ({pr_state or '—'})")
+    if target != TARGET_BRANCH:
+        reasons.append(f"PR направлен в {target!r}, ворота поддерживают только {TARGET_BRANCH!r}")
+    if merge_state == "DIRTY":
+        reasons.append("конфликт с main (mergeStateStatus DIRTY)")
+    required = load_required(args.repo)
+    states = evaluate_ci([check_state(row) for row in rollup], required).states
+    bad = [f"{name}={state}" for name, state in sorted(states.items())
+           if state == FAILURE or (state == SKIPPED and name in required)]
+    if bad:
+        reasons.append("CI не пройдёт: " + ", ".join(bad))
+    _fetch(args.repo, "main", head)  # свежие объекты для ревью и проверки манифеста
+    receipts, _ = list_receipts(state, args.repo, head, expected=_expected_context(args, head))
+    review = evaluate_review(args.repo, head, receipts)
+    if not review.ok and not (args.override and args.override.strip()
+                              and count_returns(args.repo, head, receipts) >= 2):
+        reasons += review.reasons
+    _ok, manifest_reasons, _, _ = check_private_manifest(args.repo, head)
+    reasons += manifest_reasons
+    if reasons:
+        print("нельзя: " + "; ".join(reasons))
+        return None
+    return head
+
+
+def update_branch_head(repo: Path, pr: int, old_head: str) -> str | None:
+    """gh pr update-branch и ожидание новой головы PR с начатым CI; None — отказ с причиной."""
+    proc = _gh(repo, "pr", "update-branch", str(pr))
+    if proc.returncode != 0:
+        print(f"нельзя: gh pr update-branch: код {proc.returncode}")
+        return None
+    deadline = time.monotonic() + HEAD_WAIT_SEC
+    while True:
+        head, _, rollup, _, _ = gh_pr_view(repo, pr)
+        # CI новой головы появляется с задержкой, а hw-ci при пустом списке спит 10 минут
+        if head != old_head and any(row.get("workflowName") for row in rollup):
+            _fetch(repo, head)
+            return head
+        if time.monotonic() >= deadline:
+            print(f"нельзя: за {HEAD_WAIT_SEC // 60} минут после update-branch нет новой головы PR или её CI")
+            return None
+        time.sleep(HEAD_POLL_SEC)
+
+
+def wait_for_ci(repo: Path, head: str) -> None:
+    """Только дождаться конца CI этой головы (tools/hw_ci.py). Код hw-ci не решает: он помнит и
+    отменённые старые запуски. Зелёный ли CI, судит decide по rollup, как и без очереди."""
+    argv = [sys.executable, str(Path(__file__).resolve().parent / "hw_ci.py"),
+            "wait", "--sha", head, "--timeout-min", str(CI_WAIT_MIN)]
+    env = {k: v for k, v in os.environ.items() if k != "GH_REPO"}  # как _gh: репозиторий — из --repo
+    subprocess.run(argv, cwd=repo, env=env)
+
+
+def merge_in_queue(args, state: Path) -> int:
+    """Слияние под замком очереди: до QUEUE_ATTEMPTS попыток. Каждая: допуск заново (пока ждали
+    замок, PR мог измениться); BEHIND — update-branch и новая голова; CI именно этой головы
+    (hw-ci); полное решение decide(apply=True), прежняя повторная проверка и gh pr merge. Отказ,
+    за время попытки main или голова PR сменились — следующая попытка; иначе код 1 с причиной."""
+    repo, pr = args.repo, args.pr
+    for _attempt in range(QUEUE_ATTEMPTS):
+        head = queue_admission(args, state)
+        if head is None:
+            return 1
+        if _behind(repo, head):
+            head = update_branch_head(repo, pr, head)
+            if head is None:
+                return 1
+        wait_for_ci(repo, head)
+        _fetch(repo, "main")
+        head_now, _target, rollup, merge_state, _ = gh_pr_view(repo, pr)
+        if head_now != head or _behind(repo, head):
+            continue  # CI проверил уже не то, что сливалось бы
+        decision = decide(repo, pr, state_dir=state, rollup=rollup, head=head,
+                          merge_state=merge_state, override=args.override,
+                          expected=_expected_context(args, head), apply=True)
+        print(format_decision(decision))
+        rc = recheck_and_merge(args, state, decision) if decision.allowed else 1
+        if rc == 0:
+            return 0
+        _fetch(repo, "main")
+        if not _behind(repo, head) and gh_pr_view(repo, pr)[0] == head:
+            return rc  # ничего не сменилось: причина уже напечатана, повтор не поможет
+    print(f"нельзя: main или голова PR менялись в каждой из {QUEUE_ATTEMPTS} попыток слияния")
+    return 1
 
 
 def format_decision(decision: Decision) -> str:
@@ -738,39 +957,21 @@ def format_decision(decision: Decision) -> str:
     return "\n".join(lines)
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="решение о слиянии PR по квитанции ревью и CI итогового SHA")
-    parser.add_argument("--repo", required=True, type=Path)
-    parser.add_argument("--pr", required=True, type=int)
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--observe", action="store_true", help="только решение (по умолчанию)")
-    mode.add_argument("--apply", action="store_true", help="выполнить gh pr merge --squash при положительном решении")
-    parser.add_argument("--override", default=None, metavar="ПРИЧИНА", help="решение координатора после второго возврата")
-    parser.add_argument("--state", type=Path, default=None, help="папка квитанций hw-review")
-    hw_review.add_author_args(parser)
-    args = parser.parse_args(argv)
-    args.repo = args.repo.resolve()
-    state = args.state or hw_review.default_state_dir()
-    try:
-        head, target, rollup, merge_state = gh_pr_view(args.repo, args.pr)
-        if target != TARGET_BRANCH:
-            raise MergeError(f"PR направлен в {target!r}, ворота поддерживают только {TARGET_BRANCH!r}")
-        authorship = hw_review.context_args(args)
-        expected = hw_review.review_context(args.repo, head, **authorship) if any(authorship.values()) else None
-        decision = decide(args.repo, args.pr, state_dir=state, rollup=rollup, head=head,
-                          merge_state=merge_state, override=args.override, expected=expected,
-                          apply=args.apply)
-    except (OSError, hw_review.ReviewError, MergeError) as exc:
-        print(f"нельзя: {exc}")
-        return 1
-    print(format_decision(decision))
-    if not decision.allowed:
-        return 1
-    if not args.apply:
-        return 0
+def _decide_current(args, state: Path) -> Decision:
+    """Полное прежнее решение по текущему PR: наблюдение и путь --apply без --wait."""
+    head, target, rollup, merge_state, _ = gh_pr_view(args.repo, args.pr)
+    if target != TARGET_BRANCH:
+        raise MergeError(f"PR направлен в {target!r}, ворота поддерживают только {TARGET_BRANCH!r}")
+    return decide(args.repo, args.pr, state_dir=state, rollup=rollup, head=head,
+                  merge_state=merge_state, override=args.override,
+                  expected=_expected_context(args, head), apply=args.apply)
+
+
+def recheck_and_merge(args, state: Path, decision: Decision) -> int:
+    """Прежняя повторная проверка прямо перед слиянием и само gh pr merge (код возврата gh)."""
     # повторный взгляд прямо перед слиянием: сужает окно, в котором CI того же SHA успел покраснеть
     try:
-        head2, target2, rollup2, _ = gh_pr_view(args.repo, args.pr)
+        head2, target2, rollup2, _, _ = gh_pr_view(args.repo, args.pr)
         ci2 = evaluate_ci([check_state(row) for row in rollup2], load_required(args.repo))
     except MergeError as exc:
         print(f"нельзя: повторная проверка перед слиянием: {exc}")
@@ -788,6 +989,47 @@ def main(argv: list[str] | None = None) -> int:
         write_override(state, args.repo, decision.head, args.pr, decision.override_reason)
     proc = _gh(args.repo, "pr", "merge", str(args.pr), "--squash", "--match-head-commit", decision.head)
     return proc.returncode
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="решение о слиянии PR по квитанции ревью и CI итогового SHA")
+    parser.add_argument("--repo", required=True, type=Path)
+    parser.add_argument("--pr", required=True, type=int)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--observe", action="store_true", help="только решение (по умолчанию)")
+    mode.add_argument("--apply", action="store_true", help="выполнить gh pr merge --squash при положительном решении")
+    parser.add_argument("--wait", action="store_true", help="с --apply: ждать замок очереди на слияние вместо отказа")
+    parser.add_argument("--override", default=None, metavar="ПРИЧИНА", help="решение координатора после второго возврата")
+    parser.add_argument("--state", type=Path, default=None, help="папка квитанций hw-review")
+    hw_review.add_author_args(parser)
+    args = parser.parse_args(argv)
+    if args.wait and not args.apply:
+        parser.error("--wait применяется только вместе с --apply")
+    args.repo = args.repo.resolve()
+    state = args.state or hw_review.default_state_dir()
+    try:
+        if not args.apply:  # наблюдение: замок не берёт, ничего не пишет
+            decision = _decide_current(args, state)
+            print(format_decision(decision))
+            return 0 if decision.allowed else 1
+        if args.wait and queue_admission(args, state) is None:
+            return 1  # отказ до очереди: замок не занимался
+        with merge_queue_lock(args.repo, args.pr, wait=args.wait) as held:
+            if not held:
+                return 1  # очередь занята: сообщение уже напечатано, ничего не слито
+            if args.wait:
+                return merge_in_queue(args, state)
+            decision = _decide_current(args, state)
+            print(format_decision(decision))
+            if not decision.allowed:
+                return 1
+            rc = recheck_and_merge(args, state, decision)
+            if rc and decision.merge_state == "BEHIND":
+                print("ветка отстала от main: с --wait hw-merge сам обновит её, дождётся CI и сольёт")
+            return rc
+    except (OSError, hw_review.ReviewError, MergeError) as exc:
+        print(f"нельзя: {exc}")
+        return 1
 
 
 if __name__ == "__main__":

@@ -1,10 +1,12 @@
 """П9: решение о слиянии по машинным свидетелям: CI итогового SHA и квитанция ревью.
 Фейковый gh на PATH, репозиторий во временной папке, состояние hw-review во временной папке."""
+import fcntl
 import hashlib
 import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -68,6 +70,19 @@ def check(name, status="COMPLETED", conclusion="SUCCESS", rid=1):
             "workflowName": "ci", "databaseId": rid}
 
 
+def run_row(rid=1, status="completed", conclusion="success", workflow="ci"):
+    """Строка gh run list/view для hw-ci (CI головы PR)."""
+    return {"databaseId": rid, "workflowName": workflow, "name": workflow, "status": status,
+            "conclusion": conclusion, "attempt": 1,
+            "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:10:00Z"}
+
+
+@pytest.fixture(autouse=True)
+def queue_dir(tmp_path, monkeypatch):
+    """Настоящую очередь хоста тесты не трогают."""
+    monkeypatch.setattr(hw_merge, "QUEUE_DIR", tmp_path / "merge-queue")
+
+
 class Repo:
     def __init__(self, tmp_path, monkeypatch):
         self.path = tmp_path / "repo"
@@ -91,6 +106,10 @@ class Repo:
         self.rollup = [check("tests"), check("guards"), check("tested-receipt", conclusion="SKIPPED")]
         self.merge_state = "CLEAN"
         self.base = "main"
+        self.pr_state = "OPEN"
+        self.views_script = []  # ответы полных pr view по номеру (1-й — допуск, дальше попытки)
+        self.merge_moves = 0  # столько первых gh pr merge проваливается и двигает серверную main
+        self.runs = [run_row(1), run_row(2)]  # CI головы для hw-ci (run list/view)
         self.rollup_later = None
         self.head_later = None  # второй pr view возвращает другой head (круг 2)
         self.bump_main = None  # на втором pr view origin/main переуказывается (круг 2)
@@ -117,6 +136,9 @@ class Repo:
         self.sync()
 
     def _fake_gh(self):
+        # pr view считает только полные запросы hw-merge (с mergeStateStatus): hw-ci
+        # спрашивает только headRefOid и просмотры не сдвигает. views_script задаёт
+        # ответ по номеру полного просмотра (1 — допуск, дальше шаги попыток).
         src = f'''#!/usr/bin/env python3
 import json, sys
 from pathlib import Path
@@ -127,19 +149,63 @@ st.setdefault("calls", []).append(args)
 st.setdefault("cwd", []).append(str(Path.cwd()))
 state.write_text(json.dumps(st))
 if args[:2] == ["pr", "view"]:
-    views = sum(1 for c in st["calls"] if c[:2] == ["pr", "view"])
-    rollup = st["rollup_later"] if views > 1 and st.get("rollup_later") is not None else st["rollup"]
-    head = st["head_later"] if views > 1 and st.get("head_later") else st["head"]
+    full = "mergeStateStatus" in " ".join(args)
+    views = sum(1 for c in st["calls"]
+                if c[:2] == ["pr", "view"] and "mergeStateStatus" in " ".join(c))
+    script = st.get("views_script") or []
+    row = script[views - 1] if full and views <= len(script) else {{}}
+    rollup = row.get("rollup", st["rollup_later"] if views > 1 and st.get("rollup_later") is not None else st["rollup"])
+    head = row.get("head", st["head_later"] if views > 1 and st.get("head_later") else st["head"])
     print(json.dumps({{"headRefOid": head, "baseRefName": st["base"], "statusCheckRollup": rollup,
-                       "mergeStateStatus": st["merge"]}}))
+                       "mergeStateStatus": row.get("merge", st["merge"]),
+                       "isDraft": st.get("pr_state") == "DRAFT",
+                       "state": row.get("pr_state", st.get("pr_state", "OPEN"))}}))
     if views > 1 and st.get("bump_main"):
         import subprocess as sp
         sp.run(["git", "update-ref", "refs/remotes/origin/main", st["bump_main"]], check=True)
     if views > 1 and st.get("bump_server"):
         import subprocess as sp
         sp.run(["git", "update-ref", "refs/heads/main", st["bump_server"]], check=True)
+elif args[:2] == ["pr", "update-branch"]:  # как сервер: вливает main в ветку PR
+    import subprocess as sp
+    sp.run(["git", "merge", "-q", "--no-edit", "main"], check=True)
+    st["head"] = sp.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    state.write_text(json.dumps(st))
 elif args[:2] == ["pr", "merge"]:
+    import subprocess as sp
+    if sp.run(["git", "merge-base", "--is-ancestor", "main", args[-1]]).returncode:
+        sys.exit("the head branch is not up to date with the base branch")
+    if st.get("merge_moves"):
+        st["merge_moves"] -= 1
+        state.write_text(json.dumps(st))
+        cwd = st["cwd"][-1]
+        tree = sp.run(["git", "rev-parse", "main^{{tree}}"], cwd=cwd,
+                      capture_output=True, text=True).stdout.strip()
+        new = sp.run(["git", "commit-tree", tree, "-p", "main", "-m", "server main moved"],
+                     cwd=cwd, capture_output=True, text=True).stdout.strip()
+        sp.run(["git", "update-ref", "refs/heads/main", new], cwd=cwd, check=True)
+        sys.exit(1)
     sys.exit(0)
+elif args[:2] == ["api", "rate_limit"]:
+    # реальный gh с --jq .resources.core возвращает сам объект core
+    print(json.dumps({{"remaining": 5000, "reset": 0}}))
+elif args[:2] == ["run", "list"]:
+    if "--workflow" in args:
+        print(json.dumps(st.get("history", [])))
+    else:
+        print(json.dumps(st.get("runs", [])))
+elif args[:2] == ["run", "view"]:
+    if "--log-failed" in args:
+        print(st.get("log", "FAILED step"))
+        sys.exit(0)
+    row = next((r for r in st.get("runs", []) if str(r["databaseId"]) == args[2]), None)
+    if row is None:
+        sys.stderr.write("no such run")
+        sys.exit(1)
+    print(json.dumps(row))
+else:
+    sys.stderr.write("unexpected gh call")
+    sys.exit(1)
 '''
         gh = self.bindir / "gh"
         gh.write_text(src)
@@ -148,6 +214,8 @@ elif args[:2] == ["pr", "merge"]:
     def sync(self):
         (self.bindir / "gh_state.json").write_text(json.dumps(
             {"head": self.head_json, "rollup": self.rollup, "merge": self.merge_state, "base": self.base,
+             "pr_state": self.pr_state, "views_script": self.views_script,
+             "merge_moves": self.merge_moves, "runs": self.runs,
              "rollup_later": self.rollup_later, "head_later": self.head_later, "bump_main": self.bump_main,
              "bump_server": self.bump_server}))
 
@@ -1645,3 +1713,310 @@ class TestPrivateManifest:
         d = repo.decide()
         assert not marker.exists(), "код из head исполнился"
         assert not d.allowed and any("импортирует из рабочего каталога" in r for r in d.reasons)
+
+
+class TestMergeQueue:
+    """Очередь на слияние: один замок flock на репозиторий GitHub в папке состояния
+    hw-review; gh и hw-ci подменяются, замок настоящий."""
+
+    def lock_path(self, repo):
+        return hw_merge.queue_lock_path(repo.path)
+
+    def holder(self, repo, tmp_path, content=None):
+        """Отдельный процесс держит замок очереди, пока не появится файл release
+        (но не дольше 120 секунд, чтобы не оставлять сирот при падении теста)."""
+        path = self.lock_path(repo)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        release = tmp_path / "release"
+        payload = json.dumps(content) if content is not None else ""
+        script = (
+            "import fcntl, os, time\n"
+            f"fd = os.open({str(path)!r}, os.O_RDWR | os.O_CREAT, 0o600)\n"
+            "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+            "os.ftruncate(fd, 0)\n"
+            f"os.write(fd, {payload!r}.encode())\n"
+            f"open({str(tmp_path / 'held')!r}, 'w').close()\n"
+            "deadline = time.time() + 120\n"
+            f"while not os.path.exists({str(release)!r}) and time.time() < deadline:\n"
+            "    time.sleep(0.05)\n"
+        )
+        return subprocess.Popen([sys.executable, "-c", script]), release
+
+    def wait_marker(self, tmp_path):
+        for _ in range(400):
+            if (tmp_path / "held").exists():
+                return
+            time.sleep(0.05)
+        assert (tmp_path / "held").exists(), "держатель не взял замок"
+
+    def ci_env(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HW_GH_BUDGET_STATE", str(tmp_path / "budget.json"))
+        monkeypatch.setenv("HW_CI_OUT", str(tmp_path / "ci-out"))
+
+    def calls(self, repo):
+        # sync() не пишет "calls": пусто, пока ни один gh-вызов не случился
+        return json.loads((repo.bindir / "gh_state.json").read_text()).get("calls", [])
+
+    def test_second_apply_refuses_while_the_lock_is_held(self, repo, tmp_path, capsys):
+        holder, release = self.holder(repo, tmp_path, content={"pr": 777, "at": "2026-12-28T12:00:00"})
+        try:
+            self.wait_marker(tmp_path)
+            rc = hw_merge.main(["--repo", str(repo.path), "--pr", "625", "--apply"])
+            out = capsys.readouterr().out
+            assert rc == 1 and "PR 777" in out and "12:00" in out and "--wait" in out
+            assert self.calls(repo) == []  # ни одного вызова gh, слияния нет
+        finally:
+            release.write_text("")
+            holder.wait(timeout=30)
+
+    def test_busy_message_survives_broken_lock_content(self, repo, tmp_path, capsys):
+        holder, release = self.holder(repo, tmp_path, content="не JSON {")
+        try:
+            self.wait_marker(tmp_path)
+            rc = hw_merge.main(["--repo", str(repo.path), "--pr", "625", "--apply"])
+            out = capsys.readouterr().out
+            assert rc == 1 and "занята" in out and "--wait" in out and self.calls(repo) == []
+        finally:
+            release.write_text("")
+            holder.wait(timeout=30)
+
+    def test_wait_without_apply_is_a_usage_error(self, repo):
+        with pytest.raises(SystemExit) as caught:
+            hw_merge.main(["--repo", str(repo.path), "--pr", "625", "--wait"])
+        assert caught.value.code == 2
+
+    def test_observe_never_takes_the_lock(self, repo, capsys):
+        repo.commit("2\n")
+        repo.receipt(repo.head)
+        assert hw_merge.main(["--repo", str(repo.path), "--pr", "625"]) == 0
+        assert not hw_merge.QUEUE_DIR.exists()
+
+    def test_review_refusal_does_not_take_the_queue(self, repo, capsys):
+        repo.commit("2\n")  # квитанции нет
+        rc = hw_merge.main(["--repo", str(repo.path), "--pr", "625", "--apply", "--wait"])
+        out = capsys.readouterr().out
+        assert rc == 1 and any("квитанци" in x for x in out.splitlines())
+        assert not hw_merge.QUEUE_DIR.exists()  # очередь не занималась
+        assert [c[:2] for c in self.calls(repo)] == [["pr", "view"]]
+
+    @pytest.mark.parametrize("conclusion", ["FAILURE", "SKIPPED"])
+    def test_red_ci_refused_before_the_queue(self, repo, capsys, conclusion):
+        repo.commit("2\n")
+        repo.receipt(repo.head)
+        repo.rollup = [check("tests", conclusion=conclusion), check("guards")]
+        repo.sync()
+        rc = hw_merge.main(["--repo", str(repo.path), "--pr", "625", "--apply", "--wait"])
+        out = capsys.readouterr().out
+        assert rc == 1 and f"tests={conclusion.lower()}" in out
+        assert not hw_merge.QUEUE_DIR.exists()
+        assert [c[:2] for c in self.calls(repo)] == [["pr", "view"]]
+
+    @pytest.mark.parametrize("merge_state,pr_state,word", [
+        ("DIRTY", "OPEN", "конфликт"),
+        ("CLEAN", "CLOSED", "не открыт"),
+        ("DRAFT", "DRAFT", "не открыт"),
+    ])
+    def test_dirty_or_closed_pr_refused_before_the_queue(self, repo, capsys, merge_state, pr_state, word):
+        repo.commit("2\n")
+        repo.receipt(repo.head)
+        repo.merge_state, repo.pr_state = merge_state, pr_state
+        repo.sync()
+        rc = hw_merge.main(["--repo", str(repo.path), "--pr", "625", "--apply", "--wait"])
+        out = capsys.readouterr().out
+        assert rc == 1 and word in out
+        assert not hw_merge.QUEUE_DIR.exists()
+
+    def test_wait_waits_for_the_holder_and_merges(self, repo, tmp_path, monkeypatch):
+        self.ci_env(monkeypatch, tmp_path)
+        repo.commit("2\n")
+        repo.receipt(repo.head)
+        holder, release = self.holder(repo, tmp_path, content={"pr": 777, "at": "2026-12-28T12:00:00"})
+        self.wait_marker(tmp_path)
+        proc = subprocess.Popen(
+            [sys.executable, "-u", "-c",
+             "import sys; from pathlib import Path; sys.path.insert(0, sys.argv.pop(1)); import hw_merge; "
+             "hw_merge.QUEUE_DIR = Path(sys.argv.pop(1)); sys.exit(hw_merge.main())",
+             str(TOOLS), str(hw_merge.QUEUE_DIR), "--repo", str(repo.path), "--pr", "625", "--apply", "--wait"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            import select
+            readable, _, _ = select.select([proc.stdout], [], [], 60)
+            assert readable, "ожидающий hw-merge не напечатал, кого ждёт"
+            line = proc.stdout.readline()
+            assert line.startswith("ждёт очередь на слияние") and "PR 777" in line
+            release.write_text("")
+            assert holder.wait(timeout=60) == 0
+            rest = proc.communicate(timeout=120)[0]
+            assert proc.returncode == 0 and "можно слить" in rest
+            assert ["pr", "merge"] in [c[:2] for c in self.calls(repo)]
+        finally:
+            release.write_text("")
+            holder.wait(timeout=60)
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=30)
+
+    def test_killed_holder_frees_the_queue(self, repo, tmp_path, capsys):
+        repo.commit("2\n")
+        repo.receipt(repo.head)
+        holder, release = self.holder(repo, tmp_path)
+        try:
+            self.wait_marker(tmp_path)
+            holder.kill()  # SIGKILL: замок снимает ядро
+            holder.wait(timeout=30)
+            rc = hw_merge.main(["--repo", str(repo.path), "--pr", "625", "--apply"])
+            out = capsys.readouterr().out
+            assert rc == 0 and "можно слить" in out
+            assert self.calls(repo)[-1][:2] == ["pr", "merge"]
+        finally:
+            release.write_text("")
+            holder.wait(timeout=30)
+
+    def server_main_moves(self, repo):
+        tree = repo.git("rev-parse", "main^{tree}")
+        repo.git("update-ref", "refs/heads/main", repo.git("commit-tree", tree, "-p", "main", "-m", "moved"))
+
+    @pytest.mark.parametrize("moments,rounds", [
+        (["before"], 1), (["ci"], 2), (["decide"], 2), (["merge"], 2),
+        (["before", "ci", "decide", "merge"], 3)])  # уход на decide и сразу на merge — одна попытка
+    @pytest.mark.parametrize("merge_state", ["UNKNOWN", "BEHIND", "BLOCKED"])
+    def test_main_moving_at_any_moment_is_retried(self, repo, capsys, monkeypatch, moments, rounds, merge_state):
+        """Когда бы main ни ушла и что бы ни отвечал GitHub, ветка обновляется, ждёт CI своей
+        новой головы и сливается один раз; сервер отставшую голову не принимает."""
+        repo.commit("2\n")
+        repo.receipt(repo.head)
+        repo.merge_state = merge_state
+        repo.sync()
+        left, waits = list(moments), []
+
+        def moving(moment, call):
+            def wrapped(*args, **kwargs):
+                if moment in left:
+                    left.remove(moment)
+                    self.server_main_moves(repo)
+                return call(*args, **kwargs)
+            return wrapped
+
+        monkeypatch.setattr(hw_merge, "merge_in_queue", moving("before", hw_merge.merge_in_queue))
+        monkeypatch.setattr(hw_merge, "wait_for_ci", moving("ci", lambda path, head: waits.append(head)))
+        monkeypatch.setattr(hw_merge, "decide", moving("decide", hw_merge.decide))
+        monkeypatch.setattr(hw_merge, "recheck_and_merge", moving("merge", hw_merge.recheck_and_merge))
+        rc = hw_merge.main(["--repo", str(repo.path), "--pr", "625", "--apply", "--wait"])
+        assert rc == 0, capsys.readouterr().out
+        assert left == [] and len(waits) == rounds
+        last = self.calls(repo)[-1]
+        assert last[:2] == ["pr", "merge"] and last[-1] == waits[-1] == repo.git("rev-parse", "HEAD")
+        repo.git("merge-base", "--is-ancestor", "main", waits[-1])
+
+    def test_merge_failure_when_main_moved_retries_once(self, repo, capsys, monkeypatch, tmp_path):
+        self.ci_env(monkeypatch, tmp_path)
+        repo.commit("2\n")
+        repo.receipt(repo.head)
+        repo.merge_moves = 1  # первое слияние проваливается, серверная main уходит вперёд
+        repo.sync()
+        rc = hw_merge.main(["--repo", str(repo.path), "--pr", "625", "--apply", "--wait"])
+        out = capsys.readouterr().out
+        assert rc == 0 and "можно слить" in out
+        merges = [c for c in self.calls(repo) if c[:2] == ["pr", "merge"]]
+        assert len(merges) == 2  # вторая попытка после ухода main
+
+    @pytest.mark.parametrize("reviewed", [True, False])
+    def test_head_pushed_during_ci_waits_for_its_own_ci(self, repo, capsys, monkeypatch, reviewed):
+        repo.commit("2\n")
+        old = repo.head
+        repo.receipt(old)
+        repo.commit("3\n")
+        new = repo.head
+        if reviewed:
+            repo.receipt(new)
+        repo.views_script = [{"head": old}, {"head": old}]  # допуск и начало попытки, дальше — новая голова
+        repo.head_json = new
+        repo.sync()
+        waits = []
+        monkeypatch.setattr(hw_merge, "wait_for_ci", lambda path, head: waits.append(head))
+        rc = hw_merge.main(["--repo", str(repo.path), "--pr", "625", "--apply", "--wait"])
+        assert (rc, waits) == ((0, [old, new]) if reviewed else (1, [old]))
+        assert (["pr", "merge"] in [c[:2] for c in self.calls(repo)]) is reviewed
+
+    def test_override_without_two_returns_does_not_take_the_queue(self, repo, capsys):
+        repo.commit("2\n")
+        rc = hw_merge.main(["--repo", str(repo.path), "--pr", "625", "--apply", "--wait", "--override", "ок"])
+        assert rc == 1 and not hw_merge.QUEUE_DIR.exists()
+
+    def test_ci_wait_ignores_foreign_gh_repo(self, repo, monkeypatch):
+        monkeypatch.setenv("GH_REPO", "other/repo")
+        seen = []
+        monkeypatch.setattr(hw_merge.subprocess, "run",
+                            lambda argv, **kw: seen.append(kw["env"]) or subprocess.CompletedProcess(argv, 0))
+        hw_merge.wait_for_ci(repo.path, "a" * 40)
+        assert len(seen) == 1 and "GH_REPO" not in seen[0]
+
+    def test_queue_lock_does_not_depend_on_state_or_url_form(self, repo, monkeypatch):
+        urls = ["git@github.com:Org/repo.git", "https://github.com/org/repo", "https://github.com/org/repo.git/",
+                "https://user:x@github.com/org/repo.git", "ssh://git@github.com:22/org/repo.git"]
+        paths = set()
+        for n, url in enumerate(urls):
+            monkeypatch.setenv("HW_REVIEW_STATE", f"/tmp/s{n}")
+            monkeypatch.setattr(hw_merge, "_try_git", lambda *a, url=url: url)
+            paths.add(hw_merge.queue_lock_path(repo.path))
+        assert len(paths) == 1
+
+    def test_new_head_without_ci_yet_is_not_ready(self, repo, monkeypatch):
+        repo.commit("2\n")
+        repo.views_script = [{"rollup": []}, {}]
+        repo.sync()
+        slept = []
+        monkeypatch.setattr(hw_merge.time, "sleep", slept.append)
+        assert hw_merge.update_branch_head(repo.path, 625, "0" * 40) == repo.head
+        assert len(slept) == 1
+
+    def test_attempts_exhausted_after_five_retries(self, repo, capsys, monkeypatch, tmp_path):
+        self.ci_env(monkeypatch, tmp_path)
+        repo.commit("2\n")
+        repo.receipt(repo.head)
+        repo.merge_moves = 9  # main уходит при каждом слиянии
+        repo.sync()
+        rc = hw_merge.main(["--repo", str(repo.path), "--pr", "625", "--apply", "--wait"])
+        out = capsys.readouterr().out
+        assert rc == 1 and "попыток" in out
+        merges = [c for c in self.calls(repo) if c[:2] == ["pr", "merge"]]
+        assert len(merges) == hw_merge.QUEUE_ATTEMPTS
+
+    @pytest.mark.parametrize("verdict,allowed", [("FAILURE", False), ("SUCCESS", True)])
+    def test_rollup_not_the_waiter_decides_on_ci(self, repo, capsys, monkeypatch, tmp_path, verdict, allowed):
+        """Отменённый старый запуск видит только hw-ci: годный PR он не блокирует, красный rollup — да."""
+        self.ci_env(monkeypatch, tmp_path)
+        repo.commit("2\n")
+        repo.receipt(repo.head)
+        repo.runs = [run_row(2), run_row(1, conclusion="cancelled")]
+        done = [check("tests", conclusion=verdict), check("guards")]
+        repo.views_script = [{}, {}, {"rollup": done}, {"rollup": done}, {"rollup": done}]
+        repo.sync()
+        rc = hw_merge.main(["--repo", str(repo.path), "--pr", "625", "--apply", "--wait"])
+        assert (rc == 0) is allowed, capsys.readouterr().out
+        assert (["pr", "merge"] in [c[:2] for c in self.calls(repo)]) is allowed
+
+    def test_red_ci_under_the_lock_refuses_and_frees_the_lock(self, repo, capsys, monkeypatch, tmp_path):
+        self.ci_env(monkeypatch, tmp_path)
+        repo.commit("2\n")
+        repo.receipt(repo.head)
+        repo.views_script = [{}, {}, {"rollup": [check("tests", conclusion="FAILURE"), check("guards")]}]
+        repo.sync()
+        rc = hw_merge.main(["--repo", str(repo.path), "--pr", "625", "--apply", "--wait"])
+        out = capsys.readouterr().out
+        assert rc == 1 and "CI tests: FAILURE" in out
+        assert ["pr", "merge"] not in [c[:2] for c in self.calls(repo)]
+        fd = os.open(self.lock_path(repo), os.O_RDWR)  # замок свободен
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+
+    def test_worktrees_of_one_repository_share_the_queue_lock(self, repo, tmp_path):
+        wt = tmp_path / "wt"
+        repo.git("worktree", "add", str(wt), "main")
+        assert hw_merge.queue_lock_path(wt) == self.lock_path(repo)
+        other_root = tmp_path / "other"
+        other_root.mkdir()
+        other = Repo(other_root, None)  # другой репозиторий: замок свой
+        assert hw_merge.queue_lock_path(other.path) != self.lock_path(repo)
