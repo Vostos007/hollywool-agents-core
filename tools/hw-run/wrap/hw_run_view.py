@@ -1225,6 +1225,14 @@ def _start_head_token(token: str) -> str:
     return token if re.fullmatch(r"[A-Za-z0-9-]{1,40}", token) else "<скрыто>"
 
 
+def _check_courier_option(name: str) -> None:
+    if name == "--role":
+        raise ViewError("Unknown --role. Send code or check separately to the Courier. "
+                        "Start the argument line with task and set --task-mode implementation or review.")
+    if name == "--repo":
+        raise ViewError("Unknown --repo for hw-run task. Use --workdir PATH after task.")
+
+
 def _check_task_flags(tokens: list[str]) -> None:
     """FAIL-04: неизвестный флаг строки `task …` — отказ плагина до вызова ядра, с ближайшим
     известным флагом в подсказке (`--cwd` → «может, --workdir?»). Сверяются только имена
@@ -1234,6 +1242,7 @@ def _check_task_flags(tokens: list[str]) -> None:
         if not re.match(r"^--?[A-Za-z]", token):
             continue
         name = token.split("=", 1)[0]
+        _check_courier_option(name)
         if name in TASK_FLAGS:
             continue
         prefixes = sorted(flag for flag in TASK_FLAGS if flag.startswith(name))
@@ -1303,7 +1312,8 @@ def cmd_start(args: argparse.Namespace) -> int:
     for arg in rest:
         sign = _forbidden_sign(arg)
         if sign is not None:
-            raise ViewError("недопустимые символы в аргументах запуска: знак " + _sign_name(sign))
+            raise ViewError("недопустимые символы в аргументах запуска: знак " + _sign_name(sign)
+                            + (". Use --prompt-file PATH for multiline or punctuated prompts." if sign == ";" else ""))
     while rest and (rest[0] in ("--label", "--task-id", "hw-run") or rest[0].startswith("--label=")):
         # необязательные метка и задача в начале строки, порядок любой; ведущее слово
         # hw-run (до или после метки и --task-id) снимается — строку часто копируют целиком
@@ -1348,6 +1358,7 @@ def cmd_start(args: argparse.Namespace) -> int:
     if not rest or rest[0] != "task":
         if not rest:
             raise ViewError("первым аргументом после -- должен быть task")
+        _check_courier_option(rest[0].split("=", 1)[0])
         raise ViewError(
             f"строка начинается с {_start_head_token(rest[0])}; ожидается [--label M] task …"
         )

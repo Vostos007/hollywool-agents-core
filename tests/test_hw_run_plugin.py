@@ -4672,3 +4672,17 @@ def test_stop_budget_numbers_live_in_one_place() -> None:
     assert view.JOB_WAIT_EXTRA_S == 600 and view.JOB_WAIT_DEFAULT_BUDGET_S == 4200
     instruction = (PLUGIN_DIR / "agents" / "hw-run-job.md").read_text(encoding="utf-8")
     assert "4200 с" in instruction and "600 с" in instruction
+
+
+@pytest.mark.parametrize(("args", "hint"), [
+    (["--role", "check", "task"], "--task-mode"),
+    (["task", "--role=check"], "separately"),
+    (["task", "--repo", "example"], "--workdir"),
+    (["task", "--agent", "fake-agent", "check a;b"], "--prompt-file"),
+])
+def test_courier_input_errors_explain_recovery_without_launch(fake_hw, tmp_path, args, hint):
+    done = run_view("start", "--", *args)
+    assert done.returncode == 2
+    assert hint in json.loads(done.stdout)["error"]
+    log = tmp_path / "fake_calls.log"
+    assert not log.exists() or not log.read_text()
