@@ -358,26 +358,30 @@ def _unconfirmed_receipt(night, repo, expected_sha, now, reason) -> dict:
     }
 
 
-def _find_run_in_window(repo: str, night: str) -> tuple[bool, dict | None]:
+def _find_run_in_window(repo: str, night: str) -> tuple[bool, dict | None, dict | None]:
     """Поиск уже созданного запуска ночи (ответ dispatch мог потеряться).
 
-    (ok, run): ok=False — gh run list не выполнен; run=None — подходящих нет.
+    (ok, run, daytime candidate): ok=False — gh run list не выполнен; run=None — подходящих нет.
     Берётся самый поздний запуск внутри окна ночи."""
     rc, out, _err = _run(_run_list_argv(repo), timeout=GH_TIMEOUT_S)
     if rc != 0:
-        return False, None
+        return False, None, None
     runs = _parse_runs(out)
     if runs is None:
-        return False, None
+        return False, None, None
     start, end = _night_window(night)
     best, best_at = None, None
+    day_start = start.replace(hour=WINDOW_END_HOUR)
+    daytime, daytime_at = None, None
     for run in runs:
         if not _usable(run):
             continue
         created = _created_at(run)
         if start <= created < end and (best_at is None or created > best_at):
             best, best_at = run, created
-    return True, best
+        elif day_start <= created < start and (daytime_at is None or created > daytime_at):
+            daytime, daytime_at = run, created
+    return True, best, daytime
 
 
 def _poll_new_run(repo: str, sent_at: datetime, budget_s: float,
@@ -541,7 +545,7 @@ def dispatch(now: datetime, repo: str = DEFAULT_REPO, *,
             print("dispatch: SHA main не получен (ls-remote и gh api не ответили) — "
                   "отказ без запуска", file=sys.stderr)
             return 1
-        ok, found = _find_run_in_window(repo_api, night)
+        ok, found, daytime = _find_run_in_window(repo_api, night)
         if not ok:
             print("dispatch: gh run list не выполнен — отказ без запуска "
                   "(нельзя исключить уже созданный прогон)", file=sys.stderr)
@@ -563,6 +567,16 @@ def dispatch(now: datetime, repo: str = DEFAULT_REPO, *,
             jobs_required = AGENTS_JOBS
         if jobs_required and receipt is None:
             reused = reuse_previous_night(directory, night, repo_api, expected, now, repo, jobs_required)
+            # A full manual run of this same nightly workflow can already cover
+            # main. A push, a PR result or a partial job list never qualifies.
+            if (not reused and daytime and daytime.get("status") == "completed"
+                    and daytime.get("conclusion") == "success" and daytime.get("headSha") == expected):
+                candidate = _receipt_from_run(night, repo, daytime, expected, now)
+                if (verified_unchanged_run(repo_api, expected, candidate,
+                                           lambda args: _run(args, timeout=GH_TIMEOUT_S),
+                                           repo, jobs_required) and _main_sha(repo) == expected):
+                    reused = {**candidate, "state": "reused", "verified_at": _to_paris(now).isoformat(),
+                              "note": "verified daytime full workflow on unchanged main"}
             if reused:
                 _write_json_private(receipt_path, reused)
                 print(f"Unchanged main {expected}, verified nightly run {reused['run_id']}")

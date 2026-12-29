@@ -786,3 +786,34 @@ def test_batch_matrix_requires_distinct_named_legs(monkeypatch, tmp_path):
         nd._write_json_private(path, {repo: invalid})
         with pytest.raises(ValueError):
             nd.batch_jobs()
+
+
+@pytest.mark.parametrize("case", ["green", "failed", "partial", "newer", "push", "prior-day", "changed"])
+def test_daytime_full_dispatch_only_reused_with_exact_coverage(monkeypatch, case):
+    day = dict(RUN_IN_WINDOW, databaseId=12000, status="completed",
+               createdAt="2026-12-09T15:00:00Z" if case == "prior-day" else "2026-12-10T15:00:00Z",
+               conclusion="failure" if case == "failed" else "success")
+    state = make_runner(monkeypatch, runs=[day], main_sha="b" * 40 if case == "changed" else SHA_A,
+                        on_workflow_run=lambda runs: runs.append(RUN_IN_WINDOW))
+    base = nd._run
+
+    def fake(argv, timeout=None):
+        if "runs?branch=main" in argv[2]:
+            latest = dict(id=12001 if case == "newer" else 12000, run_attempt=1,
+                          head_sha=SHA_A, head_branch="main", event="push" if case == "push" else "workflow_dispatch",
+                          status="completed", conclusion="success")
+            return 0, json.dumps({"workflow_runs": [latest]}), ""
+        if "/attempts/1/jobs" in argv[2]:
+            jobs = [dict(name=name, head_sha=SHA_A, status="completed", conclusion="success")
+                    for name in nd.AGENTS_JOBS]
+            if case == "partial":
+                jobs.pop()
+            return 0, json.dumps({"jobs": jobs, "total_count": len(jobs)}), ""
+        return base(argv, timeout)
+
+    monkeypatch.setattr(nd, "_run", fake)
+    assert nd.dispatch(NIGHT_0100, poll_interval_s=0, poll_budget_s=1) == 0
+    receipt = json.loads((agents_dir() / f"{NIGHT}.json").read_text())
+    assert (receipt["state"], receipt["run_id"]) == (
+        ("reused", 12000) if case == "green" else ("dispatched", 12345))
+    assert state.counters["workflow_run"] == int(case != "green")
