@@ -3783,29 +3783,40 @@ def test_scope_description_is_fixed_not_the_task_text(tmp_path, monkeypatch) -> 
 
 def test_scope_child_gets_found_runtime_dir(tmp_path, monkeypatch) -> None:
     """Находка ревью: доступность проверена по /run/user/<uid>, а дочерний systemd-run без
-    XDG_RUNTIME_DIR упадёт. Найденный каталог передаётся ребёнку одной переменной."""
+    XDG_RUNTIME_DIR упадёт. Найденный каталог передаётся ребёнку; для scope также
+    ставится HW_PERMIT_OWN_CGROUP=1 (задание идёт в hw-run-jobs.slice, вне orca-worker)."""
     view = load_view_module()
     monkeypatch.setattr(view, "_systemd_scope_available", lambda: True)
     monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    monkeypatch.delenv("HW_PERMIT_OWN_CGROUP", raising=False)
     monkeypatch.setattr(view.os, "getuid", lambda: 4242)
     rc, calls = _launch_recording(view, monkeypatch, tmp_path, None)
     assert rc == 0
     env = calls[0][1]["env"]
     assert env["XDG_RUNTIME_DIR"] == "/run/user/4242"
-    assert {k: v for k, v in env.items() if k != "XDG_RUNTIME_DIR"} == dict(os.environ)
+    assert env["HW_PERMIT_OWN_CGROUP"] == "1"
+    assert {k: v for k, v in env.items() if k not in ("XDG_RUNTIME_DIR", "HW_PERMIT_OWN_CGROUP")} == dict(os.environ)
 
 
 def test_scope_child_keeps_explicit_runtime_dir(tmp_path, monkeypatch) -> None:
     view = load_view_module()
     monkeypatch.setattr(view, "_systemd_scope_available", lambda: True)
     monkeypatch.setenv("XDG_RUNTIME_DIR", "/tmp/xdg-explicit")
+    monkeypatch.delenv("HW_PERMIT_OWN_CGROUP", raising=False)
     rc, calls = _launch_recording(view, monkeypatch, tmp_path, None)
-    assert rc == 0 and calls[0][1].get("env") in (None, dict(os.environ))  # явное значение не подменяется
+    assert rc == 0
+    assert calls[0][1]["env"]["XDG_RUNTIME_DIR"] == "/tmp/xdg-explicit"
+    assert calls[0][1]["env"]["HW_PERMIT_OWN_CGROUP"] == "1"
     monkeypatch.setattr(view, "_systemd_scope_available", lambda: False)
     monkeypatch.delenv("XDG_RUNTIME_DIR")
     (tmp_path / "plain" / "wrap").mkdir(parents=True)
     rc, calls = _launch_recording(view, monkeypatch, tmp_path / "plain", None)
-    assert rc == 0 and "env" not in calls[0][1]  # без среза окружение не трогается
+    assert rc == 0 and "env" not in calls[0][1]  # без среза и без HW_PERMIT_OWN_CGROUP окружение не трогается
+    # Если HW_PERMIT_OWN_CGROUP=1 был у родителя, при fallback без scope он снимается
+    monkeypatch.setenv("HW_PERMIT_OWN_CGROUP", "1")
+    (tmp_path / "plain2" / "wrap").mkdir(parents=True)
+    rc, calls = _launch_recording(view, monkeypatch, tmp_path / "plain2", None)
+    assert rc == 0 and "HW_PERMIT_OWN_CGROUP" not in calls[0][1]["env"]
 
 
 _SCOPE_REFUSAL = ("Failed to start transient scope unit: Unit hw-run-1-2.scope failed to start: "

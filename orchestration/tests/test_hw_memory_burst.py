@@ -98,15 +98,16 @@ def test_lease_applies_once_and_drains_at_fixed_expiry(rig):
 
 def test_ceiling_and_true_preimage_are_independent(rig):
     mod, host, lease = rig
-    host.baseline = host.values = {"high": 17*G, "max": 19*G}
+    host.baseline = host.values = {"high": 27*G, "max": 31*G}
     with pytest.raises(mod.Refused, match="fixed ceiling"):
         lease.request(admit, apply=True)
     assert host.timer is None and host.writes == []
-    host.baseline = {"high": 14*G, "max": 17*G}
+    # Текущая база orca-worker.service 24/28 GiB + 4 GiB = 28/32 GiB в пределах потолка 30/34 GiB
+    host.baseline = {"high": 24*G, "max": 28*G}
     host.values = host.baseline.copy()
-    host.current = 13*G
+    host.current = 20*G
     active = lease.request(lambda *a, **k: (True, "orca-worker.service"), apply=True)
-    assert active["effective"] == {"high": 18*G, "max": 21*G}
+    assert active["effective"] == {"high": 28*G, "max": 32*G}
     assert lease.restore(force=True)["effective"] == host.baseline
 
 

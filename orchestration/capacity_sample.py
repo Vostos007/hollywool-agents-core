@@ -74,15 +74,20 @@ CI_RUNNERS = ("github-runner.service", "github-runner-2.service", "github-runner
               "github-runner-router-2.service", "github-runner-router-3.service",
               "github-runner-router-4.service")
 GROUPS = ("orca-worker.service", "hw-run-jobs.slice", "ci-night-shift.service") + CI_RUNNERS
-EVENT_KEYS = ("high", "max")
+EVENT_KEYS = ("high", "max", "oom", "oom_kill")
 CPU_USAGE_KEY = "usage_usec"
-CPU_STAT_KEYS = ("usage_usec",)  # только потребление; остальное cpu.stat не нужно
+CPU_STAT_KEYS = ("usage_usec", "nr_throttled", "throttled_usec")
 PSI_RESOURCES = ("cpu", "memory", "io")
 PSI_LINES = ("some", "full")
 PERMIT_KINDS = ("tests", "lane", "review")
 DELTA_FIELDS = (("memory_events_high", "d_memory_events_high"),
                 ("memory_events_max", "d_memory_events_max"),
-                ("cpu_usage_usec", "d_cpu_usage_usec"))
+                ("memory_events_oom", "d_memory_events_oom"),
+                ("memory_events_oom_kill", "d_memory_events_oom_kill"),
+                ("cpu_usage_usec", "d_cpu_usage_usec"),
+                ("cpu_nr_throttled", "d_cpu_nr_throttled"),
+                ("cpu_throttled_usec", "d_cpu_throttled_usec"))
+VMSTAT_KEYS = ("pswpin", "pswpout")
 # поле pid и поле времени старта в status.json задания по состоянию (как пишет hw_run)
 JOB_PID_KEYS = {"running": ("pid", "pid_start"), "starting": ("runner_pid", "runner_start")}
 JOB_ACTIVE_TTL_S = 7 * 86400  # каталог, где ничего не менялось неделю, не читается
@@ -158,25 +163,44 @@ def _kv(text: str | None) -> dict[str, str]:
 # --- хост -----------------------------------------------------------------------
 
 
+def _psi_text(text: str | None) -> dict[str, dict[str, float]] | None:
+    lines: dict[str, dict[str, float]] = {}
+    for line in (text or "").splitlines():
+        fields = line.split()
+        if fields and fields[0] in PSI_LINES:
+            values = {}
+            for field in fields[1:]:
+                name, eq, value = field.partition("=")
+                if eq and name in ("avg10", "avg60"):
+                    try:
+                        values[name] = float(value)
+                    except ValueError:
+                        pass
+            lines[fields[0]] = values
+    return lines if all(name in lines for name in PSI_LINES) else None
+
+
 def _psi(proc: Path) -> dict[str, dict[str, dict[str, float]] | None]:
     """PSI хоста: для cpu/memory/io строки some и full, поля avg10 и avg60."""
-    out: dict[str, dict[str, dict[str, float]] | None] = {}
-    for res in PSI_RESOURCES:
-        lines: dict[str, dict[str, float]] = {}
-        for line in (_read(proc / "pressure" / res) or "").splitlines():
-            fields = line.split()
-            if fields and fields[0] in PSI_LINES:
-                values = {}
-                for field in fields[1:]:
-                    name, eq, value = field.partition("=")
-                    if eq and name in ("avg10", "avg60"):
-                        try:
-                            values[name] = float(value)
-                        except ValueError:
-                            pass
-                lines[fields[0]] = values
-        out[res] = lines if all(name in lines for name in PSI_LINES) else None
+    return {res: _psi_text(_read(proc / "pressure" / res)) for res in PSI_RESOURCES}
+
+
+def _vmstat(proc: Path, prev: dict | None) -> dict[str, int | None]:
+    """Счётчики swap-in/swap-out из /proc/vmstat и их дельты против прошлого снимка."""
+    raw = _kv(_read(proc / "vmstat", limit=262144))
+    out: dict[str, int | None] = {k: _int(raw.get(k)) for k in VMSTAT_KEYS}
+    prev_vm = prev.get("vmstat") if isinstance(prev, dict) and isinstance(prev.get("vmstat"), dict) else None
+    for k in VMSTAT_KEYS:
+        old = prev_vm.get(k) if prev_vm else None
+        new = out[k]
+        out[f"d_{k}"] = (new - old) if (old is not None and new is not None and new >= old) else None
     return out
+
+
+def _boot_id(proc: Path) -> str | None:
+    raw = _read(proc / "sys" / "kernel" / "random" / "boot_id", limit=128)
+    val = raw.strip() if raw else ""
+    return val if re.fullmatch(r"[0-9a-f-]{8,64}", val) else None
 
 
 def _meminfo(proc: Path) -> dict[str, int | None]:
@@ -245,11 +269,7 @@ def _deltas(current: dict, before: dict | None) -> dict[str, int | None]:
     return out
 
 
-def _group(name: str, cgroup_root: Path, user_slice: Path, prev: dict | None) -> dict | None:
-    """Счётчики группы; None — группы нет (ci-night-shift днём, раннер не запущен)."""
-    directory = _group_dir(name, cgroup_root, user_slice)
-    if directory is None:
-        return None
+def _read_cgroup_dir(directory: Path, before: dict | None) -> dict | None:
     fd = _open_dir(directory)
     if fd is None:  # исчез или заменён не каталогом между поиском и открытием
         return None
@@ -258,8 +278,12 @@ def _group(name: str, cgroup_root: Path, user_slice: Path, prev: dict | None) ->
         read = lambda filename: _read_at(fd, filename)
         events = {key: _int(value) for key, value in _kv(read("memory.events")).items() if key in EVENT_KEYS}
         high, limit = read("memory.high"), read("memory.max")
-        cpu = _kv(read("cpu.stat")).get(CPU_USAGE_KEY)
+        cpu_kv = _kv(read("cpu.stat"))
         current = read("memory.current")
+        cg_psi = {
+            "cpu": _psi_text(read("cpu.pressure")),
+            "memory": _psi_text(read("memory.pressure")),
+        }
         # значения прочтены из одного каталога (дескриптор); если по имени сейчас другой
         # каталог, группу пересоздали или подменили во время чтения — разниц нет
         moved = _dir_inode(fd) != inode or _inode(directory) != inode
@@ -271,13 +295,31 @@ def _group(name: str, cgroup_root: Path, user_slice: Path, prev: dict | None) ->
         "memory_current": _int(current),
         "memory_high": None if high is None or high.strip() == "max" else _int(high),
         "memory_max": None if limit is None or limit.strip() == "max" else _int(limit),
-        "cpu_usage_usec": _int(cpu),
+        "cpu_usage_usec": _int(cpu_kv.get(CPU_USAGE_KEY)),
+        "cpu_nr_throttled": _int(cpu_kv.get("nr_throttled")),
+        "cpu_throttled_usec": _int(cpu_kv.get("throttled_usec")),
+        "psi": cg_psi,
     }
     for key in EVENT_KEYS:
         out[f"memory_events_{key}"] = events.get(key)
-    before = (prev or {}).get("groups", {}).get(name) if isinstance(prev, dict) and not moved else None
-    out.update(_deltas(out, before))
+    out.update(_deltas(out, before if not moved else None))
     return out
+
+
+def _group(name: str, cgroup_root: Path, user_slice: Path, prev: dict | None) -> dict | None:
+    """Счётчики группы; None — группы нет (ci-night-shift днём, раннер не запущен)."""
+    directory = _group_dir(name, cgroup_root, user_slice)
+    if directory is None:
+        return None
+    before = (prev or {}).get("groups", {}).get(name) if isinstance(prev, dict) else None
+    return _read_cgroup_dir(directory, before)
+
+
+def _ancestors(cgroup_root: Path, user_slice: Path, prev: dict | None) -> dict[str, dict | None]:
+    """Снимок родительского user-<uid>.slice (предок hw-run-jobs.slice и сеансов)."""
+    parent = user_slice.parent
+    before = (prev or {}).get("ancestors", {}).get("user_slice") if isinstance(prev, dict) else None
+    return {"user_slice": _read_cgroup_dir(parent, before) if parent.is_dir() else None}
 
 
 # --- задания hw-run и слоты hw-permit -------------------------------------------
@@ -329,19 +371,10 @@ def _process_alive(proc: Path, pid: object, expected_start: object) -> bool:
         return False
 
 
-def _hw_run(jobs_root: Path, cgroup_root: Path, user_slice: Path, proc: Path = PROC,
-            now: datetime | None = None, ttl_s: float = JOB_ACTIVE_TTL_S) -> dict:
-    """Идущие задания — по status.json, без argv; срезы — по каталогу среза.
-
-    running и starting считаются живыми только при живом pid с записанным
-    временем старта (runner_pid/runner_start у starting, pid/pid_start у
-    running): иначе мёртвое задание, зомби или повторно занятый pid выдаёт
-    ложное «идёт». Запись с state не строкой — нечитаемая. Каталоги, где
-    ничего не менялось дольше ttl_s (status.json переписывается при каждой
-    смене состояния), не читаются — их число растёт с историей; пропущенные
-    посчитаны отдельно.
-    """
-    running = unreadable = stale = 0
+def _hw_run_detailed(jobs_root: Path, cgroup_root: Path, user_slice: Path, proc: Path = PROC,
+                     now: datetime | None = None, ttl_s: float = JOB_ACTIVE_TTL_S) -> tuple[dict, dict]:
+    """Идущие задания — по status.json, без argv; раздельно running и starting."""
+    running_only = starting_only = unreadable = stale = 0
     cutoff = (now or datetime.now(UTC)).timestamp() - ttl_s
     try:
         entries = list(os.scandir(jobs_root))
@@ -373,14 +406,26 @@ def _hw_run(jobs_root: Path, cgroup_root: Path, user_slice: Path, proc: Path = P
             unreadable += 1
             continue
         pid_key, start_key = JOB_PID_KEYS.get(state, (None, None))
-        if pid_key is not None:
-            running += _process_alive(proc, status.get(pid_key), status.get(start_key))
+        if pid_key is not None and _process_alive(proc, status.get(pid_key), status.get(start_key)):
+            if state == "running":
+                running_only += 1
+            else:
+                starting_only += 1
     jobs_slice = _group_dir("hw-run-jobs.slice", cgroup_root, user_slice)
     try:
         scopes = sum(1 for entry in os.scandir(jobs_slice) if entry.name.startswith("hw-run-") and entry.name.endswith(".scope")) if jobs_slice else 0
     except OSError:
         scopes = 0
-    return {"jobs_running": running, "jobs_unreadable": unreadable, "scopes": scopes, "jobs_stale": stale}
+    summary = {"jobs_running": running_only + starting_only, "jobs_unreadable": unreadable,
+               "scopes": scopes, "jobs_stale": stale}
+    detail = {"running": running_only, "starting": starting_only}
+    return summary, detail
+
+
+def _hw_run(jobs_root: Path, cgroup_root: Path, user_slice: Path, proc: Path = PROC,
+            now: datetime | None = None, ttl_s: float = JOB_ACTIVE_TTL_S) -> dict:
+    summary, _ = _hw_run_detailed(jobs_root, cgroup_root, user_slice, proc, now, ttl_s)
+    return summary
 
 
 def _permit_kind(report: object) -> dict:
@@ -403,29 +448,46 @@ def _permit_kind(report: object) -> dict:
             "reason": None if parsed else "unreadable"}
 
 
-def _hw_permit(permit_script: Path | None = None, timeout_s: float = PERMIT_TIMEOUT_S) -> dict | None:
-    """По видам слотов — записей удержания видно, из `hw-permit status --safe-json` (только чтение).
+def _hw_permit_detailed(permit_script: Path | None = None,
+                        timeout_s: float = PERMIT_TIMEOUT_S) -> tuple[dict | None, int | None]:
+    """По видам слотов — записей удержания видно, плюс число подтверждённо живых ждущих.
 
     Обычный status чистит мёртвые записи и ждущих — это побочный эффект, здесь
-    запрещённый. None — скрипт не ответил за timeout_s или ответил не тем.
+    запрещённый. (None, None) — скрипт не ответил за timeout_s или ответил не тем.
     """
     script = permit_script or PERMIT_SCRIPT
     if not script.is_file():
-        return None
+        return None, None
     try:
         done = subprocess.run([sys.executable, str(script), "status", "--safe-json"],
                               capture_output=True, text=True, timeout=timeout_s, check=False)
     except (OSError, subprocess.SubprocessError):
-        return None
+        return None, None
     try:
         data = json.loads(done.stdout) if done.returncode == 0 else None
         kinds = data["kinds"]
         out = {kind: _permit_kind(kinds.get(kind)) for kind in PERMIT_KINDS}
         out["waiting"] = sum(len(report["waiting"]) for report in kinds.values()
                              if isinstance(report, dict) and isinstance(report.get("waiting"), list))
+        waiting_alive = sum(
+            1
+            for report in kinds.values()
+            if isinstance(report, dict) and isinstance(report.get("waiting"), list)
+            for item in report["waiting"]
+            if isinstance(item, dict) and item.get("process_state") == "alive"
+        )
     except (TypeError, KeyError, AttributeError, ValueError):
-        return None
-    return out
+        return None, None
+    return out, waiting_alive
+
+
+def _hw_permit(permit_script: Path | None = None, timeout_s: float = PERMIT_TIMEOUT_S) -> dict | None:
+    """По видам слотов — записей удержания видно, из `hw-permit status --safe-json` (только чтение).
+
+    Обычный status чистит мёртвые записи и ждущих — это побочный эффект, здесь
+    запрещённый. None — скрипт не ответил за timeout_s или ответил не тем.
+    """
+    return _hw_permit_detailed(permit_script, timeout_s)[0]
 
 
 def _cpu_seconds() -> float:
@@ -448,18 +510,27 @@ def take_sample(proc: Path = PROC, cgroup_root: Path = CGROUP_ROOT, user_slice: 
         paris = now.astimezone(ZoneInfo(PARIS)) if ZoneInfo else None
     except (KeyError, ValueError):  # нет базы tzdata — честный null вместо выдуманного смещения
         paris = None
+    hw_run_summary, jobs_detail = _hw_run_detailed(
+        jobs_root if jobs_root is not None else _jobs_root(), cgroup_root, user_slice, proc, now
+    )
+    hw_permit_summary, permit_waiting_alive = _hw_permit_detailed(permit_script, permit_timeout_s)
     sample = {
         "schema": SCHEMA,
         "ts_utc": now.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "ts_paris": paris.isoformat(timespec="seconds") if paris else None,
         "paris_hour": paris.hour if paris else None,
+        "boot_id": _boot_id(proc),
         "psi": _psi(proc),
         "mem": _meminfo(proc),
+        "vmstat": _vmstat(proc, prev),
         "loadavg": _loadavg(proc),
         "nproc": nproc if nproc is not None else os.cpu_count(),
         "groups": {name: _group(name, cgroup_root, user_slice, prev) for name in GROUPS},
-        "hw_run": _hw_run(jobs_root if jobs_root is not None else _jobs_root(), cgroup_root, user_slice, proc, now),
-        "hw_permit": _hw_permit(permit_script, permit_timeout_s),
+        "ancestors": _ancestors(cgroup_root, user_slice, prev),
+        "hw_run": hw_run_summary,
+        "jobs_detail": jobs_detail,
+        "hw_permit": hw_permit_summary,
+        "permit_waiting_alive": permit_waiting_alive,
     }
     sample["cpu_sec"] = round(_cpu_seconds() - started, 3)
     return sample

@@ -1490,13 +1490,33 @@ def _record(**fields) -> dict:
 
 
 _HW_RUN_JOB_ID_RE = re.compile(r"job-[0-9TZ-]+-[0-9a-f]{4,}")  # формат генератора job_id в hw-run
+_WAIT_REASON_KEYS = frozenset({
+    "slot_full", "reservation", "cpu_psi", "host_memory", "cgroup_memory",
+    "io_psi", "load", "repo_limit", "priority",
+})
 
 
-def _log_slot_wait(kind: str, waited_s: int, granted: bool, slot_dir: Path | None = None) -> None:
+def _sanitize_wait_reasons(reasons: dict[str, float | int] | None) -> dict[str, int] | None:
+    """Оставить только allowlist машинных кодов причин ожидания с целыми секундами > 0."""
+    if not isinstance(reasons, dict):
+        return None
+    clean: dict[str, int] = {}
+    for key, val in reasons.items():
+        if key not in _WAIT_REASON_KEYS or isinstance(val, bool) or not isinstance(val, (int, float)):
+            continue
+        sec = int(round(val))
+        if sec > 0:
+            clean[key] = sec
+    return clean or None
+
+
+def _log_slot_wait(kind: str, waited_s: int, granted: bool, slot_dir: Path | None = None,
+                   reasons: dict[str, float | int] | None = None) -> None:
     """Строка в waits.jsonl рядом с файлами permit (аудит П7): сколько этот процесс
-    ждал слот вида kind, с job_id из HW_RUN_JOB_ID (ставит hw-run, чужой формат — null)
-    и repo — короткое имя репозитория, без путей (возврат 1 Codex). Только kind/repo
-    из задания, без команд и прочего окружения; ensure_ascii — наружу идёт ASCII.
+    ждал слот вида kind, с job_id из HW_RUN_JOB_ID (ставит hw-run, чужой формат — null),
+    repo — короткое имя репозитория без путей (возврат 1 Codex) и опциональной
+    разбивкой reasons (allowlist кодов -> секунды ожидания). Только kind/repo/reasons,
+    без команд и прочего окружения; ensure_ascii — наружу идёт ASCII.
     Журнал — наблюдение: не ломает выдачу слота; на пути выдачи от него остаётся
     только запуск потока (_log_slot_wait_bg), сама запись идёт в потоке (возврат 1–4).
     Открытие неблокирующее (FIFO без читателя не вешает), файл после открытия — только
@@ -1506,6 +1526,7 @@ def _log_slot_wait(kind: str, waited_s: int, granted: bool, slot_dir: Path | Non
     try:
         repo, _run = _my_repo_run()
         job_id = os.environ.get("HW_RUN_JOB_ID") or ""
+        clean_reasons = _sanitize_wait_reasons(reasons)
         row = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "kind": str(kind)[:64],
@@ -1513,6 +1534,7 @@ def _log_slot_wait(kind: str, waited_s: int, granted: bool, slot_dir: Path | Non
             "repo": repo.strip().rsplit("/", 1)[-1][:64] or None,
             "waited_s": max(0, int(waited_s)),
             "granted": bool(granted),
+            **({"reasons": clean_reasons} if clean_reasons else {}),
         }
         payload = (json.dumps(row, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8")
         try:
@@ -1539,15 +1561,16 @@ def _log_slot_wait(kind: str, waited_s: int, granted: bool, slot_dir: Path | Non
         pass
 
 
-def _log_slot_wait_bg(kind: str, waited_s: int, granted: bool) -> None:
+def _log_slot_wait_bg(kind: str, waited_s: int, granted: bool,
+                      reasons: dict[str, float | int] | None = None) -> None:
     """Наблюдение в стороне от выдачи (возврат 2 Codex): строку журнала пишет
     поток-демон, выдача слота и отказ по таймауту не ждут записи (только запуск потока); поток делает
     одну попытку записи и завершается, сбои глотает сама запись. Обрыв потока при
     выходе процесса — обрубок строки, читатели битые строки пропускают."""
     try:  # нельзя завести поток (лимит потоков/памяти) — строки нет, выдача не ломается
-        # каталог снимается здесь, в момент выдачи: поток не читает глобаль позже
-        # (подмена SLOT_DIR снята — строка ушла бы не туда, возврат 3 Codex)
-        threading.Thread(target=_log_slot_wait, args=(kind, waited_s, granted, SLOT_DIR),
+        # каталог и копия reasons снимаются здесь, в момент выдачи: поток не читает глобаль позже
+        reasons_copy = dict(reasons) if reasons else None
+        threading.Thread(target=_log_slot_wait, args=(kind, waited_s, granted, SLOT_DIR, reasons_copy),
                          name="hw-permit-waitlog", daemon=True).start()
     except Exception:  # noqa: BLE001 — журнал — наблюдение (возврат 3 Codex)
         pass
@@ -3015,6 +3038,52 @@ def _wait_reasons(kind, res, take_slot, fd, load_ok, load_limit,
     return why
 
 
+def _wait_reason_codes(kind, res, take_slot, fd, skip, load_ok,
+                       cpu_ok, io_ok, deferred, refused, serialized,
+                       turn_unavailable=False) -> list[str]:
+    """Машинные allowlist-коды причин ожидания для waits.jsonl из тех же решений acquire."""
+    codes: list[str] = []
+    if take_slot and fd is None:
+        codes.append("slot_full")
+        if skip:
+            codes.append("reservation")
+    if not load_ok and kind not in ("lane", "review"):
+        codes.append("load")
+    if not res["mem_ok"]:
+        codes.append("host_memory" if res["available_mb"] < MIN_AVAILABLE_MB else "cgroup_memory")
+    if not cpu_ok:
+        codes.append("cpu_psi")
+    if not io_ok:
+        codes.append("io_psi")
+    if deferred or serialized or turn_unavailable:
+        codes.append("priority")
+    if refused:
+        if refused == REFUSED_REPO_LIMIT:
+            codes.append("repo_limit")
+        elif refused == REFUSED_RESERVE:
+            if "host_memory" not in codes:
+                codes.append("host_memory")
+        elif refused in (REFUSED_URGENT_BUSY, REFUSED_URGENT_AHEAD):
+            if "priority" not in codes:
+                codes.append("priority")
+        elif refused == REFUSED_LOCK:
+            if "slot_full" not in codes:
+                codes.append("slot_full")
+    return codes
+
+
+def _scale_reason_secs(reason_counts: dict[str, int], total_rounds: int,
+                       waited_s: int) -> dict[str, int] | None:
+    """Перевести число кругов по причинам в измеренные секунды (без лишних вызовов monotonic)."""
+    if waited_s <= 0 or total_rounds <= 0 or not reason_counts:
+        return None
+    scaled: dict[str, int] = {}
+    for code, count in reason_counts.items():
+        if count > 0:
+            scaled[code] = max(1, round(count * waited_s / total_rounds))
+    return scaled or None
+
+
 def _arm_wait_signal(handler) -> list[int]:
     """Поставить обработчик на сигналы завершения со штатной реакцией (SIG_DFL).
 
@@ -3148,6 +3217,8 @@ def acquire(kind: str, cmd: list[str], announce=None, sleep=None, take_slot=True
     armed = _arm_wait_signal(_wait_interrupted)
     try:
         announced = None
+        reason_counts: dict[str, int] = {}
+        wait_rounds = 0
         while True:
             if spend_usd is not None and queue_place((time.monotonic() - started) / 60, spend_usd) == "cloud":
                 raise PermitCloud("ожидание превысило 10 минут: облако")
@@ -3251,7 +3322,11 @@ def acquire(kind: str, cmd: list[str], announce=None, sleep=None, take_slot=True
                                 granted_here = True
                         if granted_here:  # журнал и выход — вне замка допуска (возврат 1)
                             # запись — фоновым потоком (возврат 2): выдача не ждёт журнал
-                            _log_slot_wait_bg(kind, round(time.monotonic() - started), True)
+                            waited = round(time.monotonic() - started)
+                            _log_slot_wait_bg(
+                                kind, waited, True,
+                                _scale_reason_secs(reason_counts, wait_rounds, waited),
+                            )
                             return fd, index
                         # сирота в другом слоте: чистим, держателей перечитаем в следующем круге
                         reaped_late = _reap_blocking_orphans(kind, index)
@@ -3279,6 +3354,11 @@ def acquire(kind: str, cmd: list[str], announce=None, sleep=None, take_slot=True
             why = _wait_reasons(kind, res, take_slot, fd, load_ok, load_limit,
                                 cpu_ok, io_ok, deferred, refused[0] if refused else None, serialized)
             wait_state["why"] = why or None
+            round_codes = _wait_reason_codes(
+                kind, res, take_slot, fd, skip, load_ok,
+                cpu_ok, io_ok, deferred, refused[0] if refused else None, serialized,
+                turn_unavailable=turn_unavailable,
+            )
             if deadline is not None and time.monotonic() >= deadline:
                 if reaped_late:  # нагруженная машина съела срок на очистке: один круг сверх срока
                     reaped_late = False
@@ -3287,7 +3367,14 @@ def acquire(kind: str, cmd: list[str], announce=None, sleep=None, take_slot=True
                 holders = _slot_holders(kind)
                 ahead = _ahead(kind, waiter, serialize_ci=pressure_high and aged) if take_slot else 0
                 waited = round(time.monotonic() - started)
-                _log_slot_wait_bg(kind, waited, False)  # наблюдение — в потоке, отказ не ждёт
+                if waited > 0 and wait_rounds == 0 and round_codes:
+                    wait_rounds = 1
+                    for code in round_codes:
+                        reason_counts[code] = 1
+                _log_slot_wait_bg(
+                    kind, waited, False,
+                    _scale_reason_secs(reason_counts, wait_rounds, waited),
+                )  # наблюдение — в потоке, отказ не ждёт
                 raise PermitTimeout(
                     f"вид {kind}: ждали {waited} с (лимит {timeout_s} с), "
                     f"слот не выдан, команда не запускалась; держат: "
@@ -3339,6 +3426,10 @@ def acquire(kind: str, cmd: list[str], announce=None, sleep=None, take_slot=True
                 refresh_reservation(claim_token, kind=kind)
                 refreshed = time.monotonic()
             (sleep or time.sleep)(1.0)
+            if round_codes:
+                wait_rounds += 1
+                for code in round_codes:
+                    reason_counts[code] = reason_counts.get(code, 0) + 1
     finally:
         for signum in armed:
             _disarm_wait_signal(signum, _wait_interrupted)

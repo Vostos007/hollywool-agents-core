@@ -1,5 +1,7 @@
 [Unit]
 Description=HW capacity sample: один снимок нагрузки хоста в ряд hw-capacity (аудит П8/П15)
+OnSuccess=hw-capacity-ramp.service
+OnFailure=hw-capacity-ramp.service
 
 [Service]
 Type=oneshot

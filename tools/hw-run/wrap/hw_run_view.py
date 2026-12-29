@@ -1460,13 +1460,18 @@ def _launch(args: argparse.Namespace, rest: list[str], wrap_dir: Path) -> int:
             env = {**os.environ, "HW_RUN_LABEL": args.label}
         scoped = _systemd_scope_available()
         if scoped:
+            child_env = {**(env if env is not None else os.environ),
+                         "HW_PERMIT_OWN_CGROUP": "1"}
             if not os.environ.get("XDG_RUNTIME_DIR"):
                 # доступность проверена по /run/user/<uid>; без переменной дочерний
                 # systemd-run адрес менеджера не найдёт — передаём только её
-                env = {**(env if env is not None else os.environ),
-                       "XDG_RUNTIME_DIR": _user_manager_runtime_dir()}
+                child_env["XDG_RUNTIME_DIR"] = _user_manager_runtime_dir()
+            env = child_env
             argv = _scope_argv(argv, os.getpid())
         else:
+            if (env if env is not None else os.environ).get("HW_PERMIT_OWN_CGROUP") is not None:
+                env = {k: v for k, v in (env if env is not None else os.environ).items()
+                       if k != "HW_PERMIT_OWN_CGROUP"}
             # одна строка в stderr; stdout остаётся только JSON квитанции
             print("предупреждение: systemd-run --user недоступен, задание запущено в cgroup "
                   "этой сессии и погибнет при перезапуске Orca", file=sys.stderr)

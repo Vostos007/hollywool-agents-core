@@ -397,3 +397,51 @@ def test_sigterm_during_wait_leaves_one_line_and_signal_death(hw, tmp_path):
     assert "последняя причина: слоты заняты" in line
     announced = sink.read_text(encoding="utf-8")
     assert "жду слот tests" in announced  # ожидание было видно и до сигнала
+
+
+def test_wait_log_records_allowlisted_reasons_only(hw):
+    """P0 телеметрия: waits.jsonl принимает только allowlist-коды причин ожидания с секундами > 0."""
+    hw._log_slot_wait(
+        "lane", 15, True,
+        reasons={"cgroup_memory": 10.4, "cpu_psi": 5, "secret_cmd": 99, "load": 0, "priority": True},
+    )
+    rows = [json.loads(line) for line in waits_path().read_text(encoding="utf-8").splitlines()]
+    assert rows[-1]["reasons"] == {"cgroup_memory": 10, "cpu_psi": 5}
+    hw._log_slot_wait("lane", 0, True, reasons={"unknown": 5})
+    rows = [json.loads(line) for line in waits_path().read_text(encoding="utf-8").splitlines()]
+    assert "reasons" not in rows[-1]
+
+
+def test_acquire_timeout_writes_reason_codes_to_waits_jsonl(hw, monkeypatch):
+    """При таймауте acquire в waits.jsonl фиксируются измеренные секунды причин ожидания (без ложного priority=ci)."""
+    import io
+    now = [0.0]
+
+    def fake_monotonic():
+        return now[0]
+
+    def fake_sleep(sec):
+        now[0] += sec
+
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setattr(hw, "_my_priority", lambda: "local")
+    monkeypatch.setattr(hw.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(hw, "_slot_held_by_ancestor", lambda kind: None)
+    monkeypatch.setattr(hw, "_ahead", lambda kind, path, explicit_only=False, **kw: 0)
+    monkeypatch.setattr(hw, "resources", lambda kind=None: {
+        "load_ok": True, "load1": 1.0, "cores": 8, "mem_ok": False,
+        "available_mb": 30000, "available_mib": 30000, "cpu_ok": False,
+        "cpu_psi": 40.0, "io_ok": True, "io_psi": 0.0,
+    })
+    monkeypatch.setattr(hw, "_log_slot_wait_bg", lambda kind, w, g, reasons=None: hw._log_slot_wait(kind, w, g, reasons=reasons))
+    with pytest.raises(hw.PermitTimeout):
+        hw.acquire("lane", ["echo", "x"], take_slot=False, timeout_s=2.0, announce=io.StringIO(), sleep=fake_sleep)
+    rows = [json.loads(line) for line in waits_path().read_text(encoding="utf-8").splitlines()]
+    assert rows[-1]["granted"] is False
+    assert rows[-1]["waited_s"] == 2
+    assert rows[-1]["reasons"] == {"cgroup_memory": 2, "cpu_psi": 2}
+    # Проверка точного маппинга REFUSED_LOCK / REFUSED_URGENT / REFUSED_RESERVE
+    ok_res = {"mem_ok": True, "available_mb": 30000, "cpu_ok": True, "io_ok": True}
+    assert hw._wait_reason_codes("tests", ok_res, True, 3, (), True, True, True, False, hw.REFUSED_LOCK, False) == ["slot_full"]
+    assert hw._wait_reason_codes("tests", ok_res, True, 3, (), True, True, True, False, hw.REFUSED_URGENT_BUSY, False) == ["priority"]
+    assert hw._wait_reason_codes("tests", ok_res, True, 3, (), True, True, True, False, hw.REFUSED_RESERVE, False) == ["host_memory"]

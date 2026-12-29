@@ -589,3 +589,41 @@ def test_unit_runs_from_release_folder_not_session_checkout():
     unit = (REPO / "orchestration" / "systemd-user" / "hw-capacity-sample.service").read_text(encoding="utf-8")
     starts = [ln for ln in unit.splitlines() if ln.startswith("ExecStart=")]
     assert starts == ["ExecStart=/usr/bin/python3 %h/Dev/hollywool-agents-main-tools/orchestration/capacity_sample.py"]
+    assert "OnSuccess=hw-capacity-ramp.service" in unit
+    assert "OnFailure=hw-capacity-ramp.service" in unit
+
+
+def test_extended_telemetry_fields_for_autonomous_ramp(tree):
+    """P0 телеметрия: oom_kill, cpu throttling, per-cgroup PSI, vmstat, boot_id, user_slice ancestor, jobs_detail."""
+    _write(tree["proc"] / "vmstat", "nr_free_pages 10\npswpin 12\npswpout 34\n")
+    _write(tree["proc"] / "sys" / "kernel" / "random" / "boot_id", "11111111-2222-3333-4444-555555555555\n")
+    worker = tree["cgroup_root"] / "system.slice" / "orca-worker.service"
+    _write(worker / "cpu.pressure", PSI)
+    _write(worker / "memory.pressure", PSI)
+    anc = tree["cgroup_root"] / "user.slice" / f"user-{UID}.slice"
+    for name, val in {
+        "memory.current": "1000", "memory.high": "4000", "memory.max": "5000",
+        "memory.events": "low 0\nhigh 2\nmax 0\noom 0\noom_kill 0\n",
+        "cpu.stat": "usage_usec 100\nnr_throttled 3\nthrottled_usec 50\n",
+    }.items():
+        _write(anc / name, val)
+
+    first = _take(tree)
+    assert first["schema"] == 3
+    assert first["boot_id"] == "11111111-2222-3333-4444-555555555555"
+    assert first["vmstat"] == {"pswpin": 12, "pswpout": 34, "d_pswpin": None, "d_pswpout": None}
+    assert first["groups"]["orca-worker.service"]["memory_events_oom_kill"] == 0
+    assert first["groups"]["orca-worker.service"]["cpu_nr_throttled"] == 0
+    assert first["groups"]["orca-worker.service"]["psi"]["cpu"]["some"]["avg60"] == 6.14
+    assert first["ancestors"]["user_slice"]["memory_high"] == 4000
+    assert first["jobs_detail"] == {"running": 0, "starting": 0}
+
+    _write(tree["proc"] / "vmstat", "pswpin 15\npswpout 40\n")
+    _write(worker / "memory.events", "low 0\nhigh 4\nmax 1\noom 1\noom_kill 1\n")
+    _write(worker / "cpu.stat", "usage_usec 6000\nnr_throttled 2\nthrottled_usec 900\n")
+    second = _take(tree, prev=first)
+    assert second["vmstat"]["d_pswpin"] == 3 and second["vmstat"]["d_pswpout"] == 6
+    assert second["groups"]["orca-worker.service"]["d_memory_events_oom_kill"] == 1
+    assert second["groups"]["orca-worker.service"]["d_cpu_nr_throttled"] == 2
+    assert second["groups"]["orca-worker.service"]["d_cpu_throttled_usec"] == 900
+    assert second["ancestors"]["user_slice"]["d_memory_events_high"] == 0

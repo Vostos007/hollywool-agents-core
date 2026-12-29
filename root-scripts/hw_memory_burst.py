@@ -18,7 +18,9 @@ from pathlib import Path
 
 GIB = 1024**3
 DELTA = 4 * GIB
-CEILING = {"high": 20 * GIB, "max": 22 * GIB}
+# Владелец 29.12.2026: база orca-worker.service поднята до 24/28 GiB после переноса CI на hw-ci;
+# потолок займа 30/34 GiB покрывает +4 GiB от базы 24/28 (28/32) с запасом до 26/30 (30/34).
+CEILING = {"high": 30 * GIB, "max": 34 * GIB}
 HOST_RESERVE = 12 * GIB
 DEFAULT_DURATION = 15 * 60
 MIN_DURATION = 60

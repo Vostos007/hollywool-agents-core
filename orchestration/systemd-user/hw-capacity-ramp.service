@@ -1,0 +1,17 @@
+[Unit]
+Description=HW capacity ramp: автономный user-level контроллер ступеней hw-run-jobs.slice (S0-S2)
+After=hw-capacity-sample.service
+
+[Service]
+Type=oneshot
+# Запускается автоматически по OnSuccess=hw-capacity-sample.service (без второго таймера).
+# Меняет только user-level hw-run-jobs.slice (S0/S1/S2) через systemctl --user set-property.
+ExecStart=/usr/bin/python3 %h/Dev/hollywool-agents-main-tools/orchestration/capacity_ramp.py tick
+Environment=PYTHONNOUSERSITE=1
+StateDirectory=hw-capacity-ramp
+StateDirectoryMode=0700
+Nice=19
+TimeoutStartSec=45
+MemoryMax=128M
+NoNewPrivileges=yes
+PrivateNetwork=yes
