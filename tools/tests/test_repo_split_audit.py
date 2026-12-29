@@ -2523,3 +2523,14 @@ def test_broken_python_file_keeps_indented_lines_in_the_fallback():
     ]) + "\n"
     assert mod.py_path_refs(text, "t/test_a.py", _sample_files()) == {"t/x/priv.php"}
 
+
+def test_memory_file_works_where_python_lacks_memfd_create(monkeypatch):
+    """У Python от uv на своих раннерах нет os.memfd_create: файл всё равно в памяти, а не на диске,
+    виден другой программе по пути, не наследуется и исчезает после работы."""
+    mod = _paths_mod()
+    monkeypatch.delattr(os, "memfd_create", raising=False)
+    with mod.memory_file(b"secret-marker\n") as path:
+        assert subprocess.run(["cat", str(path)], check=True, capture_output=True).stdout == b"secret-marker\n"
+        assert os.readlink(path).startswith("/memfd:")
+        assert os.get_inheritable(int(path.name)) is False
+    assert not path.exists()

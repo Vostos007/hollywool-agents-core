@@ -52,6 +52,7 @@ import argparse
 import ast
 import collections
 import contextlib
+import ctypes
 import fnmatch
 import functools
 import hashlib
@@ -292,11 +293,23 @@ EMBEDDED = re.compile(rb"PK\x03\x04|PK\x05\x06|PK\x07\x08|\x1f\x8b\x08|BZh[1-9]1
 ARCHIVE = re.compile(r"\.(gz|bz2|xz|zip|tgz|tar|jar|whl|nupkg|apk|aab|ipa|docx|xlsx|pptx|odt)$", re.IGNORECASE)
 
 
+def memfd(name: str) -> int:
+    """os.memfd_create, also where Python was built without it: uv's standalone builds, which the
+    self-hosted runners use, lack the wrapper although the system libc has the call."""
+    if hasattr(os, "memfd_create"):
+        return os.memfd_create(name)
+    fd = ctypes.CDLL(None, use_errno=True).memfd_create(name.encode(), 1)  # 1 = MFD_CLOEXEC, as in os
+    if fd < 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+    return fd
+
+
 @contextlib.contextmanager
 def memory_file(data: bytes):
     """A path other programs can read while this process lives; nothing reaches the disk, so no
     signal or crash can leave a copy of the private deny list behind."""
-    fd = os.memfd_create("repo-split")
+    fd = memfd("repo-split")
     try:
         with open(fd, "wb", closefd=False) as handle:
             handle.write(data)
