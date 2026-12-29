@@ -116,7 +116,7 @@ def test_conflict_between_include_and_private_rule_fails(tmp_path):
     assert any(f["check"] == "conflict" and f["path"] == "pkg/mod_00.py" for f in summary["findings"])
 
 
-def test_strict_integer_10_percent_ceiling_rejects_10_point_05(tmp_path):
+def test_10_percent_ceiling_is_advisory_by_default_and_hard_with_strict_flag(tmp_path, capsys):
     # 18 open + 3 private = 21 total -> 3*100=300 > 21*10=210 -> oversized
     files = _base_open_files(18)
     files["priv/secret_logic.py"] = "SECRET = 1\n"
@@ -128,8 +128,50 @@ def test_strict_integer_10_percent_ceiling_rejects_10_point_05(tmp_path):
     )
     mod = _load_guard()
     rc, summary = mod.check_repo(repo)
+    assert rc == 0, summary
+    assert summary["findings"] == []
+    assert any(w["check"] == "oversized" for w in summary["warnings"])
+    assert mod.main(["--repo", str(repo)]) == 0
+    out = capsys.readouterr().out
+    assert "::warning" in out and "не открывай приватные файлы ради процента" in out
+
+    # Opt-in strict mode still rejects > max_private_pct.
+    rc_strict, summary_strict = mod.check_repo(repo, strict_max_private_pct=True)
+    assert rc_strict == 1
+    assert any(f["check"] == "oversized" for f in summary_strict["findings"])
+    assert summary_strict["warnings"] == []
+    assert mod.main(["--repo", str(repo), "--strict-max-private-pct"]) == 1
+    assert "[oversized]" in capsys.readouterr().err
+
+
+def test_advisory_oversized_never_masks_blocking_safety_checks(tmp_path, capsys):
+    # 18 open + 3 private (oversized > 10%) combined with unclassified, conflict, and private_import.
+    files = _base_open_files(18)
+    files["priv/internal.py"] = "SECRET = 1\n"
+    files["pkg/brand_new.py"] = "NEW = 1\n"
+    files["pkg/mod_00.py"] = "from priv import internal\n"
+    repo = _make_repo(
+        tmp_path,
+        files,
+        conf=_base_conf(count=18),
+        decisions=_base_decisions([
+            "private\tpriv/\tbusiness logic",
+            "private\tpkg/mod_01.py\tconflicting rule",
+        ]),
+    )
+    mod = _load_guard()
+    rc, summary = mod.check_repo(repo)
     assert rc == 1
-    assert any(f["check"] == "oversized" for f in summary["findings"])
+    checks = {f["check"] for f in summary["findings"]}
+    assert {"unclassified", "conflict", "private_import"} <= checks
+    assert "oversized" not in checks
+    assert any(w["check"] == "oversized" for w in summary["warnings"])
+    assert mod.main(["--repo", str(repo)]) == 1
+    captured = capsys.readouterr()
+    assert "::warning" in captured.out
+    assert "[unclassified]" in captured.err
+    assert "[conflict]" in captured.err
+    assert "[private_import]" in captured.err
 
 
 @pytest.mark.parametrize("open_files,room,warned", [(18, 0, True), (99, 9, False)])

@@ -12,7 +12,9 @@
      (`INCLUDE` минус `EXCLUDE`), либо покрыт правилом `private` с причиной
      (включая проверку назначения при ремаппинге `src:dst`, как в `audit.py`).
      Конфликт или неразмеченный новый файл — отказ (rc=1).
-  3. Точный потолок закрытой доли без округления: `private_count * 100 <= total * max_private_pct`.
+  3. Метрика закрытой доли без округления (`private_count * 100 <= total * max_private_pct`):
+     по умолчанию рекомендательная (предупреждение `::warning`, `rc=0`), с флагом
+     `--strict-max-private-pct` — жёсткий отказ (`rc=1`).
   4. Граница Python-импортов: открытый `.py`-файл (учитывая и `src`, и `pub_path`
      при ремаппинге) не импортирует приватный модуль без принятой пары
      `(public_path, private_path)` из `depends` в `.github/repo-split.decisions`.
@@ -159,6 +161,7 @@ def check_repo(
     root: Path,
     *,
     max_private_pct: int = 10,
+    strict_max_private_pct: bool = False,
     git_repo: Path | None = None,
     rev: str | None = None,
 ) -> tuple[int, dict]:
@@ -188,6 +191,7 @@ def check_repo(
     private_files = tracked - pub_src
 
     findings: list[dict] = []
+    warnings: list[dict] = []
 
     # 1. Конфликты и неразмеченные файлы: проверяем и источник, и публичное назначение
     #    (с узким исключением audit.py:641-652, когда публичная копия занимает путь
@@ -211,14 +215,19 @@ def check_repo(
         if dst_rule is not None:
             findings.append({"check": "conflict", "path": pub_path, "rule": dst_rule})
 
-    # 2. Точный целочисленный потолок приватной доли (без округления).
+    # 2. Точный целочисленный порог приватной доли (без округления): по умолчанию
+    #    рекомендательная метрика, с --strict-max-private-pct — блокирующая проверка.
     if len(private_files) * 100 > len(tracked) * max_private_pct:
-        findings.append({
+        oversized_item = {
             "check": "oversized",
             "private": len(private_files),
             "total": len(tracked),
             "max_private_pct": max_private_pct,
-        })
+        }
+        if strict_max_private_pct:
+            findings.append(oversized_item)
+        else:
+            warnings.append(oversized_item)
 
     # 3. Граница Python-импортов: проверяем все открытые .py (учитывая и src, и pub_path).
     for pub_path, src in sorted(public_map.items()):
@@ -258,6 +267,7 @@ def check_repo(
         "room": None if max_private_pct >= 100 else max(
             0, (len(tracked) * max_private_pct - len(private_files) * 100) // (100 - max_private_pct)),
         "findings": findings,
+        "warnings": warnings,
     }
     return (1 if findings else 0), summary
 
@@ -268,11 +278,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--git-repo", type=Path, default=None)
     ap.add_argument("--rev", default=None)
     ap.add_argument("--max-private-pct", type=int, default=10)
+    ap.add_argument(
+        "--strict-max-private-pct",
+        action="store_true",
+        default=False,
+        help="Считать превышение --max-private-pct ошибкой (rc=1), а не предупреждением-метрикой.",
+    )
     args = ap.parse_args(argv)
     try:
         rc, summary = check_repo(
             args.repo,
             max_private_pct=args.max_private_pct,
+            strict_max_private_pct=args.strict_max_private_pct,
             git_repo=args.git_repo,
             rev=args.rev,
         )
@@ -288,13 +305,27 @@ def main(argv: list[str] | None = None) -> int:
             f"{summary['private']}/{summary['total']} ({summary['private_pct']}%) приватных, "
             f"запас закрытых файлов: {'без предела' if summary['room'] is None else summary['room']}, нарушений границы нет"
         )
-        if summary["room"] is not None and summary["room"] <= LOW_ROOM:
+        for item in summary["warnings"]:
+            if item["check"] == "oversized":
+                print(
+                    "::warning title=split-drift-guard::приватных файлов "
+                    f"{item['private']}/{item['total']} ({summary['private_pct']}% > {item['max_private_pct']}%): "
+                    "порог рекомендательный; не открывай приватные файлы ради процента"
+                )
+        if not summary["warnings"] and summary["room"] is not None and summary["room"] <= LOW_ROOM:
             print(
-                "::warning title=split-drift-guard::до потолка закрытой доли осталось файлов: "
-                f"{summary['room']}. Закрытый файл сверх этого запаса остановит PR: открой переносимое "
-                "или собери закрытые архивы и журналы вместе"
+                "::warning title=split-drift-guard::до рекомендательного порога закрытой доли осталось файлов: "
+                f"{summary['room']}. Проверь, нужно ли открывать переносимое; приватные файлы ради процента не открывай"
             )
         return 0
+
+    for item in summary["warnings"]:
+        if item["check"] == "oversized":
+            print(
+                "::warning title=split-drift-guard::приватных файлов "
+                f"{item['private']}/{item['total']} ({summary['private_pct']}% > {item['max_private_pct']}%): "
+                "порог рекомендательный; не открывай приватные файлы ради процента"
+            )
 
     for item in summary["findings"]:
         chk = item["check"]
