@@ -2268,3 +2268,186 @@ def test_regular_duty_failure_survives_reboot(monkeypatch, _tmp_home, batch_env)
     report.write_text(report.read_text().replace("- итераций:", "- регулярные дела: audit (неуспех)\n- итераций:"))
     os.utime(report, (MTIME_FRESH.timestamp(),) * 2)
     assert component(nv.verdict(NOW), "hw-run-night")["status"] == nv.STATUS_RED
+
+
+# --- CI-1228: run-status.json v1 рядом с REPORT.md ---------------------------------------------------
+
+
+def write_status(home: Path, *, status="ok", mode="apply",
+                 started=IN_WINDOW_AT, finished=LATER_IN_WINDOW_AT,
+                 accepted=0, reverted=0, skipped=0, dlq=0, baseline=(),
+                 prs=(), error=None, mtime=MTIME_FRESH, perms=0o600,
+                 omit=(), extra=None, raw=None) -> Path:
+    """run-status.json v1 next to REPORT.md, as the night producer writes it:
+    0600, mtime inside the night window. Producer-only fields (pid,
+    started_ts, finished_ts, report_path) are present so the reader can show
+    it ignores them and never follows the path."""
+    payload = {"schema_version": 1, "date": KEY, "night_key": KEY,
+               "started_at": started, "finished_at": finished,
+               "status": status, "mode": mode, "accepted": accepted,
+               "reverted": reverted, "skipped": skipped, "dlq_added": dlq,
+               "baseline_red": list(baseline), "prs": list(prs),
+               "error": error, "pid": 4242, "started_ts": 1765430000,
+               "finished_ts": 1765450000, "report_path": "/etc/passwd"}
+    for name in omit:
+        payload.pop(name, None)
+    if extra:
+        payload.update(extra)
+    path = home / ".local" / "state" / "hw-run" / "night" / KEY / "run-status.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(raw if raw is not None else json.dumps(payload),
+                    encoding="utf-8")
+    os.chmod(path, perms)
+    os.utime(path, (mtime.timestamp(),) * 2)
+    return path
+
+
+def test_batch_status_json_clean_ok_is_green(monkeypatch, _tmp_home, batch_env):
+    """Clean idle ok from valid JSON is green; producer-only fields and
+    report_path are ignored."""
+    batch_green(monkeypatch, _tmp_home)
+    with_timers(monkeypatch, make_runner(monkeypatch))
+    write_status(_tmp_home)
+    data = nv.verdict(NOW)
+    assert component(data, "hw-run-night")["status"] == nv.STATUS_OK
+    assert data["line"] == f"Ночь {KEY}: всё зелёное"
+    # hw_night writes timestamps in Europe/Paris.
+    write_status(_tmp_home, started="2026-12-11T00:01:00+01:00",
+                 finished="2026-12-11T05:30:00+01:00")
+    assert component(nv.verdict(NOW), "hw-run-night")["status"] == nv.STATUS_OK
+
+
+def test_batch_status_json_running_is_outstanding(monkeypatch, _tmp_home,
+                                                  batch_env):
+    """running without a finish is outstanding: neither green nor red."""
+    batch_green(monkeypatch, _tmp_home)
+    with_timers(monkeypatch, make_runner(monkeypatch))
+    write_status(_tmp_home, status="running", finished=None)
+    assert component(nv.verdict(NOW), "hw-run-night")["status"] \
+        == nv.STATUS_RUNNING
+
+
+def test_batch_status_json_missing_falls_back_to_report(monkeypatch, _tmp_home,
+                                                        batch_env):
+    """Missing JSON: the legacy REPORT.md reader decides, as before."""
+    batch_green(monkeypatch, _tmp_home)
+    with_timers(monkeypatch, make_runner(monkeypatch))
+    write_report(_tmp_home, iterations=1, accepted=1)
+    assert component(nv.verdict(NOW), "hw-run-night")["status"] == nv.STATUS_OK
+
+
+def test_batch_status_json_beats_report(monkeypatch, _tmp_home, batch_env):
+    """JSON present: the report is not consulted; failed beats a green report."""
+    batch_green(monkeypatch, _tmp_home)
+    with_timers(monkeypatch, make_runner(monkeypatch))
+    write_status(_tmp_home, status="failed")
+    write_report(_tmp_home, iterations=1, accepted=1)
+    comp = component(nv.verdict(NOW), "hw-run-night")
+    assert comp["status"] == nv.STATUS_RED
+    assert "статус: failed" in comp["detail"]
+
+
+def test_batch_status_json_bad_is_unknown_without_fallback(monkeypatch,
+                                                           _tmp_home,
+                                                           batch_env):
+    """Malformed JSON is unknown even next to a green report: the fallback
+    reader runs only on a missing JSON."""
+    batch_green(monkeypatch, _tmp_home)
+    with_timers(monkeypatch, make_runner(monkeypatch))
+    write_status(_tmp_home, raw="{не json")
+    write_report(_tmp_home, iterations=1, accepted=1)
+    comp = component(nv.verdict(NOW), "hw-run-night")
+    assert comp["status"] == nv.STATUS_UNKNOWN
+    assert comp["detail"] == nv.WORD_STATUS_BAD
+
+
+@pytest.mark.parametrize("systemctl,expected", [
+    (SYSTEMCTL_NO_START, nv.STATUS_OK),      # reboot: empty metadata, disk decides
+    (SYSTEMCTL_GREEN, nv.STATUS_OK),         # clean live service, disk decides
+    (SYSTEMCTL_RUNNING, nv.STATUS_RUNNING),  # live running wins over disk
+    (SYSTEMCTL_FAILED, nv.STATUS_RED),       # live failure wins over disk
+])
+def test_batch_status_json_reboot_and_live_priority(monkeypatch, _tmp_home,
+                                                    batch_env, systemctl,
+                                                    expected):
+    batch_green(monkeypatch, _tmp_home)
+    with_timers(monkeypatch, make_runner(monkeypatch, systemctl=systemctl))
+    write_status(_tmp_home)
+    assert component(nv.verdict(NOW), "hw-run-night")["status"] == expected
+
+
+@pytest.mark.parametrize("kw,fragment", [
+    ({"status": "failed"}, "статус: failed"),
+    ({"status": "degraded"}, "статус: degraded"),
+    ({"skipped": 2}, "пропусков: 2"),
+    ({"reverted": 1}, "откатов: 1"),
+    ({"dlq": 1}, "в DLQ: 1"),
+    ({"baseline": ("упавший тест main",)}, "база красная: 1"),
+    ({"error": "секретный сбой продюсера"}, "ошибка ночи"),
+])
+def test_batch_status_json_trouble_is_red(monkeypatch, _tmp_home, batch_env,
+                                          kw, fragment):
+    """failed/degraded, skips, rollbacks, DLQ, red baseline and error are
+    red; producer texts are never echoed into the line."""
+    batch_green(monkeypatch, _tmp_home)
+    with_timers(monkeypatch, make_runner(monkeypatch))
+    write_status(_tmp_home, **kw)
+    data = nv.verdict(NOW)
+    comp = component(data, "hw-run-night")
+    assert comp["status"] == nv.STATUS_RED
+    assert fragment in comp["detail"]
+    assert "секретный сбой" not in data["line"]
+
+
+@pytest.mark.parametrize("kw", [
+    {"raw": "{\"status\": \"ok\""},               # malformed JSON
+    {"omit": ("error",)},
+    {"omit": ("finished_at",), "status": "running"},
+    {"started": "2026-12-11T00:00:00"},
+    {"omit": ("schema_version",)},                 # missing version
+    {"extra": {"schema_version": True}},           # bool is not a version
+    {"extra": {"schema_version": 2}},
+    {"extra": {"date": "2026-12-10"}},
+    {"extra": {"night_key": "2026-12-10"}},
+    {"mode": "dry-run"},
+    {"started": BEFORE_WINDOW_AT},                 # outside the night window
+    {"finished": AFTER_WINDOW_AT},                 # outside the night window
+    {"started": LATER_IN_WINDOW_AT, "finished": IN_WINDOW_AT},  # finish < start
+    {"finished": None},                            # success without a finish
+    {"status": "running", "finished": LATER_IN_WINDOW_AT},  # running with finish
+    {"status": "paused"},
+    {"extra": {"accepted": True}},                 # bool is not a counter
+    {"extra": {"accepted": -1}},
+    {"omit": ("started_at",)},
+    {"extra": {"baseline_red": "главная"}},        # not a list
+    {"extra": {"prs": [1]}},                       # not a list of strings
+    {"extra": {"error": 7}},
+])
+def test_batch_status_json_schema_holes_are_unknown(monkeypatch, _tmp_home,
+                                                    batch_env, kw):
+    batch_green(monkeypatch, _tmp_home)
+    with_timers(monkeypatch, make_runner(monkeypatch))
+    write_status(_tmp_home, **kw)
+    assert component(nv.verdict(NOW), "hw-run-night")["status"] \
+        == nv.STATUS_UNKNOWN
+
+
+def test_batch_status_json_file_guards(monkeypatch, _tmp_home, batch_env):
+    """Same bounded read as the report: 0600 required, mtime in window, no
+    symlink, size limit."""
+    batch_green(monkeypatch, _tmp_home)
+    with_timers(monkeypatch, make_runner(monkeypatch))
+    write_status(_tmp_home, perms=0o644)
+    assert component(nv.verdict(NOW), "hw-run-night")["status"] \
+        == nv.STATUS_UNKNOWN
+    write_status(_tmp_home, mtime=MTIME_STALE)
+    assert component(nv.verdict(NOW), "hw-run-night")["status"] \
+        == nv.STATUS_UNKNOWN
+    path = write_status(_tmp_home)
+    path.unlink()
+    path.symlink_to(_tmp_home / "elsewhere.json")
+    assert component(nv.verdict(NOW), "hw-run-night")["status"] \
+        == nv.STATUS_UNKNOWN
+    write_status(_tmp_home, raw="{}" + " " * (nv.NIGHT_REPORT_MAX_BYTES + 1))
+    assert component(nv.verdict(NOW), "hw-run-night")["status"] \
+        == nv.STATUS_UNKNOWN

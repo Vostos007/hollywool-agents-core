@@ -201,7 +201,7 @@ attempt. A rerun of a single job alone may leave that verdict incomplete.
 ### Morning report
 
 With HW_NIGHTLY_BATCH set, check six enabled and active timers before remote
-queries. Combine live service status with the dated REPORT.md written under
+queries. Prefer run-status.json v1 and fall back only when absent to REPORT.md under
 ~/.local/state/hw-run/night on this host. A missing boot history can be
 recovered from that report. A failed or running service keeps its status.
 Incomplete iterations, rollbacks and failed regular duties stay visible.

@@ -68,7 +68,7 @@
   всё равно доставляется; нет started_at (старый файл) — unknown «старый
   формат»; started_at вне окна — missing; непонятная структура — unknown.
 With HW_NIGHTLY_BATCH set, check six enabled and active timers before remote
-queries. Combine live service status with the dated REPORT.md written under
+queries. Prefer run-status.json v1 and fall back only when absent to REPORT.md under
 ~/.local/state/hw-run/night on this host. A missing boot history can be
 recovered from that report. A failed or running service keeps its status.
 Incomplete iterations, rollbacks and failed regular duties stay visible.
@@ -253,6 +253,18 @@ WORD_REPORT_SYMLINK = "отчёт — символьная ссылка"
 WORD_REPORT_NOT_FILE = "отчёт — не обычный файл"
 WORD_REPORT_TOO_BIG = "отчёт больше предела чтения"
 WORD_REPORT_MALFORMED = "сводка отчёта не разобрана"
+
+# Статус-файл ночного прогона (CI-1228): сосед REPORT.md, writer creates it
+# 0600; the reader prefers it and parses it against a strict v1 schema.
+RUN_STATUS_NAME = "run-status.json"
+WORD_STATUS_SYMLINK = "статус — символьная ссылка"
+WORD_STATUS_NOT_FILE = "статус — не обычный файл"
+WORD_STATUS_PERMS = "права статуса не 0600"
+WORD_STATUS_MTIME = "mtime статуса вне окна ночи"
+WORD_STATUS_TOO_BIG = "статус больше предела чтения"
+WORD_STATUS_BAD = "статус не разобран"
+WORD_STATUS_STALE = "статус вне окна ночи"
+WORD_STATUS_CONTRADICTORY = "статус противоречив"
 
 # systemd печатает метки старта и выхода в зоне хоста; ночь живёт в
 # Europe/Paris, сокращения её зон известны, прочее — честное «неизвестно»
@@ -902,13 +914,148 @@ def _batch_report_path(key: str) -> Path:
     return _home() / ".local" / "state" / "hw-run" / "night" / key / "REPORT.md"
 
 
+def _batch_status_path(key: str) -> Path:
+    """Run status of the night: sibling of REPORT.md in the same date folder."""
+    return _batch_report_path(key).with_name(RUN_STATUS_NAME)
+
+
+def _bounded_read_state(path: Path, outcome: dict, start, end,
+                        *, status_file: bool = False) -> None:
+    """Bounded read of a night file: no symlink, regular file, owner uid
+    (run status additionally requires 0600), mtime inside the night window,
+    size limit; text into outcome["text"] or the reason into outcome["detail"]
+    (word set follows the file kind). Missing file raises FileNotFoundError."""
+    words = ((WORD_STATUS_SYMLINK, WORD_STATUS_NOT_FILE, WORD_STATUS_MTIME,
+              WORD_STATUS_TOO_BIG) if status_file else
+             (WORD_REPORT_SYMLINK, WORD_REPORT_NOT_FILE, WORD_REPORT_MTIME,
+              WORD_REPORT_TOO_BIG))
+    if path.is_symlink() or path.parent.resolve() != path.parent:
+        outcome["detail"] = words[0]
+        return
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags), "rb") as night_file:
+        info = os.fstat(night_file.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            outcome["detail"] = words[1]
+            return
+        if status_file and stat.S_IMODE(info.st_mode) != 0o600:
+            outcome["detail"] = WORD_STATUS_PERMS
+            return
+        mtime = datetime.fromtimestamp(info.st_mtime, timezone.utc)
+        if not start <= mtime < end:
+            outcome["detail"] = words[2]
+            return
+        data = night_file.read(NIGHT_REPORT_MAX_BYTES + 1)
+        if len(data) > NIGHT_REPORT_MAX_BYTES:
+            outcome["detail"] = words[3]
+            return
+        outcome["text"] = data.decode("utf-8")
+
+
+def _status_int(value) -> bool:
+    """Nonnegative counter: int, never bool."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _status_strings(value) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str)
+                                           for item in value)
+
+
+def _status_moment(value, start, end) -> tuple:
+    """Offset-aware instant: (moment, False); missing explicit offset — (None, False);
+    an instant outside the night window — (None, True)."""
+    parsed = _parse_started_at(value)
+    if parsed is None:
+        return None, False
+    parsed = parsed.astimezone(timezone.utc)
+    return (parsed, False) if start <= parsed < end else (None, True)
+
+
+def _run_status_component(text: str, key, start, end) -> dict:
+    """The night from run-status.json v1. Strict schema: bool is never a
+    version or counter; date/night_key must equal the night key; mode apply;
+    started_at/finished_at with explicit offset inside the window, finished null only for
+    running (outstanding, never success). Producer-only fields (pid,
+    started_ts, finished_ts, report_path) are ignored, paths are never
+    followed, arbitrary texts (error, list items) are never echoed.
+    running — outstanding; failed/degraded, skips, rollbacks, DLQ, red
+    baseline, error — red; clean idle ok — green; malformed, dry-run, stale,
+    contradictory — unknown."""
+    bad = _component(HW_RUN_NIGHT_NAME, STATUS_UNKNOWN, WORD_STATUS_BAD)
+    def unique_fields(items):
+        fields = dict(items)
+        if len(fields) != len(items):
+            raise ValueError("duplicate field")
+        return fields
+
+    try:
+        status = json.loads(text, object_pairs_hook=unique_fields)
+    except ValueError:
+        return bad
+    if not isinstance(status, dict) or "error" not in status or "finished_at" not in status:
+        return bad
+    version = status.get("schema_version")
+    if not isinstance(version, int) or isinstance(version, bool) or version != 1:
+        return bad
+    if status.get("date") != key or status.get("night_key") != key:
+        return bad
+    if status.get("mode") != "apply":  # dry-run and other modes are not trusted
+        return _component(HW_RUN_NIGHT_NAME, STATUS_UNKNOWN, WORD_DRY_RUN)
+    if not all(_status_int(status.get(name)) for name in
+               ("accepted", "reverted", "skipped", "dlq_added")) \
+            or not _status_strings(status.get("baseline_red")) \
+            or not _status_strings(status.get("prs")) \
+            or not (status.get("error") is None
+                    or isinstance(status.get("error"), str)):
+        return bad
+    started, outside = _status_moment(status.get("started_at"), start, end)
+    if outside:
+        return _component(HW_RUN_NIGHT_NAME, STATUS_UNKNOWN, WORD_STATUS_STALE)
+    if started is None:
+        return bad
+    run_status = status.get("status")
+    finished_raw = status.get("finished_at")
+    finished, outside = ((None, False) if finished_raw is None
+                         else _status_moment(finished_raw, start, end))
+    if outside:
+        return _component(HW_RUN_NIGHT_NAME, STATUS_UNKNOWN, WORD_STATUS_STALE)
+    if run_status == STATUS_RUNNING:
+        if finished_raw is not None:
+            return _component(HW_RUN_NIGHT_NAME, STATUS_UNKNOWN,
+                              WORD_STATUS_CONTRADICTORY)
+        return _component(HW_RUN_NIGHT_NAME, STATUS_RUNNING)
+    if run_status not in ("ok", "degraded", "failed"):
+        return bad
+    if finished is None or finished < started:
+        return _component(HW_RUN_NIGHT_NAME, STATUS_UNKNOWN,
+                          WORD_STATUS_CONTRADICTORY)
+    problems = []
+    if run_status != "ok":
+        problems.append(f"статус: {run_status}")
+    if status.get("error") is not None:  # the error text never leaves the file
+        problems.append("ошибка ночи")
+    for name, word in (("reverted", "откатов"), ("skipped", "пропусков"),
+                       ("dlq_added", "в DLQ")):
+        if status[name]:
+            problems.append(f"{word}: {status[name]}")
+    if status["baseline_red"]:
+        problems.append(f"база красная: {len(status['baseline_red'])}")
+    if problems:
+        return _component(HW_RUN_NIGHT_NAME, STATUS_RED, "; ".join(problems))
+    return _component(HW_RUN_NIGHT_NAME, STATUS_OK)
+
+
 def _batch_report_component(key, start, end, runner: BudgetRunner) -> dict:
     """Отчёт ночи решает, что ночь сделала: чтение — в отдельном потоке под
     call_timeout(), файл — обычный, не симлинк, в пределах чтения, mtime в
-    окне ночи, дата отчёта — дата ночи по Парижу. Dry-run, частичный итог,
-    откаты и противоречивые счётчики — красное; нет файла — missing (о
-    работе ночи сказать нечего); порченый формат — unknown. Текст отчёта в
-    строку не утечёт: только счётчики и итог из словаря известных форм."""
+    окне ночи, дата отчёта — дата ночи по Парижу. Сначала читается соседний
+    run-status.json v1 (те же ограничения чтения, права 0600); прежний
+    читатель REPORT.md работает только при отсутствии статуса. Dry-run,
+    частичный итог, откаты и противоречивые счётчики — красное; нет обоих
+    файлов — missing (о работе ночи сказать нечего); порченый формат —
+    unknown. Текст файлов в строку не утечёт: только счётчики и итог из
+    словаря известных форм."""
     timeout = runner.call_timeout()
     if timeout <= 0:
         return _component(HW_RUN_NIGHT_NAME, STATUS_UNKNOWN, WORD_NO_TIME)
@@ -916,28 +1063,19 @@ def _batch_report_component(key, start, end, runner: BudgetRunner) -> dict:
 
     def _read():
         try:
-            path = _batch_report_path(key)
-            if path.is_symlink() or path.parent.resolve() != path.parent:
-                outcome["detail"] = WORD_REPORT_SYMLINK
-                return
-            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-            with os.fdopen(os.open(path, flags), "rb") as report:
-                info = os.fstat(report.fileno())
-                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
-                    outcome["detail"] = WORD_REPORT_NOT_FILE
-                    return
-                mtime = datetime.fromtimestamp(info.st_mtime, timezone.utc)
-                if not start <= mtime < end:
-                    outcome["detail"] = WORD_REPORT_MTIME
-                    return
-                data = report.read(NIGHT_REPORT_MAX_BYTES + 1)
-                if len(data) > NIGHT_REPORT_MAX_BYTES:
-                    outcome["detail"] = WORD_REPORT_TOO_BIG
-                    return
-                outcome["text"] = data.decode("utf-8")
+            _bounded_read_state(_batch_status_path(key), outcome,
+                                start, end, status_file=True)
+            outcome["kind"] = "json"
         except FileNotFoundError:
-            outcome["missing"] = True
-        except Exception as exc:  # OSError, не-UTF-8 — наружу в общую обёртку
+            try:  # no status — the legacy REPORT.md reader, and only then
+                _bounded_read_state(_batch_report_path(key), outcome,
+                                    start, end)
+                outcome["kind"] = "report"
+            except FileNotFoundError:
+                outcome["missing"] = True
+            except Exception as exc:  # OSError, non-UTF-8 — to the outer wrap
+                outcome["exc"] = exc
+        except Exception as exc:  # OSError, non-UTF-8 — to the outer wrap
             outcome["exc"] = exc
 
     reader = threading.Thread(target=_read, daemon=True)
@@ -953,6 +1091,8 @@ def _batch_report_component(key, start, end, runner: BudgetRunner) -> dict:
         raise outcome["exc"]
     if runner.call_timeout() <= 0:  # разбор тоже под сроком сбора
         return _component(HW_RUN_NIGHT_NAME, STATUS_UNKNOWN, WORD_NO_TIME)
+    if outcome["kind"] == "json":
+        return _run_status_component(outcome["text"], key, start, end)
     text = outcome["text"]
     dates = REPORT_DATE_RE.findall(text)
     if len(dates) != 1:
