@@ -2524,13 +2524,23 @@ def test_broken_python_file_keeps_indented_lines_in_the_fallback():
     assert mod.py_path_refs(text, "t/test_a.py", _sample_files()) == {"t/x/priv.php"}
 
 
-def test_memory_file_works_where_python_lacks_memfd_create(monkeypatch):
+def test_memory_file_works_where_python_lacks_memfd_create():
     """У Python от uv на своих раннерах нет os.memfd_create: файл всё равно в памяти, а не на диске,
-    виден другой программе по пути, не наследуется и исчезает после работы."""
-    mod = _paths_mod()
-    monkeypatch.delattr(os, "memfd_create", raising=False)
-    with mod.memory_file(b"secret-marker\n") as path:
-        assert subprocess.run(["cat", str(path)], check=True, capture_output=True).stdout == b"secret-marker\n"
-        assert os.readlink(path).startswith("/memfd:")
-        assert os.get_inheritable(int(path.name)) is False
-    assert not path.exists()
+    виден другой программе по пути, не наследуется и исчезает после работы. Отдельный процесс, как
+    сам аудит: в процессе pytest tools/hh/config.py мог уже закрыть /proc/<pid>/fd (PR_SET_DUMPABLE=0)."""
+    code = """
+import importlib.util, json, os, subprocess, sys
+if hasattr(os, "memfd_create"):
+    del os.memfd_create
+spec = importlib.util.spec_from_file_location("audit_mem_mod", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = mod
+spec.loader.exec_module(mod)
+with mod.memory_file(b"secret-marker") as path:
+    seen = subprocess.run(["cat", str(path)], capture_output=True, text=True).stdout
+    facts = [seen, os.readlink(path).split(":")[0], os.get_inheritable(int(path.name))]
+print(json.dumps(facts + [path.exists()]))
+"""
+    done = subprocess.run([sys.executable, "-c", code, str(AUDIT)], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == ["secret-marker", "/memfd", False, False]
