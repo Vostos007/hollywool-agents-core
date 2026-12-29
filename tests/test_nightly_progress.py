@@ -159,6 +159,7 @@ def driver(monkeypatch, tmp_path):
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary"))
     monkeypatch.delenv("HW_NIGHTLY_FORCE_OWNER", raising=False)
     monkeypatch.delenv("HW_RUNNER_KIND", raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     dispatch(monkeypatch)
     monkeypatch.setattr(module, "shard_files", lambda spec: ["test_example.py"])
     monkeypatch.setattr(module, "in_night_window", lambda: True)

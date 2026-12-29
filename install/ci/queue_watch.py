@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Сторож очереди CI: облако — крайняя мера (решение владельца 24.11).
 
-Свои раннеры (agents-linux-work-1/2) бесплатны; машины GitHub тратят деньги
+Свои раннеры (hw-ci-agents-1/2) бесплатны; машины GitHub тратят деньги
 владельца. Сторож включает переменную репозитория CI_RUNNER=cloud только когда
 ВСЕ свои раннеры заняты или офлайн И самая старая ожидающая работа стоит
 дольше STUCK_MIN минут — два замера подряд. Выключает (удаляет переменную),
@@ -56,7 +56,7 @@ import subprocess
 import sys
 
 REPO_DEFAULT = "Vostos007/hollywool-agents"
-SELF_RUNNERS_DEFAULT = "agents-linux-work-1,agents-linux-work-2"
+SELF_RUNNERS_DEFAULT = "hw-ci-agents-1,hw-ci-agents-2"
 STUCK_MIN_DEFAULT = 30
 STATE_FILE = "queue_watch_state.json"
 LOG_FILE = "queue_watch.log"

@@ -87,7 +87,7 @@ def _runners(*states: str) -> str:
         "free": {"status": "online", "busy": False},
         "offline": {"status": "offline", "busy": False},
     }
-    names = ("agents-linux-work-1", "agents-linux-work-2")
+    names = ("hw-ci-agents-1", "hw-ci-agents-2")
     runners = [
         {
             "id": 10 + i,

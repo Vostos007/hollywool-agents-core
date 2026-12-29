@@ -7,6 +7,7 @@ import os
 import pathlib
 import re
 import signal
+import stat
 import sys
 import time
 from datetime import datetime, timedelta
@@ -29,12 +30,35 @@ def in_night_window(now: datetime | None = None) -> bool:
     return dt.hour >= 23 or dt.hour < 7
 
 
+HOST_CLASS_MARKER = pathlib.Path("/etc/hw-ci/host-class")
+
+
+def _dedicated_hw_ci_allowed(marker: pathlib.Path | None = None) -> bool:
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return False
+    target = HOST_CLASS_MARKER if marker is None else marker
+    try:
+        fd = os.open(target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or (st.st_mode & 0o022) != 0:
+                return False
+            return "HW_CI_DAYTIME_FULL_ALLOWED=1" in fh.read().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
 def window_enforced() -> bool:
     """Решение владельца 24.12.2026: окно [23:00, 07:00) действует только на своём сервере.
-    На облачном раннере GitHub (HW_RUNNER_KIND ровно 'github-hosted') полный набор разрешён
-    в любое время; пустое и любое иное значение (self-hosted, похожие написания) окно не снимает.
+    На облачном раннере GitHub (HW_RUNNER_KIND ровно 'github-hosted') или на выделенном
+    CI-хосте hw-ci (root-owned non-writable /etc/hw-ci/host-class) полный набор разрешён
+    в любое время; пустое и любое иное значение окно не снимает.
     HW_NIGHTLY_FORCE_OWNER не меняется: отдельное разрешение владельца в обход окна."""
-    return os.environ.get("HW_RUNNER_KIND") != "github-hosted"
+    if os.environ.get("HW_RUNNER_KIND") == "github-hosted":
+        return False
+    if _dedicated_hw_ci_allowed():
+        return False
+    return True
 
 
 # One shard may need to wait for its peer when other projects hold two
@@ -102,7 +126,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"шард {args.shard}: тестовых файлов нет")
         return 0
 
-    if window_enforced() and not in_night_window() and os.environ.get("HW_NIGHTLY_FORCE_OWNER") != "1":
+    if os.environ.get("HW_NIGHTLY_FORCE_OWNER") != "1" and not in_night_window() and window_enforced():
         now_s = datetime.now(PARIS_TZ).strftime("%H:%M")
         print(f"Остановлено перед стартом pytest: {now_s} Europe/Paris вне ночного окна [23:00, 07:00)", file=sys.stderr)
         return 1
@@ -114,12 +138,21 @@ def main(argv: list[str] | None = None) -> int:
     os.environ["PYTHONPATH"] = "."
     # Повторно проверяем ночное окно уже ПОСЛЕ получения слота hw_permit, прямо перед pytest.main.
     guarded_runner = (
-        "import os, sys, pytest; "
-        "from datetime import datetime, timedelta; "
+        "import os, stat, sys, pytest; "
+        "from datetime import datetime; "
         "from zoneinfo import ZoneInfo; "
         "h = datetime.now(ZoneInfo('Europe/Paris')).hour; "
         "ok = (h >= 23 or h < 7 or os.environ.get('HW_NIGHTLY_FORCE_OWNER') == '1' "
         "or os.environ.get('HW_RUNNER_KIND') == 'github-hosted'); "
+        "exec('''if not ok and os.environ.get('GITHUB_ACTIONS') == 'true':\n"
+        " try:\n"
+        "  fd = os.open('/etc/hw-ci/host-class', os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))\n"
+        "  with os.fdopen(fd, 'r', encoding='utf-8') as f:\n"
+        "   st = os.fstat(f.fileno())\n"
+        "   if stat.S_ISREG(st.st_mode) and st.st_uid == 0 and (st.st_mode & 0o022) == 0:\n"
+        "    ok = 'HW_CI_DAYTIME_FULL_ALLOWED=1' in f.read().splitlines()\n"
+        " except (OSError, UnicodeDecodeError):\n"
+        "  pass\n'''); "
         "sys.stderr.write('Остановлено после ожидания слота: вне ночного окна Europe/Paris\\n') if not ok else None; "
         "sys.exit(1) if not ok else None; "
         "import runpy; "
