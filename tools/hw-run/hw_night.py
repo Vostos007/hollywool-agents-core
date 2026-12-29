@@ -64,6 +64,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
@@ -71,6 +72,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import hw_events
+import hw_redact
 from hw_night_tests import CAPACITY_RC, RUN_MAX_S, WAIT_MAX_S
 
 PARIS = ZoneInfo("Europe/Paris")
@@ -107,6 +109,7 @@ SUBSCRIPTION_LIMIT_TEXT = ("usage limit", "spend limit", "usage limits will rese
 NIGHT_SIG_COOLDOWN = 7             # ночей не брать сигнатуру, по которой уже открывали PR или пропускали её
 BASE_RED_PREFIX = "база красная"   # пропуск с остыванием: красная база не доказывает red→green
 BASE_TIMEOUT = "baseline pytest timeout (124), deferred until next night"
+BASE_LAUNCH_ERR = "pytest не запустился (код 127)"
 TEST_QUEUE = "тесты не запускались: очередь не освободилась, отложено до следующей ночи"
 WORKER_NO_TIME = "не успел до дедлайна: после тестов базы не осталось времени на исполнителя"
 TEST_TIMEOUTS = {BASE_TIMEOUT: "baseline_timeout", TEST_QUEUE: "queue_timeout", WORKER_NO_TIME: "no_time",
@@ -114,6 +117,10 @@ TEST_TIMEOUTS = {BASE_TIMEOUT: "baseline_timeout", TEST_QUEUE: "queue_timeout", 
                  "red test timeout": "red_timeout", "branch timeout": "branch_timeout"}
 EMPTY_SAMPLE = "пустой образец ошибки"
 NIGHT_CONFIG_KEYS = ("repo", "worker_agent", "worker_model", "worker_effort")
+RUN_STATUS_SCHEMA_VERSION = 1
+DLQ_MAX_REVERTS = 2
+DLQ_COOLDOWN_DAYS = 7
+FATAL_STOP_REASONS = ("база не определена", "worktree не создан", "имя ветки вне области", BASE_LAUNCH_ERR)
 
 SPAN_RE = re.compile(r"(\d+)([smhd]?)")
 STATE_NO_CHANGES = "изменений нет"
@@ -343,23 +350,200 @@ def skipped_empty_samples(summary: dict, min_count: int = MIN_COUNT, tried: tupl
     ]
 
 
+def _atomic_write_json(path: Path, data: dict) -> None:
+    """Атомарная запись JSON (tmp в том же каталоге, 0600, fsync, os.replace)."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    payload = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+_PYTEST_PATH_SEG = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")
+_PYTEST_IDENT_SEG = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _scrub_node_id(node: str) -> str:
+    """Чистит секреты в node ID: чистые имена pytest сохраняются, любой нетипичный ID чистится целиком."""
+    head, sep, tail = node.partition("[")
+    segs = head.split("::")
+    valid_head = bool(segs) and bool(_PYTEST_PATH_SEG.fullmatch(segs[0])) and all(
+        _PYTEST_IDENT_SEG.fullmatch(seg) for seg in segs[1:]
+    )
+    if not valid_head or (sep and not tail.endswith("]")):
+        return hw_events.scrub_secrets(node)
+    scrubbed = "::".join(str(hw_redact.redact(seg, skip_long=True)) for seg in segs)
+    if not sep:
+        return scrubbed
+    return f"{scrubbed}[{hw_events.scrub_secrets(tail)}"
+
+
+def _is_worker_timeout(rc: int, stdout: str, stderr: str) -> bool:
+    """True для внешнего таймаута (124) и штатного JSON-таймаута hw-run task (rc=1)."""
+    if rc == 124:
+        return True
+    text = (stdout or "").strip()
+    if not text:
+        return False
+    for candidate in (text, next((ln.strip() for ln in reversed(text.splitlines()) if ln.strip().startswith("{")), "")):
+        if not candidate:
+            continue
+        try:
+            obj = json.loads(candidate)
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and (obj.get("reason") == "timeout" or obj.get("class") == "timeout"):
+            return True
+    return False
+
+
+def _append_dlq(record: dict) -> None:
+    """Запись карантина/DLQ в state_dir()/dlq.jsonl под flock, 0600, с откатом обрывка."""
+    d = state_dir()
+    d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = d / "dlq.jsonl"
+    payload = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("dlq.jsonl is not a regular file")
+        if st.st_mode & 0o077:
+            os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            pos = os.lseek(fd, 0, os.SEEK_END)
+            if pos > 0 and os.pread(fd, 1, pos - 1) != b"\n":
+                payload = b"\n" + payload
+            view = memoryview(payload)
+            try:
+                while view.nbytes:
+                    written = os.write(fd, view)
+                    if written <= 0:
+                        raise OSError("short write to dlq.jsonl")
+                    view = view[written:]
+                os.fsync(fd)
+            except BaseException:
+                try:
+                    os.ftruncate(fd, pos)
+                except OSError:
+                    pass
+                raise
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _dlq_cooldown_sigs(today: str) -> set[str]:
+    """Сигнатуры кандидатов, отправленные в DLQ и ещё не вышедшие из cooldown."""
+    try:
+        raw = (state_dir() / "dlq.jsonl").read_bytes().decode("utf-8", errors="replace")
+        today_d = datetime.strptime(today, "%Y-%m-%d").date()
+    except (OSError, ValueError):
+        return set()
+    blocked: set[str] = set()
+    for line in raw.splitlines():
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict) or rec.get("kind") != "candidate_dlq":
+            continue
+        sig, until = rec.get("sig"), rec.get("cooldown_until")
+        if not isinstance(sig, str) or not sig or not isinstance(until, str):
+            continue
+        try:
+            if today_d <= datetime.strptime(until, "%Y-%m-%d").date():
+                blocked.add(sig)
+        except ValueError:
+            continue
+    return blocked
+
+
+def _recent_revert_count(sig: str, today: str, days: int = DLQ_COOLDOWN_DAYS) -> int:
+    """Число прошлых не-baseline/не-timeout откатов по sig за последние days ночей."""
+    try:
+        raw = (state_dir() / "iterations.jsonl").read_bytes().decode("utf-8", errors="replace")
+        today_d = datetime.strptime(today, "%Y-%m-%d").date()
+    except (OSError, ValueError):
+        return 0
+    count = 0
+    for line in raw.splitlines():
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict) or rec.get("sig") != sig:
+            continue
+        if rec.get("is_revert") is not True or rec.get("dry_run"):
+            continue
+        day = rec.get("date")
+        if not isinstance(day, str):
+            continue
+        try:
+            age = (today_d - datetime.strptime(day, "%Y-%m-%d").date()).days
+        except ValueError:
+            continue
+        if 0 <= age <= days:
+            count += 1
+    return count
+
+
+def _compute_run_status(
+    *,
+    error: str | None,
+    stopped: str | None,
+    accepted: int,
+    reverted: int,
+    skipped_count: int,
+    dlq_added: int,
+    baseline_red: list[str],
+    scores_failed: bool,
+    duties_failed: bool,
+    models_failed: bool,
+    push_pr_failed: bool,
+) -> str:
+    if (error is not None or stopped in TEST_TIMEOUTS or stopped in FATAL_STOP_REASONS
+            or (stopped == STATE_STRIKES and accepted == 0)):
+        return "failed"
+    if (reverted > 0 or skipped_count > 0 or dlq_added > 0 or baseline_red
+            or scores_failed or duties_failed or models_failed or push_pr_failed
+            or stopped == STATE_NO_TIME):
+        return "degraded"
+    return "ok"
+
+
 def _cooldown_sigs(today: str, nights: int = NIGHT_SIG_COOLDOWN, *,
                    include_empty: bool = True) -> set[str]:
-    """Память между ночами: сигнатуры в остывании — по ним уже открывали PR или их
-    уже пропускали (пустой образец, красная база). Хранится в iterations.jsonl
-    существующего каталога состояния ночного цикла, отдельной базы нет; откат —
-    не повод не пробовать снова, окна не продлеваются: считается последняя запись.
-    Битые байты и даты — мимо: файл читается с заменой повреждённых байтов,
-    нечитаемые строки отсеивает json.loads, целые читаются."""
+    """Память между ночами: сигнатуры в остывании — по ним уже открывали PR, пропускали
+    пустой образец (когда include_empty=True) или отправили в DLQ. Красная база НЕ
+    отправляет невиновного кандидата в остывание: она идёт в dlq.jsonl как P0."""
+    blocked = _dlq_cooldown_sigs(today)
     try:
         raw = (state_dir() / "iterations.jsonl").read_bytes().decode("utf-8", errors="replace")
     except OSError:
-        return set()
+        return blocked
     try:
         today_d = datetime.strptime(today, "%Y-%m-%d").date()
     except ValueError:
-        return set()
-    blocked: set[str] = set()
+        return blocked
     for line in raw.splitlines():
         try:
             rec = json.loads(line)
@@ -368,10 +552,14 @@ def _cooldown_sigs(today: str, nights: int = NIGHT_SIG_COOLDOWN, *,
         if not isinstance(rec, dict) or not (rec.get("accepted") or rec.get("skipped")):
             continue
         # Legacy receipts have only the display text. A timeout is inconclusive,
-        # and missing evidence only suppresses repeat notices for an empty sample.
+        # baseline_red belongs to origin/main (not the candidate), and missing evidence
+        # only suppresses repeat notices for an empty sample.
         if not rec.get("accepted"):
             code, label = rec.get("skip_code"), rec.get("skipped")
-            if code in TEST_TIMEOUTS.values() or label == f"{BASE_RED_PREFIX}: код pytest 124":
+            if (code in TEST_TIMEOUTS.values()
+                    or code in ("baseline_red", "pytest_launch_failed")
+                    or label == BASE_LAUNCH_ERR
+                    or (isinstance(label, str) and label.startswith(BASE_RED_PREFIX))):
                 continue
             if not include_empty and (code == "missing_sample" or label == EMPTY_SAMPLE):
                 continue
@@ -600,7 +788,7 @@ def _scrub_junit(path: Path) -> None:
 
 
 def _verify_base_green(worktree: Path, deadline: float, day_dir: Path, n: int,
-                       logs: list[str]) -> str | None:
+                       logs: list[str], failed_nodes: list[str] | None = None) -> str | None:
     """База обязана быть зелёной ДО работы исполнителя: красная база не доказывает
     «красное стало зелёным» — плавающий тест базы покрасит любую гипотезу, и PR
     по такому кандидату ночь не открывает. None — база зелёная (rc 0/5: без тестов
@@ -615,7 +803,7 @@ def _verify_base_green(worktree: Path, deadline: float, day_dir: Path, n: int,
     if rc in (0, 5):
         return None
     text = out + err
-    failed = sorted(_failed_tests(text))
+    failed = [_scrub_node_id(node) for node in sorted(_failed_tests(text))]
     why = ", ".join(failed[:3]) if failed else f"код pytest {rc}"
     path = _write_pytest_log(day_dir, n, "basepre", [str(a) for a in argv], rc, text)
     if path and logs is not None:
@@ -624,6 +812,10 @@ def _verify_base_green(worktree: Path, deadline: float, day_dir: Path, n: int,
         return TEST_QUEUE
     if rc == 124:
         return BASE_TIMEOUT
+    if rc == 127 or (not failed and ("No module named pytest" in text or "No module named 'pytest'" in text)):
+        return BASE_LAUNCH_ERR
+    if failed_nodes is not None:
+        failed_nodes.extend(failed)
     return f"{BASE_RED_PREFIX}: {why}"
 
 
@@ -716,7 +908,7 @@ def _verify_red_green(repo: Path, base: str, worktree: Path, files: list[str],
             if node.split("[", 1)[0] not in changed_nodes
         )
         if outsiders:
-            return _fail("на базе падают посторонние тесты: " + ", ".join(outsiders[:3]))
+            return _fail("на базе падают посторонние тесты: " + ", ".join(_scrub_node_id(n) for n in outsiders[:3]))
         for _attempt in range(2):  # зелёный прогон на ветке; один повтор для нестабильного теста
             timeout = _test_timeout(deadline)
             if timeout is None:
@@ -1129,304 +1321,448 @@ def _night_loop(
     max_iterations = int(max_iterations or DEFAULT_MAX_ITERATIONS)
     root = workroot_dir(workroot)
     now = _now()
-    deadline = (now + parse_span(deadline_in)) if deadline_in else paris_deadline(now)
-    deadline = min(deadline, paris_deadline(now))
-    date = datetime.fromtimestamp(now, PARIS).strftime("%Y-%m-%d")
+    night_end = paris_deadline(now)
+    deadline = (now + parse_span(deadline_in)) if deadline_in else night_end
+    deadline = min(deadline, night_end)
+    date = datetime.fromtimestamp(night_end, PARIS).strftime("%Y-%m-%d")
+    night_key = date
     day_dir = state_dir() / date
-    day_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    report_path = day_dir / "REPORT.md"
+    run_dir = (day_dir / "dry-run") if dry_run else day_dir
+    run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    report_path = run_dir / ("REPORT.dry-run.md" if dry_run else "REPORT.md")
+    status_path = run_dir / ("run-status.dry-run.json" if dry_run else "run-status.json")
+    started_at = datetime.fromtimestamp(now, PARIS).isoformat()
     lines = [
         "# Ночной цикл hw-run",
         "",
         f"- дата: {date}" + (" (dry-run: без push и PR)" if dry_run else ""),
         f"- дедлайн: {datetime.fromtimestamp(deadline, PARIS).isoformat()}",
     ]
-    accepted = reverted = 0
+    notice_cooldown = _cooldown_sigs(date)
+    cooldown = _cooldown_sigs(date, include_empty=False)
+    _atomic_write_json(status_path, {
+        "schema_version": RUN_STATUS_SCHEMA_VERSION,
+        "date": date,
+        "night_key": night_key,
+        "started_at": started_at,
+        "started_ts": now,
+        "finished_at": None,
+        "finished_ts": None,
+        "pid": os.getpid(),
+        "status": "running",
+        "mode": "dry_run" if dry_run else "apply",
+        "accepted": 0,
+        "reverted": 0,
+        "skipped": 0,
+        "baseline_red": [],
+        "dlq_added": 0,
+        "prs": [],
+        "stopped": None,
+        "report_path": str(report_path),
+        "error": None,
+    })
+    return _night_body(
+        repo=repo, cfg=cfg, deadline=deadline, date=date, day_dir=run_dir,
+        report_path=report_path, status_path=status_path, worker_cmd=worker_cmd,
+        dry_run=dry_run, max_iterations=max_iterations, root=root, min_count=min_count,
+        lines=lines, notice_cooldown=notice_cooldown, cooldown=cooldown,
+        started_at=started_at, now=now, night_key=night_key,
+    )
+
+
+def _night_body(
+    *, repo: Path, cfg: dict, deadline: float, date: str, day_dir: Path,
+    report_path: Path, status_path: Path, worker_cmd, dry_run: bool,
+    max_iterations: int, root: Path, min_count: int, lines: list[str],
+    notice_cooldown: set[str], cooldown: set[str], started_at: str,
+    now: float, night_key: str,
+) -> dict:
+    accepted = reverted = skipped_count = dlq_added = 0
     consecutive = 0
     started_iterations = 0
     tried: set = set()
     skipped_any = False
-    notice_cooldown = _cooldown_sigs(date)
-    cooldown = _cooldown_sigs(date, include_empty=False)
+    baseline_red_nodes: set[str] = set()
+    prs: list[str] = []
+    scores_failed = duties_failed = models_failed = push_pr_failed = False
     stopped: str | None = None
-    try:
-        import hw_scores
-        hw_scores.cmd_reconcile(dry_run=dry_run, as_json=True,
-                                time_budget_s=max(0, min(120, deadline - _now())))
-    except Exception:
-        lines.append("- свёртка вердиктов не удалась; цикл продолжен")
-    pruned = _prune_records()
-    if pruned and (pruned.get("compacted") or pruned.get("deleted")):
-        lines.append(
-            f"- чистка старых записей: свёрнуто {pruned['compacted']}, "
-            f"удалено {pruned['deleted']}, освобождено {pruned['freed_bytes']} байт"
-        )
-    duties = _run_duties(dry_run=dry_run)
-    if duties is None:
-        lines.append("- регулярные дела: сбой запуска; цикл продолжен")
-    elif duties.get("ran"):
-        lines.append("- регулярные дела: " + ", ".join(
-            f"{entry['name']} ({'успех' if entry['ok'] else 'неуспех'})" for entry in duties["ran"]))
-        lines.extend(f"  - {entry['name']}: {entry['note'].removeprefix(entry['name'] + ': ')}" for entry in duties["ran"] if entry.get("note"))
-    models_step = _run_models_step(deadline)
-    if models_step is None:
-        lines.append("- обзор моделей: шаг не удался; цикл продолжен")
-    else:
-        lines.extend(f"- модели: {line}" for line in models_step)
 
-    for n in range(1, max_iterations + 1):
-        remaining = deadline - _now()
-        # + второй тестовый бюджет: прогон базы до исполнителя + приёмка red→green
-        if remaining < WORKER_ESTIMATE_S + 2 * TESTS_ESTIMATE_S + TAIL_RESERVE_S:
-            stopped = STATE_NO_TIME
-            break
-        summary = hw_events.summary(hours=SUMMARY_HOURS, limit=SUMMARY_LIMIT)
-        for slot in skipped_empty_samples(summary, min_count=min_count, tried=tuple(tried),
-                                          cooldown=tuple(notice_cooldown)):
-            tried.add(slot["sig"])
-            skipped_any = True
-            lines.append(
-                f"- пропуск: сигнатура {slot['sig']} — пустой образец ошибки, воспроизвести нечего"
-            )
-            _append_iteration({
-                "ts": _now(), "date": date, "sig": slot["sig"], "class": slot.get("class"),
-                "reason_sig": slot.get("reason"), "count": slot.get("count"),
-                "skipped": EMPTY_SAMPLE, "skip_code": "missing_sample",
-            })
-        candidate = pick_candidate(summary, min_count=min_count, tried=tuple(tried),
-                                   cooldown=tuple(cooldown))
-        if candidate is None:
-            cooling = sorted(
-                str(s.get("sig")) for s in (summary.get("top_signatures") or [])
-                if isinstance(s, dict) and s.get("sig") in cooldown and s.get("count", 0) >= min_count
-            )
-            if cooling:
-                lines.append(f"- остывание: {', '.join(cooling)} (недавние PR или пропуски)")
-            stopped = STATE_NO_CANDIDATES if (started_iterations or skipped_any) else STATE_NO_CHANGES
-            break
-        worktree = root / f"hollywool-agents-night-{date}-{n}"
-        branch = f"night/{date}-{n}"
-        if branch == "main" or not str(branch).startswith("night/"):  # предохранитель, не хитрость
-            stopped = "имя ветки вне области"
-            break
-        brief_path = day_dir / f"brief-{n}.md"
-        brief_path.write_text(_brief_text(candidate), encoding="utf-8")
-        tried.add(candidate["sig"])
-        rc_base, base_out, _err = _run(["git", "-C", str(repo), "rev-parse", "origin/main"], timeout=30)
-        if rc_base != 0 or not base_out.strip():
-            lines.append(f"- {n}: база не определена (rev-parse origin/main), цикл остановлен")
-            stopped = "база не определена"
-            break
-        base = base_out.strip()  # база фиксируется при создании worktree, не «плавает»
-        rc, _out, err = _run(
-            ["git", "-C", str(repo), "worktree", "add", "-b", branch, worktree, base], timeout=120
-        )
-        if rc != 0 or not worktree.exists():
-            lines.append(f"- {n}: worktree не создан, цикл остановлен")
-            stopped = "worktree не создан"
-            break
-        started_iterations = n
-        lines.append(
-            f"- итерация {n}: сигнатура {candidate['sig']} ({candidate.get('class')}, "
-            f"count={candidate.get('count')}), ветка {branch}"
-        )
-        pytest_logs: list[str] = []
-        # база до исполнителя обязана быть зелёной: красная база — не доказательство
-        reason = _verify_base_green(worktree, deadline, day_dir, n, pytest_logs)
-        worker_commits = None
-        remote_ok = True
-        # очередь могла съесть ночь: исполнителю нужен полный срок, иначе это не его неудача
-        if reason is None and deadline - _now() < WORKER_ESTIMATE_S + TESTS_ESTIMATE_S + TAIL_RESERVE_S:
-            reason = WORKER_NO_TIME
-        if reason is None:
-            remaining = deadline - _now()  # прогон базы потратил время — пересчитываем
-            worker_timeout = int(min(WORKER_ESTIMATE_S, remaining - TESTS_ESTIMATE_S - TAIL_RESERVE_S))
-            worker_argv = build_worker_argv(
-                worker_cmd, worktree, brief_path, remaining,
-                worker_agent=cfg.get("worker_agent", ""), worker_model=cfg.get("worker_model", ""),
-                worker_effort=cfg.get("worker_effort", ""),
-                task_id=f"night-{date.replace('-', '')}-{n}",
-            )
-            rc_worker, _wo, _we = _run(worker_argv, cwd=worktree, timeout=worker_timeout + 60)
-            if rc_worker != 0:
-                # blocked, incomplete, exit_nonzero и таймаут (124): правки без успешного
-                # завершения исполнителя не принимаются, дальше ни проверок, ни push, ни PR
-                reason = f"исполнитель завершился неуспешно (код {rc_worker})"
-
-            # исполнитель мог сам опубликовать ветку: коммит, push и PR делает драйвер, бриф это запрещает
-            rc_remote, out_remote, _err = _run(
-                ["git", "-C", str(worktree), "ls-remote", "--heads", "origin", branch], timeout=60
-            )
-            remote_ok = rc_remote == 0
-            if reason is None and remote_ok and out_remote.strip():
-                reason = WORKER_PUBLISH_REASON
-            if reason is None:
-                files = _changed_files(str(worktree), base)
-                if not files:
-                    reason = "исполнитель не оставил правок"
-                elif any(not f.startswith("tools/hw-run/") for f in files):
-                    reason = "правка вне tools/hw-run/"
-            if reason is None:
-                rc_count, out_count, _err = _run(
-                    ["git", "-C", str(worktree), "rev-list", "--count", f"{base}..HEAD"], timeout=30
-                )
-                if rc_count == 0 and out_count.strip().isdigit():
-                    worker_commits = int(out_count.strip())
-            if reason is None:
-                # red→green: падение на чистой базе, зелёность на ветке, свой гейт времени на каждый шаг
-                reason = _verify_red_green(repo, base, worktree, files, deadline, day_dir, n, pytest_logs)
-
-        iteration = {
-            "ts": _now(),
+    def _write_status(status: str, *, finished: bool = False, error: str | None = None) -> None:
+        finished_ts = _now() if finished else None
+        _atomic_write_json(status_path, {
+            "schema_version": RUN_STATUS_SCHEMA_VERSION,
             "date": date,
-            "n": n,
-            "sig": candidate["sig"],
-            "class": candidate.get("class"),
-            "reason_sig": candidate.get("reason"),
-            "count": candidate.get("count"),
-            "branch": branch,
-            "base_sha": base,
-            "task_id": f"night-{date.replace('-', '')}-{n}",
-            "worktree": str(worktree),
-            "brief": str(brief_path),
-        }
-        if worker_commits is not None:
-            iteration["worker_commits"] = worker_commits
-        if not remote_ok:
-            iteration["remote_check"] = "не удалось"
-        checked: dict[str, str] = {}   # рассмотренные манифесты: имя → рассчитанный текст
-        updated: set[str] = set()      # манифесты, записанные и заложенные в этой итерации
-        push_note = ""
-        if reason is None:
-            if not _on_branch(worktree, branch):
-                reason = "неверная ветка перед add"
-            else:
-                budget_start = _now()
-                # общий срок на все git-команды шага (add, суммы манифеста, коммит,
-                # проверка готового коммита): бюджет выдаётся один, не каждой заново
-                budget = _step_timeout(deadline, COMMIT_ESTIMATE_S)
+            "night_key": night_key,
+            "started_at": started_at,
+            "started_ts": now,
+            "finished_at": datetime.fromtimestamp(finished_ts, PARIS).isoformat() if finished_ts is not None else None,
+            "finished_ts": finished_ts,
+            "pid": os.getpid(),
+            "status": status,
+            "mode": "dry_run" if dry_run else "apply",
+            "accepted": accepted,
+            "reverted": reverted,
+            "skipped": skipped_count,
+            "baseline_red": sorted(baseline_red_nodes),
+            "dlq_added": dlq_added,
+            "prs": list(prs),
+            "stopped": stopped,
+            "report_path": str(report_path),
+            "error": error,
+        })
 
-                def time_left(budget: int | None = budget,
-                              start: float = budget_start) -> int:  # связываем значения итерации
-                    return max(0, int((budget or 0) - (_now() - start)))
+    try:
+        try:
+            import hw_scores
+            rec_summary = hw_scores.cmd_reconcile(dry_run=dry_run, as_json=True,
+                                                  time_budget_s=max(0, min(120, deadline - _now())))
+            if isinstance(rec_summary, dict) and (rec_summary.get("reasons") or {}).get("gh_error"):
+                scores_failed = True
+                lines.append("- свёртка вердиктов: ошибка GitHub (gh_error); цикл продолжен")
+        except Exception:
+            scores_failed = True
+            lines.append("- свёртка вердиктов не удалась; цикл продолжен")
+        pruned = _prune_records()
+        if pruned and (pruned.get("compacted") or pruned.get("deleted")):
+            lines.append(
+                f"- чистка старых записей: свёрнуто {pruned['compacted']}, "
+                f"удалено {pruned['deleted']}, освобождено {pruned['freed_bytes']} байт"
+            )
+        duties = _run_duties(dry_run=dry_run)
+        if duties is None:
+            duties_failed = True
+            lines.append("- регулярные дела: сбой запуска; цикл продолжен")
+        elif duties.get("ran"):
+            if any(not entry.get("ok") for entry in duties["ran"]):
+                duties_failed = True
+            lines.append("- регулярные дела: " + ", ".join(
+                f"{entry['name']} ({'успех' if entry['ok'] else 'неуспех'})" for entry in duties["ran"]))
+            lines.extend(f"  - {entry['name']}: {entry['note'].removeprefix(entry['name'] + ': ')}" for entry in duties["ran"] if entry.get("note"))
+        models_step = _run_models_step(deadline)
+        if models_step is None:
+            models_failed = True
+            lines.append("- обзор моделей: шаг не удался; цикл продолжен")
+        else:
+            lines.extend(f"- модели: {line}" for line in models_step)
 
-                if budget is None:
-                    reason = "не успел до дедлайна: add"
-                elif _run(["git", "-C", worktree, "reset", "--soft", base],
-                          timeout=time_left())[0] != 0:
-                    # ночь публикует ровно один свой коммит поверх базы: коммиты исполнителя
-                    # складываются в него; ветка возвращается на базу, рабочие файлы и индекс
-                    # не меняются
-                    reason = "git reset не выполнен"
-                elif _run(["git", "-C", worktree, "add", "-A", "tools/hw-run"],
-                          timeout=time_left())[0] != 0:
-                    reason = "git add не выполнен"
-                elif not _on_branch(worktree, branch):
-                    reason = "неверная ветка перед коммитом"
-                elif not time_left():
-                    reason = "не успел до дедлайна: коммит"
-                else:
-                    reason = _stage_manifest_shas(worktree, base, files, time_left, checked, updated)
-                if reason is None and not time_left():
-                    reason = "не успел до дедлайна: коммит"
+        for n in range(1, max_iterations + 1):
+            remaining = deadline - _now()
+            # + второй тестовый бюджет: прогон базы до исполнителя + приёмка red→green
+            if remaining < WORKER_ESTIMATE_S + 2 * TESTS_ESTIMATE_S + TAIL_RESERVE_S:
+                stopped = STATE_NO_TIME
+                break
+            summary = hw_events.summary(hours=SUMMARY_HOURS, limit=SUMMARY_LIMIT)
+            for slot in skipped_empty_samples(summary, min_count=min_count, tried=tuple(tried),
+                                              cooldown=tuple(notice_cooldown)):
+                tried.add(slot["sig"])
+                skipped_any = True
+                skipped_count += 1
+                lines.append(
+                    f"- пропуск: сигнатура {slot['sig']} — пустой образец ошибки, воспроизвести нечего"
+                )
+                _append_iteration({
+                    "ts": _now(), "date": date, "sig": slot["sig"], "class": slot.get("class"),
+                    "reason_sig": slot.get("reason"), "count": slot.get("count"),
+                    "skipped": EMPTY_SAMPLE, "skip_code": "missing_sample",
+                })
+            candidate = pick_candidate(summary, min_count=min_count, tried=tuple(tried),
+                                       cooldown=tuple(cooldown))
+            if candidate is None:
+                cooling = sorted(
+                    str(s.get("sig")) for s in (summary.get("top_signatures") or [])
+                    if isinstance(s, dict) and s.get("sig") in cooldown and s.get("count", 0) >= min_count
+                )
+                if cooling:
+                    lines.append(f"- остывание: {', '.join(cooling)} (недавние PR или пропуски)")
+                stopped = STATE_NO_CANDIDATES if (started_iterations or skipped_any) else STATE_NO_CHANGES
+                break
+            worktree = root / (f"hollywool-agents-night-dry-{date}-{n}" if dry_run
+                               else f"hollywool-agents-night-{date}-{n}")
+            branch = f"night/dry-{date}-{n}" if dry_run else f"night/{date}-{n}"
+            if branch == "main" or not str(branch).startswith("night/"):  # предохранитель, не хитрость
+                stopped = "имя ветки вне области"
+                break
+            brief_path = day_dir / f"brief-{n}.md"
+            brief_path.write_text(_brief_text(candidate), encoding="utf-8")
+            tried.add(candidate["sig"])
+            rc_base, base_out, _err = _run(["git", "-C", str(repo), "rev-parse", "origin/main"], timeout=30)
+            if rc_base != 0 or not base_out.strip():
+                lines.append(f"- {n}: база не определена (rev-parse origin/main), цикл остановлен")
+                stopped = "база не определена"
+                break
+            base = base_out.strip()  # база фиксируется при создании worktree, не «плавает»
+            rc, _out, err = _run(
+                ["git", "-C", str(repo), "worktree", "add", "-b", branch, worktree, base], timeout=120
+            )
+            if rc != 0 or not worktree.exists():
+                lines.append(f"- {n}: worktree не создан, цикл остановлен")
+                stopped = "worktree не создан"
+                break
+            started_iterations = n
+            lines.append(
+                f"- итерация {n}: сигнатура {candidate['sig']} ({candidate.get('class')}, "
+                f"count={candidate.get('count')}), ветка {branch}"
+            )
+            pytest_logs: list[str] = []
+            base_failed_nodes: list[str] = []
+            # база до исполнителя обязана быть зелёной: красная база — не доказательство
+            reason = _verify_base_green(worktree, deadline, day_dir, n, pytest_logs, base_failed_nodes)
+            worker_commits = None
+            worker_timed_out = False
+            remote_ok = True
+            # очередь могла съесть ночь: исполнителю нужен полный срок, иначе это не его неудача
+            if reason is None and deadline - _now() < WORKER_ESTIMATE_S + TESTS_ESTIMATE_S + TAIL_RESERVE_S:
+                reason = WORKER_NO_TIME
+            if reason is None:
+                remaining = deadline - _now()  # прогон базы потратил время — пересчитываем
+                worker_timeout = int(min(WORKER_ESTIMATE_S, remaining - TESTS_ESTIMATE_S - TAIL_RESERVE_S))
+                worker_argv = build_worker_argv(
+                    worker_cmd, worktree, brief_path, remaining,
+                    worker_agent=cfg.get("worker_agent", ""), worker_model=cfg.get("worker_model", ""),
+                    worker_effort=cfg.get("worker_effort", ""),
+                    task_id=f"night-{date.replace('-', '')}-{n}",
+                )
+                rc_worker, _wo, _we = _run(worker_argv, cwd=worktree, timeout=worker_timeout + 60)
+                if rc_worker != 0:
+                    worker_timed_out = _is_worker_timeout(rc_worker, _wo, _we)
+                    # blocked, incomplete, exit_nonzero и таймаут (124 / JSON reason=timeout): правки без успешного
+                    # завершения исполнителя не принимаются, дальше ни проверок, ни push, ни PR
+                    reason = f"исполнитель завершился неуспешно (код {rc_worker})"
+
+                # исполнитель мог сам опубликовать ветку: коммит, push и PR делает драйвер, бриф это запрещает
+                rc_remote, out_remote, _err = _run(
+                    ["git", "-C", str(worktree), "ls-remote", "--heads", "origin", branch], timeout=60
+                )
+                remote_ok = rc_remote == 0
+                if reason is None and remote_ok and out_remote.strip():
+                    reason = WORKER_PUBLISH_REASON
                 if reason is None:
-                    # после reset --soft базы пустой индекс всегда означает «коммит не создан»,
-                    # коммитил исполнитель или нет: ночь публикует ровно один свой коммит
-                    rc_index, _o, _e = _run(
-                        ["git", "-C", worktree, "diff", "--cached", "--quiet"], timeout=time_left()
+                    files = _changed_files(str(worktree), base)
+                    if not files:
+                        reason = "исполнитель не оставил правок"
+                    elif any(not f.startswith("tools/hw-run/") for f in files):
+                        reason = "правка вне tools/hw-run/"
+                if reason is None:
+                    rc_count, out_count, _err = _run(
+                        ["git", "-C", str(worktree), "rev-list", "--count", f"{base}..HEAD"], timeout=30
                     )
-                    if rc_index == 0:
-                        reason = "коммит не создан"
-                    else:
-                        rc_commit, _o, _e = _run(
-                            ["git", "-C", worktree,
-                             "-c", "user.email=hw-run-night@local", "-c", "user.name=hw-run-night",
-                             "commit", "-m", f"night: {candidate['sig']} {candidate.get('reason')}"],
-                            cwd=worktree, timeout=time_left(),
-                        )
-                        if rc_commit != 0:
-                            reason = "коммит не создан"
+                    if rc_count == 0 and out_count.strip().isdigit():
+                        worker_commits = int(out_count.strip())
                 if reason is None:
-                    # после коммита и до push: готовый коммит содержит только проверенное
-                    reason = _verify_commit(worktree, base, files, checked, updated, time_left)
-        if reason is None:
-            pr_created = False
-            if not dry_run:
-                # только своя ветка: push в main и merge исключены по условию и guard-ом выше
-                pr_created, push_note = _push_and_pr(worktree, branch, candidate, day_dir, n, lines, repo, deadline)
-            if pr_created:
-                accepted += 1
-                consecutive = 0
-                iteration |= {"accepted": True, "reason": push_note}
-                lines.append(f"  → принято ({push_note})")
-            else:
-                # правка прошла проверки и осталась на ветке, но PR не открыт: остывания нет,
-                # следующая ночь возьмёт сигнатуру снова. dry-run (намеренно без PR) считается
-                # принятой работой, как раньше; сбой push или PR не считается и не сбрасывает
-                # счётчик неудач подряд
-                if dry_run:
+                    # red→green: падение на чистой базе, зелёность на ветке, свой гейт времени на каждый шаг
+                    reason = _verify_red_green(repo, base, worktree, files, deadline, day_dir, n, pytest_logs)
+
+            iteration = {
+                "ts": _now(),
+                "date": date,
+                "n": n,
+                "sig": candidate["sig"],
+                "class": candidate.get("class"),
+                "reason_sig": candidate.get("reason"),
+                "count": candidate.get("count"),
+                "branch": branch,
+                "base_sha": base,
+                "task_id": f"night-{date.replace('-', '')}-{n}",
+                "worktree": str(worktree),
+                "brief": str(brief_path),
+                "dry_run": dry_run,
+            }
+            if worker_commits is not None:
+                iteration["worker_commits"] = worker_commits
+            if not remote_ok:
+                iteration["remote_check"] = "не удалось"
+            checked: dict[str, str] = {}   # рассмотренные манифесты: имя → рассчитанный текст
+            updated: set[str] = set()      # манифесты, записанные и заложенные в этой итерации
+            push_note = ""
+            if reason is None:
+                if not _on_branch(worktree, branch):
+                    reason = "неверная ветка перед add"
+                else:
+                    budget_start = _now()
+                    # общий срок на все git-команды шага (add, суммы манифеста, коммит,
+                    # проверка готового коммита): бюджет выдаётся один, не каждой заново
+                    budget = _step_timeout(deadline, COMMIT_ESTIMATE_S)
+
+                    def time_left(budget: int | None = budget,
+                                  start: float = budget_start) -> int:  # связываем значения итерации
+                        return max(0, int((budget or 0) - (_now() - start)))
+
+                    if budget is None:
+                        reason = "не успел до дедлайна: add"
+                    elif _run(["git", "-C", worktree, "reset", "--soft", base],
+                              timeout=time_left())[0] != 0:
+                        # ночь публикует ровно один свой коммит поверх базы: коммиты исполнителя
+                        # складываются в него; ветка возвращается на базу, рабочие файлы и индекс
+                        # не меняются
+                        reason = "git reset не выполнен"
+                    elif _run(["git", "-C", worktree, "add", "-A", "tools/hw-run"],
+                              timeout=time_left())[0] != 0:
+                        reason = "git add не выполнен"
+                    elif not _on_branch(worktree, branch):
+                        reason = "неверная ветка перед коммитом"
+                    elif not time_left():
+                        reason = "не успел до дедлайна: коммит"
+                    else:
+                        reason = _stage_manifest_shas(worktree, base, files, time_left, checked, updated)
+                    if reason is None and not time_left():
+                        reason = "не успел до дедлайна: коммит"
+                    if reason is None:
+                        # после reset --soft базы пустой индекс всегда означает «коммит не создан»,
+                        # коммитил исполнитель или нет: ночь публикует ровно один свой коммит
+                        rc_index, _o, _e = _run(
+                            ["git", "-C", worktree, "diff", "--cached", "--quiet"], timeout=time_left()
+                        )
+                        if rc_index == 0:
+                            reason = "коммит не создан"
+                        else:
+                            rc_commit, _o, _e = _run(
+                                ["git", "-C", worktree,
+                                 "-c", "user.email=hw-run-night@local", "-c", "user.name=hw-run-night",
+                                 "commit", "-m", f"night: {candidate['sig']} {candidate.get('reason')}"],
+                                cwd=worktree, timeout=time_left(),
+                            )
+                            if rc_commit != 0:
+                                reason = "коммит не создан"
+                    if reason is None:
+                        # после коммита и до push: готовый коммит содержит только проверенное
+                        reason = _verify_commit(worktree, base, files, checked, updated, time_left)
+            if reason is None:
+                pr_created = False
+                if not dry_run:
+                    # только своя ветка: push в main и merge исключены по условию и guard-ом выше
+                    pr_created, push_note = _push_and_pr(worktree, branch, candidate, day_dir, n, lines, repo, deadline)
+                if pr_created:
                     accepted += 1
                     consecutive = 0
+                    pr_url = next((tok for tok in push_note.split() if tok.startswith(("https://", "http://"))), None)
+                    if pr_url:
+                        prs.append(pr_url)
+                    iteration |= {"accepted": True, "reason": push_note}
+                    lines.append(f"  → принято ({push_note})")
                 else:
-                    consecutive += 1
-                iteration |= {"accepted": False, "reason": push_note or "принято (dry-run, без push)"}
-                lines.append(f"  → {iteration['reason']}; PR не открыт, остывания нет")
-        if reason is not None:
-            _run(["git", "-C", str(repo), "worktree", "remove", "--force", worktree], timeout=120)
-            pytest_log = pytest_logs[-1] if pytest_logs else None  # вывод ветки важнее вывода базы
-            if pytest_log:
-                iteration["log"] = pytest_log
-            if reason in TEST_TIMEOUTS:
-                iteration |= {"accepted": False, "skipped": reason, "reason": reason,
-                              "skip_code": TEST_TIMEOUTS[reason]}
-                _append_iteration(iteration)
-                # Other hypotheses need the same expensive prerequisite.
-                stopped = reason
+                    # правка прошла проверки и осталась на ветке, но PR не открыт: остывания нет,
+                    # следующая ночь возьмёт сигнатуру снова. dry-run (намеренно без PR) считается
+                    # принятой работой, как раньше; сбой push или PR не считается и не сбрасывает
+                    # счётчик неудач подряд
+                    if dry_run:
+                        accepted += 1
+                        consecutive = 0
+                    else:
+                        push_pr_failed = True
+                        consecutive += 1
+                    iteration |= {"accepted": False, "reason": push_note or "принято (dry-run, без push)"}
+                    lines.append(f"  → {iteration['reason']}; PR не открыт, остывания нет")
+            if reason is not None:
+                _run(["git", "-C", str(repo), "worktree", "remove", "--force", worktree], timeout=120)
+                pytest_log = pytest_logs[-1] if pytest_logs else None  # вывод ветки важнее вывода базы
+                if pytest_log:
+                    iteration["log"] = pytest_log
+                if reason in TEST_TIMEOUTS or reason == BASE_LAUNCH_ERR:
+                    skipped_count += 1
+                    skip_code = "pytest_launch_failed" if reason == BASE_LAUNCH_ERR else TEST_TIMEOUTS[reason]
+                    iteration |= {"accepted": False, "skipped": reason, "reason": reason,
+                                  "skip_code": skip_code, "is_revert": False}
+                    _append_iteration(iteration)
+                    # Other hypotheses need the same expensive prerequisite.
+                    stopped = reason
+                    _write_status("running")
+                    break
+                reverted += 1
+                consecutive += 1
+                if reason.startswith(BASE_RED_PREFIX):
+                    # красная база — дефект origin/main (P0 в DLQ), а не вина кандидата
+                    skipped_count += 1
+                    nodes = [_scrub_node_id(node) for node in (sorted(set(base_failed_nodes)) if base_failed_nodes else [reason])]
+                    baseline_red_nodes.update(nodes)
+                    iteration |= {"accepted": False, "skipped": reason, "reason": reason,
+                                  "skip_code": "baseline_red", "baseline_red": nodes, "is_revert": False}
+                    if not dry_run:
+                        base_hash = hashlib.sha256(",".join(nodes).encode("utf-8")).hexdigest()[:12]
+                        _append_dlq({
+                            "kind": "baseline_red",
+                            "sig": f"base:{base_hash}",
+                            "nodes": nodes,
+                            "date": date,
+                            "log": pytest_log,
+                        })
+                        dlq_added += 1
+                    log_note = f" (вывод: {pytest_log})" if pytest_log else ""
+                    lines.append(f"  → P0 база красная (кандидат не отправлен в остывание): {reason}{log_note}")
+                    _append_iteration(iteration)
+                    stopped = f"{BASE_RED_PREFIX}: P0 в DLQ"
+                    _write_status("running")
+                    break
+                else:
+                    is_real_revert = not dry_run and not worker_timed_out
+                    iteration |= {"accepted": False, "reason": reason, "is_revert": is_real_revert}
+                    if is_real_revert:
+                        prior_reverts = _recent_revert_count(candidate["sig"], date)
+                        if prior_reverts + 1 >= DLQ_MAX_REVERTS:
+                            until = (datetime.strptime(date, "%Y-%m-%d").date()
+                                     + timedelta(days=DLQ_COOLDOWN_DAYS)).isoformat()
+                            _append_dlq({
+                                "kind": "candidate_dlq",
+                                "sig": candidate["sig"],
+                                "reason": hw_events.scrub_secrets(reason),
+                                "date": date,
+                                "cooldown_until": until,
+                                "reverts": prior_reverts + 1,
+                            })
+                            dlq_added += 1
+                            iteration["dlq"] = True
+                marker = "ВНИМАНИЕ: " if reason == WORKER_PUBLISH_REASON else ""
+                log_note = f" (вывод: {pytest_log})" if pytest_log else ""
+                lines.append(f"  → {marker}откат: {reason}{log_note}")
+            _append_iteration(iteration)
+            _write_status("running")
+            if consecutive >= MAX_CONSECUTIVE_FAILS:
+                stopped = STATE_STRIKES
                 break
-            reverted += 1
-            consecutive += 1
-            if reason.startswith(BASE_RED_PREFIX):
-                # красная база — пропуск кандидата, как пустой образец: остывание
-                # NIGHT_SIG_COOLDOWN ночей, а не тихий откат без памяти
-                iteration |= {"accepted": False, "skipped": reason, "reason": reason,
-                              "skip_code": "baseline_red"}
-            else:
-                iteration |= {"accepted": False, "reason": reason}
-            marker = "ВНИМАНИЕ: " if reason == WORKER_PUBLISH_REASON else ""
-            head = "пропуск с остыванием" if reason.startswith(BASE_RED_PREFIX) else "откат"
-            log_note = f" (вывод: {pytest_log})" if pytest_log else ""
-            lines.append(f"  → {marker}{head}: {reason}{log_note}")
-        _append_iteration(iteration)
-        if consecutive >= MAX_CONSECUTIVE_FAILS:
-            stopped = STATE_STRIKES
-            break
 
-    if started_iterations == 0 and stopped is None:
-        stopped = STATE_NO_CHANGES
-    if stopped is None:
-        stopped = "потолок итераций исчерпан"
-    lines += [
-        "",
-        f"- итераций: {started_iterations}, принято: {accepted} (PR opened, dry-run simulated), откатов: {reverted}",
-        f"- итог: {stopped}",
-    ]
-    if not dry_run and deadline - _now() > 30:
-        try:
-            import hw_feedback
-            lines.extend(hw_feedback.report(state_dir(), repo, _run, _now()))
-        except Exception:
-            lines.append("- Night follow-up unavailable. No effect inferred.")
-    report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return {
-        "status": "done",
-        "dry_run": dry_run,
-        "deadline": datetime.fromtimestamp(deadline, PARIS).isoformat(),
-        "iterations": started_iterations,
-        "accepted": accepted,
-        "reverted": reverted,
-        "stopped": stopped,
-        "report": str(report_path),
-    }
+        if started_iterations == 0 and stopped is None:
+            stopped = STATE_NO_CHANGES
+        if stopped is None:
+            stopped = "потолок итераций исчерпан"
+        final_status = _compute_run_status(
+            error=None, stopped=stopped, accepted=accepted, reverted=reverted,
+            skipped_count=skipped_count, dlq_added=dlq_added,
+            baseline_red=sorted(baseline_red_nodes), scores_failed=scores_failed,
+            duties_failed=duties_failed, models_failed=models_failed,
+            push_pr_failed=push_pr_failed,
+        )
+        lines += [
+            "",
+            f"- итераций: {started_iterations}, принято: {accepted} (PR opened, dry-run simulated), откатов: {reverted}",
+            f"- итог: {stopped}",
+        ]
+        if not dry_run and deadline - _now() > 30:
+            try:
+                import hw_feedback
+                lines.extend(hw_feedback.report(state_dir(), repo, _run, _now()))
+            except Exception:
+                lines.append("- Night follow-up unavailable. No effect inferred.")
+        report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        _write_status(final_status, finished=True)
+        return {
+            "status": "done",
+            "run_status": final_status,
+            "run_status_path": str(status_path),
+            "dry_run": dry_run,
+            "deadline": datetime.fromtimestamp(deadline, PARIS).isoformat(),
+            "iterations": started_iterations,
+            "accepted": accepted,
+            "reverted": reverted,
+            "skipped": skipped_count,
+            "baseline_red": sorted(baseline_red_nodes),
+            "dlq_added": dlq_added,
+            "prs": prs,
+            "stopped": stopped,
+            "report": str(report_path),
+        }
+    except Exception as exc:
+        _write_status("failed", finished=True,
+                      error=hw_events.scrub_secrets(f"{type(exc).__name__}: {exc}"))
+        raise
 
 
 def _push_failure(rc: int, output: str) -> str:

@@ -633,9 +633,9 @@ def test_red_base_before_worker_skips_candidate_without_pr(workroot, repo, monke
     assert rec.get("skipped", "").startswith("база красная: ")  # пропуск, не тихий откат
 
 
-def test_red_base_skip_cools_signature_down(workroot, repo, monkeypatch):
-    """C: красная база — тоже пропуск с остыванием, как пустой образец: на следующую
-    ночь та же сигнатура не берётся, исполнитель не запускается."""
+def test_red_base_skip_quarantines_in_dlq_without_cooling_candidate(workroot, repo, monkeypatch):
+    """Красная база — дефект origin/main (P0 в dlq.jsonl и run-status.json):
+    невиновный кандидат НЕ отправляется в остывание и запускается, когда база зелёная."""
     write_night_config(worker_agent="glm-pi", worker_model="m", worker_effort="max")
     night_setup(monkeypatch, repo)
     clock = fake_clock(monkeypatch)
@@ -643,10 +643,11 @@ def test_red_base_skip_cools_signature_down(workroot, repo, monkeypatch):
         monkeypatch, repo,
         worker={"good-edit": {"files": {"tools/hw-run/tests/test_nightfix.py": "def test_new():\n    assert True\n"}}})
     inner = hw_night._run
+    base_is_red = {"v": True}
 
     def red_clean_base(argv, cwd=None, timeout=None):
         argv = [str(a) for a in argv]
-        if (argv[1:3] == ["-m", "pytest"] and "--collect-only" not in argv and cwd
+        if (base_is_red["v"] and argv[1:3] == ["-m", "pytest"] and "--collect-only" not in argv and cwd
                 and "-base" not in Path(cwd).name
                 and not (Path(cwd) / "tools/hw-run/tests/test_nightfix.py").exists()):
             return 1, "FAILED tools/hw-run/tests/test_flaky.py::test_flaky - assert False\n1 failed in 0.01s\n", ""
@@ -655,14 +656,25 @@ def test_red_base_skip_cools_signature_down(workroot, repo, monkeypatch):
     monkeypatch.setattr(hw_night, "_run", red_clean_base)
     add_problem_events("trouble one")
     first = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
-    assert first["reverted"] == 1
+    assert first["reverted"] == 1 and first["run_status"] == "degraded"
+    assert first["baseline_red"] == ["tools/hw-run/tests/test_flaky.py::test_flaky"]
+    assert first["dlq_added"] == 1
     rec = read_iterations()[-1]
     assert rec.get("skipped", "").startswith("база красная: ")
-    clock["t"] += 24 * 3600  # следующая ночь, те же события в окне 72 ч
+    status = json.loads((night_dir() / "2026-01-15" / "run-status.json").read_text(encoding="utf-8"))
+    assert status["schema_version"] == 1 and status["date"] == "2026-01-15" and status["night_key"] == "2026-01-15"
+    assert status["status"] == "degraded" and status["mode"] == "apply"
+    assert status["baseline_red"] == ["tools/hw-run/tests/test_flaky.py::test_flaky"]
+    assert status["finished_at"] and status["pid"] > 0
+    dlq = [json.loads(ln) for ln in (night_dir() / "dlq.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert dlq[-1]["kind"] == "baseline_red"
+    assert dlq[-1]["nodes"] == ["tools/hw-run/tests/test_flaky.py::test_flaky"]
+    assert rec["sig"] not in hw_night._cooldown_sigs("2026-01-16")
+    base_is_red["v"] = False
+    clock["t"] += 24 * 3600
     second = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
-    assert second["iterations"] == 0
-    assert not any(argv[0] == "good-edit" for argv in calls)  # сигнатура не взята снова
-    assert "остывание" in Path(second["report"]).read_text(encoding="utf-8")
+    assert second["iterations"] == 1 and second["accepted"] == 1
+    assert any(argv[0] == "good-edit" for argv in calls)
 
 
 def test_night_does_not_retake_signature_after_pr(workroot, repo, monkeypatch):
@@ -867,6 +879,8 @@ def test_worker_launch_error_is_recorded_and_loop_survives(workroot, repo, monke
         argv = [str(a) for a in argv]
         if argv[0] == hw_run_bin_path():
             return 127, "", f"[Errno 2] No such file or directory: '{argv[0]}'"
+        if argv[1:3] == ["-m", "pytest"]:
+            return 0, "", ""
         proc = subprocess.run(argv, cwd=str(cwd) if cwd else None, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=timeout)
         return proc.returncode, proc.stdout, proc.stderr
@@ -1350,7 +1364,7 @@ def test_worker_published_branch_refused(workroot, repo, monkeypatch):
         argv = [str(a) for a in argv]
         if "ls-remote" in argv:
             remote_calls.append(argv)
-            return 0, "1a2b3c4d\trefs/heads/night/2026-01-15-1\n", ""
+            return 0, "1a2b3c4d\trefs/heads/night/dry-2026-01-15-1\n", ""
         return original(argv, cwd=cwd, timeout=timeout)
 
     monkeypatch.setattr(hw_night, "_run", published_remote)
@@ -2795,3 +2809,529 @@ def test_commit_git_commands_share_one_budget(workroot, repo, monkeypatch):
                 if "ls-tree" in argv or "reset" in argv or ("add" in argv and "-A" in argv)]
     assert budgeted and budgeted[0] == hw_night.COMMIT_ESTIMATE_S
     assert budgeted == sorted(budgeted, reverse=True) and len(set(budgeted)) > 1
+
+
+def test_run_status_dry_run_does_not_overwrite_live_files(workroot, repo, monkeypatch):
+    import hw_scores
+    write_night_config(worker_agent="glm-pi", worker_model="m", worker_effort="max")
+    night_setup(monkeypatch, repo)
+    fake_clock(monkeypatch)
+    monkeypatch.setattr(hw_scores, "cmd_reconcile", lambda **kw: {"days": 14, "reasons": {}})
+    make_executor(
+        monkeypatch, repo,
+        worker={"good-edit": {"files": {"tools/hw-run/tests/test_nightfix.py": "def test_new():\n    assert True\n"}}})
+    inner = hw_night._run
+
+    def run_with_junit(argv, cwd=None, timeout=None):
+        res = inner(argv, cwd=cwd, timeout=timeout)
+        for arg in argv:
+            if str(arg).startswith("--junitxml="):
+                jp = Path(str(arg).split("=", 1)[1])
+                jp.parent.mkdir(parents=True, exist_ok=True)
+                jp.write_text("<testsuite name='dry'/>\n", encoding="utf-8")
+        return res
+
+    monkeypatch.setattr(hw_night, "_run", run_with_junit)
+    day = night_dir() / "2026-01-15"
+    day.mkdir(parents=True, exist_ok=True)
+    live_status = day / "run-status.json"
+    live_report = day / "REPORT.md"
+    live_xml = day / "pytest-1-basepre.xml"
+    live_status.write_text('{"sentinel": "live"}\n', encoding="utf-8")
+    live_report.write_text("# LIVE REPORT\n", encoding="utf-8")
+    live_xml.write_text("<testsuite name='live'/>\n", encoding="utf-8")
+    add_problem_events("trouble one")
+    out = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=True, repo=str(repo))
+    assert live_status.read_text(encoding="utf-8") == '{"sentinel": "live"}\n'
+    assert live_report.read_text(encoding="utf-8") == "# LIVE REPORT\n"
+    assert live_xml.read_text(encoding="utf-8") == "<testsuite name='live'/>\n"
+    dry_status = json.loads((day / "dry-run" / "run-status.dry-run.json").read_text(encoding="utf-8"))
+    assert dry_status["mode"] == "dry_run"
+    assert dry_status["status"] == "ok"
+    assert (day / "dry-run" / "pytest-1-basepre.xml").exists()
+    assert Path(out["report"]).parent == day / "dry-run"
+    assert Path(out["report"]).name == "REPORT.dry-run.md"
+    assert not (night_dir() / "dlq.jsonl").exists()
+
+
+def test_run_status_degraded_on_duty_failure_and_ok_on_idle(workroot, repo, monkeypatch):
+    import hw_scores
+    write_night_config(worker_agent="glm-pi", worker_model="m", worker_effort="max")
+    night_setup(monkeypatch, repo)
+    fake_clock(monkeypatch)
+    monkeypatch.setattr(hw_scores, "cmd_reconcile", lambda **kw: {"days": 14, "reasons": {}})
+    idle = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
+    assert idle["run_status"] == "ok"
+    monkeypatch.setattr(hw_night, "_run_duties",
+                        lambda **kw: {"ran": [{"name": "tmp-clean", "ok": False, "note": "boom"}]})
+    deg = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
+    assert deg["run_status"] == "degraded"
+    status = json.loads((night_dir() / "2026-01-15" / "run-status.json").read_text(encoding="utf-8"))
+    assert status["status"] == "degraded" and status["schema_version"] == 1
+
+
+def test_candidate_dlq_after_two_reverts_cools_down_signature(workroot, repo, monkeypatch):
+    write_night_config(worker_agent="glm-pi", worker_model="m", worker_effort="max")
+    night_setup(monkeypatch, repo)
+    clock = fake_clock(monkeypatch)
+    make_executor(monkeypatch, repo, worker={"bad-edit": {"files": {"README.md": "nope"}}})
+    add_problem_events("trouble one")
+    first = hw_night.run_night(deadline_in="6h", worker_cmd="bad-edit", dry_run=False, repo=str(repo))
+    assert first["reverted"] == 1 and first["dlq_added"] == 0
+    clock["t"] += 24 * 3600
+    second = hw_night.run_night(deadline_in="6h", worker_cmd="bad-edit", dry_run=False, repo=str(repo))
+    assert second["reverted"] == 1 and second["dlq_added"] == 1
+    dlq = [json.loads(ln) for ln in (night_dir() / "dlq.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert dlq[-1]["kind"] == "candidate_dlq" and dlq[-1]["reverts"] == 2
+    clock["t"] += 24 * 3600
+    third = hw_night.run_night(deadline_in="6h", worker_cmd="bad-edit", dry_run=False, repo=str(repo))
+    assert third["iterations"] == 0
+    assert "остывание" in Path(third["report"]).read_text(encoding="utf-8")
+
+
+def test_run_status_failed_on_crash(workroot, repo, monkeypatch):
+    write_night_config(worker_agent="glm-pi", worker_model="m", worker_effort="max")
+    night_setup(monkeypatch, repo)
+    fake_clock(monkeypatch)
+    make_executor(
+        monkeypatch, repo,
+        worker={"good-edit": {"files": {"tools/hw-run/tests/test_nightfix.py": "def test_new():\n    assert True\n"}}})
+    add_problem_events("trouble one")
+    calls = {"n": 0}
+    orig_summary = hw_night.hw_events.summary
+
+    def boom_on_second(**kw):
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            raise RuntimeError("disk gone https://alice:secret@example.invalid/token")
+        return orig_summary(**kw)
+
+    monkeypatch.setattr(hw_night.hw_events, "summary", boom_on_second)
+    with pytest.raises(RuntimeError, match="disk gone"):
+        hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
+    status = json.loads((night_dir() / "2026-01-15" / "run-status.json").read_text(encoding="utf-8"))
+    assert status["status"] == "failed" and status["finished_at"] is not None
+    assert "RuntimeError:" in status["error"]
+    assert "alice:secret" not in status["error"]
+    assert status["accepted"] == 1
+
+
+def test_baseline_red_scrubs_secrets_in_node_ids(workroot, repo, monkeypatch):
+    write_night_config(worker_agent="glm-pi", worker_model="m", worker_effort="max")
+    night_setup(monkeypatch, repo)
+    fake_clock(monkeypatch)
+    inner = hw_night._run
+
+    def red_secret(argv, cwd=None, timeout=None):
+        argv = [str(a) for a in argv]
+        if argv[1:3] == ["-m", "pytest"] and "--collect-only" not in argv:
+            return 1, "FAILED tools/hw-run/tests/test_a.py::test_x[https://alice:pw@example.invalid/t] - boom\n", ""
+        return inner(argv, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(hw_night, "_run", red_secret)
+    add_problem_events("trouble one")
+    out = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
+    status_text = (night_dir() / "2026-01-15" / "run-status.json").read_text(encoding="utf-8")
+    dlq_text = (night_dir() / "dlq.jsonl").read_text(encoding="utf-8")
+    report_text = Path(out["report"]).read_text(encoding="utf-8")
+    for text in (status_text, dlq_text, report_text):
+        assert "alice:pw" not in text
+
+
+def test_dry_run_revert_and_worker_timeout_do_not_trigger_dlq(workroot, repo, monkeypatch):
+    write_night_config(worker_agent="glm-pi", worker_model="m", worker_effort="max")
+    night_setup(monkeypatch, repo)
+    clock = fake_clock(monkeypatch)
+    make_executor(monkeypatch, repo, worker={"bad-edit": {"files": {"README.md": "nope"}}})
+    add_problem_events("trouble one")
+    dry = hw_night.run_night(deadline_in="6h", worker_cmd="bad-edit", dry_run=True, repo=str(repo))
+    assert dry["reverted"] == 1 and dry["dlq_added"] == 0
+    clock["t"] += 24 * 3600
+    real1 = hw_night.run_night(deadline_in="6h", worker_cmd="bad-edit", dry_run=False, repo=str(repo))
+    assert real1["reverted"] == 1 and real1["dlq_added"] == 0
+    assert not (night_dir() / "dlq.jsonl").exists()
+    inner = hw_night._run
+
+    def worker_timeout(argv, cwd=None, timeout=None):
+        argv = [str(a) for a in argv]
+        if argv[0] == "slow-edit":
+            return 124, "", "timeout"
+        return inner(argv, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(hw_night, "_run", worker_timeout)
+    clock["t"] += 24 * 3600
+    to1 = hw_night.run_night(deadline_in="6h", worker_cmd="slow-edit", dry_run=False, repo=str(repo))
+    clock["t"] += 24 * 3600
+    to2 = hw_night.run_night(deadline_in="6h", worker_cmd="slow-edit", dry_run=False, repo=str(repo))
+    assert to1["dlq_added"] == 0 and to2["dlq_added"] == 0
+    assert not (night_dir() / "dlq.jsonl").exists()
+
+
+def test_dry_run_branch_does_not_block_same_day_apply(workroot, repo, monkeypatch):
+    write_night_config(worker_agent="glm-pi", worker_model="m", worker_effort="max")
+    night_setup(monkeypatch, repo)
+    fake_clock(monkeypatch)
+    make_executor(
+        monkeypatch, repo,
+        worker={"good-edit": {"files": {"tools/hw-run/tests/test_nightfix.py": "def test_new():\n    assert True\n"}}})
+    add_problem_events("trouble one")
+    dry = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=True, repo=str(repo))
+    assert dry["accepted"] == 1
+    live = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
+    assert live["accepted"] == 1 and live["stopped"] != "worktree не создан"
+
+
+def test_night_key_uses_paris_night_end_not_short_deadline(workroot, repo, monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    write_night_config(worker_agent="glm-pi", worker_model="m", worker_effort="max")
+    night_setup(monkeypatch, repo)
+    paris = ZoneInfo("Europe/Paris")
+    t1 = datetime(2026, 1, 15, 23, 10, tzinfo=paris).timestamp()
+    t2 = datetime(2026, 1, 16, 0, 10, tzinfo=paris).timestamp()
+    clock = fake_clock(monkeypatch, start=t1)
+    r1 = hw_night.run_night(deadline_in="30m", dry_run=False, repo=str(repo))
+    clock["t"] = t2
+    r2 = hw_night.run_night(deadline_in="30m", dry_run=False, repo=str(repo))
+    s1 = json.loads(Path(r1["run_status_path"]).read_text(encoding="utf-8"))
+    s2 = json.loads(Path(r2["run_status_path"]).read_text(encoding="utf-8"))
+    assert s1["night_key"] == s2["night_key"] == "2026-01-16"
+
+
+def test_pytest_launch_error_127_is_failed_not_baseline_red(workroot, repo, monkeypatch):
+    write_night_config(worker_agent="glm-pi", worker_model="m", worker_effort="max")
+    night_setup(monkeypatch, repo)
+    fake_clock(monkeypatch)
+    inner = hw_night._run
+
+    def launch_err(argv, cwd=None, timeout=None):
+        argv = [str(a) for a in argv]
+        if argv[1:3] == ["-m", "pytest"]:
+            return 127, "", "pytest not found"
+        return inner(argv, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(hw_night, "_run", launch_err)
+    add_problem_events("trouble one")
+    out = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
+    assert out["run_status"] == "failed"
+    assert out["baseline_red"] == [] and out["dlq_added"] == 0
+    assert not (night_dir() / "dlq.jsonl").exists()
+
+
+def test_append_dlq_rolls_back_partial_write_and_tightens_mode(workroot, repo, monkeypatch):
+    night_setup(monkeypatch, repo)
+    path = night_dir() / "dlq.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('{"ok":1}\n', encoding="utf-8")
+    os.chmod(path, 0o644)
+    real_write = os.write
+    calls = {"n": 0}
+
+    def fail_mid(fd, data):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return real_write(fd, data[:5])
+        raise OSError("ENOSPC")
+
+    monkeypatch.setattr(os, "write", fail_mid)
+    with pytest.raises(OSError, match="ENOSPC"):
+        hw_night._append_dlq({"kind": "candidate_dlq", "sig": "s"})
+    monkeypatch.setattr(os, "write", real_write)
+    assert path.read_text(encoding="utf-8") == '{"ok":1}\n'
+    assert (path.stat().st_mode & 0o777) == 0o600
+    hw_night._append_dlq({"kind": "candidate_dlq", "sig": "s2"})
+    rows = [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines()]
+    assert [r.get("ok") or r.get("sig") for r in rows] == [1, "s2"]
+
+
+def test_scores_gh_error_marks_run_degraded(workroot, repo, monkeypatch):
+    import hw_scores
+    write_night_config(worker_agent="glm-pi", worker_model="m", worker_effort="max")
+    night_setup(monkeypatch, repo)
+    fake_clock(monkeypatch)
+    monkeypatch.setattr(hw_scores, "cmd_reconcile",
+                        lambda **kw: {"days": 14, "reasons": {"gh_error": 1}})
+    out = hw_night.run_night(deadline_in="6h", dry_run=False, repo=str(repo))
+    assert out["run_status"] == "degraded"
+    assert "gh_error" in Path(out["report"]).read_text(encoding="utf-8")
+
+
+def test_native_hw_run_json_timeout_rc1_does_not_dlq(workroot, repo, monkeypatch):
+    write_night_config(worker_agent="glm-pi", worker_model="m", worker_effort="max")
+    night_setup(monkeypatch, repo)
+    clock = fake_clock(monkeypatch)
+    add_problem_events("trouble one")
+    inner = hw_night._run
+
+    def json_timeout(argv, cwd=None, timeout=None):
+        argv = [str(a) for a in argv]
+        if argv[0] == "hw-timeout":
+            return 1, json.dumps({"status": "failed", "reason": "timeout"}), ""
+        return inner(argv, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(hw_night, "_run", json_timeout)
+    r1 = hw_night.run_night(deadline_in="6h", worker_cmd="hw-timeout", dry_run=False, repo=str(repo))
+    clock["t"] += 24 * 3600
+    r2 = hw_night.run_night(deadline_in="6h", worker_cmd="hw-timeout", dry_run=False, repo=str(repo))
+    assert r1["dlq_added"] == 0 and r2["dlq_added"] == 0
+    assert not (night_dir() / "dlq.jsonl").exists()
+
+
+def test_missing_pytest_module_rc1_is_failed_not_baseline_red(workroot, repo, monkeypatch):
+    write_night_config(worker_agent="glm-pi", worker_model="m", worker_effort="max")
+    night_setup(monkeypatch, repo)
+    fake_clock(monkeypatch)
+    inner = hw_night._run
+
+    def no_pytest(argv, cwd=None, timeout=None):
+        argv = [str(a) for a in argv]
+        if argv[1:3] == ["-m", "pytest"]:
+            return 1, "", "/usr/bin/python3: No module named pytest\n"
+        return inner(argv, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(hw_night, "_run", no_pytest)
+    add_problem_events("trouble one")
+    out = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
+    assert out["run_status"] == "failed"
+    assert out["baseline_red"] == [] and out["dlq_added"] == 0
+    assert not (night_dir() / "dlq.jsonl").exists()
+
+
+def test_password_test_node_ids_stay_distinct_while_param_secret_is_scrubbed(workroot, repo, monkeypatch):
+    write_night_config(worker_agent="glm-pi", worker_model="m", worker_effort="max")
+    night_setup(monkeypatch, repo)
+    fake_clock(monkeypatch)
+    inner = hw_night._run
+
+    def two_password_failures(argv, cwd=None, timeout=None):
+        argv = [str(a) for a in argv]
+        if argv[1:3] == ["-m", "pytest"] and "--collect-only" not in argv:
+            return 1, (
+                "FAILED tools/hw-run/tests/test_password.py::test_a - assert False\n"
+                "FAILED tools/hw-run/tests/test_password.py::test_b[https://alice:pw@example.invalid/t] - assert False\n"
+            ), ""
+        return inner(argv, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(hw_night, "_run", two_password_failures)
+    add_problem_events("trouble one")
+    out = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
+    assert "tools/hw-run/tests/test_password.py::test_a" in out["baseline_red"]
+    assert any(n.startswith("tools/hw-run/tests/test_password.py::test_b[") and "alice:pw" not in n
+               for n in out["baseline_red"])
+    assert len(out["baseline_red"]) == 2
+    dlq_text = (night_dir() / "dlq.jsonl").read_text(encoding="utf-8")
+    assert "alice:pw" not in dlq_text and "test_password.py::test_a" in dlq_text
+
+
+def test_append_dlq_adds_newline_after_unterminated_crash_line(workroot, repo, monkeypatch):
+    night_setup(monkeypatch, repo)
+    path = night_dir() / "dlq.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('{"broken":', encoding="utf-8")
+    hw_night._append_dlq({
+        "kind": "candidate_dlq",
+        "sig": "sig-after-crash",
+        "cooldown_until": "2026-01-22",
+    })
+    assert "sig-after-crash" in hw_night._dlq_cooldown_sigs("2026-01-15")
+
+
+@pytest.mark.parametrize("fail_rc,fail_err", [(1, "/usr/bin/python3: No module named pytest\n"), (127, "pytest not found")])
+def test_pytest_launch_failed_does_not_cooldown_candidate(workroot, repo, monkeypatch, fail_rc, fail_err):
+    write_night_config(worker_agent="glm-pi", worker_model="m", worker_effort="max")
+    night_setup(monkeypatch, repo)
+    clock = fake_clock(monkeypatch)
+    make_executor(
+        monkeypatch, repo,
+        worker={"good-edit": {"files": {"tools/hw-run/tests/test_nightfix.py": "def test_new():\n    assert True\n"}}})
+    base_run = hw_night._run
+    state = {"broken": True}
+
+    def maybe_broken_pytest(argv, cwd=None, timeout=None):
+        argv = [str(a) for a in argv]
+        if state["broken"] and argv[1:3] == ["-m", "pytest"]:
+            return fail_rc, "", fail_err
+        return base_run(argv, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(hw_night, "_run", maybe_broken_pytest)
+    add_problem_events("trouble one")
+    first = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
+    assert first["run_status"] == "failed"
+    assert first["accepted"] == 0
+    assert read_iterations()[-1]["skip_code"] == "pytest_launch_failed"
+    state["broken"] = False
+    clock["t"] += 24 * 3600
+    second = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
+    assert second["iterations"] == 1 and second["accepted"] == 1
+    # Legacy receipt carrying only BASE_LAUNCH_ERR display text also must not cool down the signature.
+    legacy_path = night_dir() / "iterations.jsonl"
+    legacy_path.write_text(
+        json.dumps({"sig": "legacy-sig", "date": "2026-01-16", "accepted": False,
+                    "skipped": hw_night.BASE_LAUNCH_ERR}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    assert "legacy-sig" not in hw_night._cooldown_sigs("2026-01-17")
+
+
+def test_scrub_node_id_masks_tokens_outside_brackets_and_preserves_password_filename(workroot, repo, monkeypatch):
+    tok_gh = "gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"
+    tok_sk = "s" + "k-" + "proj-" + "A1b2C3d4E5f6G7h8I9j0K1l2"
+    url_pw = "https://" + "alice" + ":" + "pw" + "@example.invalid/t"
+    bearer = "Bearer " + "mysecrettokenvalue123"
+    kv_tok = "token" + "=" + "supersecretvalue"
+    long_name = "test_" + "very_long_snake_case_identifier_name_over_thirty_two_chars"
+
+    assert hw_night._scrub_node_id("tests/test_password.py::test_a") == "tests/test_password.py::test_a"
+    assert hw_night._scrub_node_id("tests/test_password.py::TestSecret::test_token_ok") == "tests/test_password.py::TestSecret::test_token_ok"
+    assert hw_night._scrub_node_id(f"tests/test_a.py::{long_name}") == f"tests/test_a.py::{long_name}"
+    for secret, raw in [(tok_gh, f"test_{tok_gh}"), (tok_sk, f"test_{tok_sk}"), ("pw", f"test_{url_pw}"),
+                        ("mysecrettokenvalue123", f"test {bearer}"), ("supersecretvalue", f"test_{kv_tok}")]:
+        scrubbed = hw_night._scrub_node_id(f"tests/test_a.py::{raw}")
+        assert secret not in scrubbed
+
+    url_dbl = "https://" + "alice" + ":" + "a::b" + "@example.invalid/t"
+    url_proto_dbl = "tests/test_other.py::test_//" + "alice" + "::" + "fakeTail" + "@example.invalid/t"
+    url_cross_unclosed = "tests/test_other.py::test_//" + "alice" + "::" + "fakeTail" + "[part]@example.invalid/t"
+    url_bracket = "tests/test_other.py::test_https://" + "alice" + ":" + "a[b" + "@example.invalid/t"
+    kv_dbl = "token" + "=" + "foo::bar"
+    bearer_dbl = "Bearer " + "foo::bar"
+    for bad_node, forbidden in [
+        (f"tools/hw-run/tests/test_a.py::test_{url_dbl}", ("a::b", "alice")),
+        (f"tools/hw-run/tests/test_password.py::test_{url_dbl}", ("a::b", "alice")),
+        (url_proto_dbl, ("fakeTail", "alice")),
+        (url_cross_unclosed, ("fakeTail", "alice")),
+        (url_bracket, ("a[b", "alice")),
+        (f"tools/hw-run/tests/test_a.py::test_{kv_dbl}", ("foo", "bar")),
+        (f"tools/hw-run/tests/test_a.py::test {bearer_dbl}", ("foo", "bar")),
+        (url_dbl, ("a::b", "alice")),
+    ]:
+        scrubbed = hw_night._scrub_node_id(bad_node)
+        for secret in forbidden:
+            assert secret not in scrubbed, (bad_node, scrubbed)
+
+    write_night_config(worker_agent="glm-pi", worker_model="m", worker_effort="max")
+    night_setup(monkeypatch, repo)
+    fake_clock(monkeypatch)
+    inner = hw_night._run
+
+    def red_token_outside_brackets(argv, cwd=None, timeout=None):
+        argv = [str(a) for a in argv]
+        if argv[1:3] == ["-m", "pytest"] and "--collect-only" not in argv:
+            return 1, (
+                f"FAILED tools/hw-run/tests/test_password.py::test_x_{tok_gh} - boom\n"
+                f"FAILED tools/hw-run/tests/test_a.py::test_{url_dbl} - boom\n"
+            ), ""
+        return inner(argv, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(hw_night, "_run", red_token_outside_brackets)
+    add_problem_events("trouble one")
+    out = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
+    for path in (
+        night_dir() / "2026-01-15" / "run-status.json",
+        Path(out["report"]),
+        night_dir() / "iterations.jsonl",
+        night_dir() / "dlq.jsonl",
+    ):
+        text = path.read_text(encoding="utf-8")
+        assert tok_gh not in text, path
+        assert "a::b" not in text and "alice" not in text, path
+        assert "test_password.py::test_x_" in text, path
+
+
+def test_scrub_node_id_keeps_email_params_distinct_and_scrubs_atypical_urls(workroot, repo, monkeypatch):
+    email_one = "tools/hw-run/tests/test_x.py::test_one[reader@example.invalid]"
+    email_two = "tools/hw-run/tests/test_x.py::test_two[reader@example.invalid]"
+    assert hw_night._scrub_node_id(email_one) == email_one
+    assert hw_night._scrub_node_id(email_two) == email_two
+
+    write_night_config(worker_agent="glm-pi", worker_model="m", worker_effort="max")
+    night_setup(monkeypatch, repo)
+    fake_clock(monkeypatch)
+    inner = hw_night._run
+
+    def red_emails(argv, cwd=None, timeout=None):
+        argv = [str(a) for a in argv]
+        if argv[1:3] == ["-m", "pytest"] and "--collect-only" not in argv:
+            return 1, f"FAILED {email_one} - boom\nFAILED {email_two} - boom\n", ""
+        return inner(argv, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(hw_night, "_run", red_emails)
+    add_problem_events("trouble one")
+    out = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
+    assert len(out["baseline_red"]) == 2
+    assert email_one in out["baseline_red"] and email_two in out["baseline_red"]
+    for path in (
+        night_dir() / "2026-01-15" / "run-status.json",
+        Path(out["report"]),
+        night_dir() / "dlq.jsonl",
+    ):
+        text = path.read_text(encoding="utf-8")
+        assert email_one in text and email_two in text, path
+
+    url_cross_unclosed = "tests/test_other.py::test_//" + "alice" + "::" + "fakeTail" + "[part]@example.invalid/t"
+    url_bracket = "tests/test_other.py::test_https://" + "alice" + ":" + "a[b" + "@example.invalid/t"
+    assert "fakeTail" not in hw_night._scrub_node_id(url_cross_unclosed)
+    assert "alice" not in hw_night._scrub_node_id(url_cross_unclosed)
+    assert "a[b" not in hw_night._scrub_node_id(url_bracket)
+    assert "alice" not in hw_night._scrub_node_id(url_bracket)
+
+
+def test_scrub_node_id_scrubs_atypical_cross_bracket_urls_end_to_end(workroot, repo, monkeypatch):
+    url_cross_unclosed = "tests/test_other.py::test_//" + "alice" + "::" + "fakeTail" + "[part]@example.invalid/t"
+    url_bracket = "tests/test_other.py::test_https://" + "alice" + ":" + "a[b" + "@example.invalid/t"
+    write_night_config(worker_agent="glm-pi", worker_model="m", worker_effort="max")
+    night_setup(monkeypatch, repo)
+    fake_clock(monkeypatch)
+    inner = hw_night._run
+
+    def red_atypical(argv, cwd=None, timeout=None):
+        argv = [str(a) for a in argv]
+        if argv[1:3] == ["-m", "pytest"] and "--collect-only" not in argv:
+            return 1, f"FAILED {url_cross_unclosed} - boom\nFAILED {url_bracket} - boom\n", ""
+        return inner(argv, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(hw_night, "_run", red_atypical)
+    add_problem_events("trouble two")
+    out2 = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
+    for path in (
+        night_dir() / "2026-01-15" / "run-status.json",
+        Path(out2["report"]),
+        night_dir() / "iterations.jsonl",
+        night_dir() / "dlq.jsonl",
+    ):
+        text = path.read_text(encoding="utf-8")
+        assert "fakeTail" not in text and "alice" not in text and "a[b" not in text, path
+
+
+def test_red_run_outsider_failure_scrubs_secrets_in_report_and_iterations(workroot, repo, monkeypatch):
+    url_dbl = "https://" + "alice" + ":" + "a::b" + "@example.invalid/t"
+    url_cross_unclosed = "tests/test_other.py::test_//" + "alice" + "::" + "fakeTail" + "[part]@example.invalid/t"
+    url_bracket = "tests/test_other.py::test_https://" + "alice" + ":" + "a[b" + "@example.invalid/t"
+    write_night_config(worker_agent="glm-pi", worker_model="m", worker_effort="max")
+    night_setup(monkeypatch, repo)
+    fake_clock(monkeypatch)
+    make_executor(
+        monkeypatch, repo,
+        pytest_rc={
+            "basepre": 0,
+            "red": 1,
+            "red_out": (
+                f"FAILED tools/hw-run/tests/test_other.py::test_x[{url_dbl}] - boom\n"
+                f"FAILED {url_cross_unclosed} - boom\n"
+                f"FAILED {url_bracket} - boom\n"
+                "3 failed in 0.01s\n"
+            ),
+        },
+        worker={"good-edit": {"files": {"tools/hw-run/tests/test_nightfix.py": "def test_new():\n    assert True\n"}}},
+    )
+    add_problem_events("trouble one")
+    out = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
+    last = read_iterations()[-1]
+    assert last["reason"].startswith("на базе падают посторонние тесты:")
+    for path in (
+        night_dir() / "iterations.jsonl",
+        Path(out["report"]),
+        night_dir() / "2026-01-15" / "run-status.json",
+    ):
+        text = path.read_text(encoding="utf-8")
+        assert "a::b" not in text and "alice" not in text and "fakeTail" not in text and "a[b" not in text, path
