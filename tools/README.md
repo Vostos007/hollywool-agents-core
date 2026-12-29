@@ -622,9 +622,10 @@ normal full run. A missing or invalid receipt in the morning never counts
 as coverage. Other repositories retain their own nightly contracts.
 
 For the Python matrix, enable the same flag only after proving the complete
-nightly job list and the morning report. The exact required PR checks are
-`test (3.12)`, `test (3.13)` and `security`. Security must always succeed.
-Only the two matrix tests can run asynchronously, and only on ordinary
+nightly job list and the morning report. The supported PR sets require `security` and
+`test (3.13)`, with or without `test (3.12)`. Preserve both Python versions
+on the full suite. Security must always succeed. Only the configured matrix
+tests can run asynchronously, and only on ordinary
 paths under the unchanged main ci_classes.txt with main included in HEAD.
 Unknown paths, rule edits, renamed risky files and stale bases require the
 full checks. Revert the flag to require the complete matrix again.

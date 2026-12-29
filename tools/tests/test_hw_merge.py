@@ -1937,3 +1937,26 @@ def test_matrix_failure_cases(repo, case):
         assert not repo.merged
     else:
         assert not repo.decide().allowed
+
+
+@pytest.mark.parametrize("required,expected", [
+    (["test (3.13)", "security"], True),
+    (["test (3.12)", "security"], False),
+    (["test (3.13)"], False),
+    (["test (3.13)", "security", "deploy"], False),
+])
+def test_hwci_pr_matrix_requires_the_supported_set(repo, required, expected):
+    repo.commit(f'required = {json.dumps(required)}\nbackground_tests = true\n', ".github/merge-gate.toml")
+    repo.commit("ordinary tests/\nrisky src/\n", "ci_classes.txt")
+    repo.git("update-ref", "refs/remotes/origin/main", repo.head)
+    repo.git("branch", "-f", "main", repo.head)
+    (repo.path / "tests").mkdir()
+    repo.commit("case", "tests/case.py")
+    repo.receipt(repo.head)
+    repo.rollup = [check("security"), check("test (3.13)", status="QUEUED")]
+    assert repo.decide().allowed is expected
+    repo.rollup += [check("test (3.12)", conclusion="FAILURE")]
+    assert not repo.decide().allowed
+    for status in ("SKIPPED", "FAILURE"):
+        repo.rollup = [check("security", conclusion=status)]
+        assert not repo.decide().allowed

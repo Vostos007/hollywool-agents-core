@@ -15,7 +15,7 @@
 
 Exception to the default CI rules below: after approval, background_tests=true on
 unchanged main policy makes BACKGROUND_JOBS advisory, including failures and missing runs.
-For the exact two-version Python matrix with mandatory security, defer only its
+For the supported Python matrices with mandatory security, defer only its
 test jobs on ordinary paths classified by trusted main with no base drift.
 All other checks and GitHub protections remain in force.
 
@@ -667,7 +667,7 @@ BACKGROUND_JOBS = {"tests", "tested-receipt", "check", "public-ci", "wait-previe
 
 
 MATRIX_TESTS = frozenset({"test (3.12)", "test (3.13)"})
-MATRIX_REQUIRED = MATRIX_TESTS | {"security"}
+MATRIX_POLICIES = (MATRIX_TESTS | {"security"}, frozenset({"test (3.13)", "security"}))
 
 
 def _ordinary_matrix_change(repo: Path, base: str, head: str) -> bool:
@@ -706,7 +706,7 @@ def background_tests(repo: Path, base: str | None, head: str) -> bool:
         return (config.get("background_tests") is True and isinstance(required, list)
                 and raw == _try_git(repo, "show", f"{head}:{GATE_CONFIG}")
                 and required == load_required(repo)
-                and ("guards" in required or (set(required) == MATRIX_REQUIRED
+                and ("guards" in required or (set(required) in MATRIX_POLICIES
                                               and _ordinary_matrix_change(repo, base, head))))
     except (tomllib.TOMLDecodeError, MergeError):
         return False
@@ -714,8 +714,8 @@ def background_tests(repo: Path, base: str | None, head: str) -> bool:
 
 def background_jobs(required: list[str]) -> set[str]:
     """Preview preparation is advisory only with a separate mandatory export guard."""
-    if set(required) == MATRIX_REQUIRED:
-        return set(MATRIX_TESTS)
+    if set(required) in MATRIX_POLICIES:
+        return set(required) & MATRIX_TESTS
     if "export-guard" in required and "push-preview" not in required:
         return BACKGROUND_JOBS | {"push-preview"}
     return BACKGROUND_JOBS
