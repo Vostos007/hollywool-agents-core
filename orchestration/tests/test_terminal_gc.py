@@ -1467,3 +1467,265 @@ def test_timer_reaps_orphan_without_apply_flag(monkeypatch, tmp_path):
     assert killed == [{100}], killed
     rows = [json.loads(line) for line in (tmp_path / "actions.jsonl").read_text().splitlines()]
     assert any(row.get("action") == "reap-orphan" and row.get("handle") == ORPHAN for row in rows)
+
+
+def test_omitted_visual_layouts_allowed_only_when_zero_terminals(monkeypatch, tmp_path, capsys):
+    """Orca 1.4.320 omits visualLayouts when terminals is empty (jnS returns [])."""
+    _wire_scene(monkeypatch, tmp_path, {})
+    monkeypatch.setattr(gc, "load_terminals", lambda: {})
+    monkeypatch.setattr(gc, "load_layout", lambda: {"terminals": [], "totalCount": 0, "truncated": False})
+    rc = gc.main(["--apply"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "visualLayouts отсутствуют" not in out
+
+
+def test_omitted_visual_layouts_with_live_terminals_stays_fail_closed(monkeypatch, tmp_path, capsys):
+    _wire_scene(monkeypatch, tmp_path, {})
+    monkeypatch.setattr(gc, "load_layout", lambda: {"terminals": [], "totalCount": 0, "truncated": False})
+    rc = gc.main(["--apply"])
+    assert rc == 2
+    assert "visualLayouts отсутствуют" in capsys.readouterr().out
+
+
+def test_omitted_visual_layouts_with_nonzero_total_stays_fail_closed(monkeypatch, tmp_path, capsys):
+    _wire_scene(monkeypatch, tmp_path, {})
+    monkeypatch.setattr(gc, "load_terminals", lambda: {})
+    monkeypatch.setattr(gc, "load_layout", lambda: {"terminals": [], "totalCount": 1, "truncated": False})
+    rc = gc.main(["--apply"])
+    assert rc == 2
+    assert "visualLayouts отсутствуют" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        {"terminals": [], "totalCount": False, "truncated": False},
+        {"terminals": [], "totalCount": 0, "truncated": True},
+        {"terminals": [], "totalCount": 0},
+        {"visualLayouts": None, "terminals": [], "totalCount": 0, "truncated": False},
+    ],
+)
+def test_omitted_or_invalid_visual_layouts_edge_cases_stay_fail_closed(monkeypatch, tmp_path, capsys, layout):
+    _wire_scene(monkeypatch, tmp_path, {})
+    monkeypatch.setattr(gc, "load_terminals", lambda: {})
+    monkeypatch.setattr(gc, "load_layout", lambda: layout)
+    rc = gc.main(["--apply"])
+    assert rc == 2
+    assert "visualLayouts отсутствуют" in capsys.readouterr().out
+
+
+def test_load_terminals_rejects_truncated_or_incomplete_response(monkeypatch):
+    monkeypatch.setattr(gc, "run_json", lambda args: {"terminals": [], "truncated": True, "totalCount": 2})
+    with pytest.raises(RuntimeError, match="truncated"):
+        gc.load_terminals()
+
+    monkeypatch.setattr(gc, "run_json", lambda args: {"terminals": [], "truncated": False, "totalCount": False})
+    with pytest.raises(RuntimeError, match="incomplete"):
+        gc.load_terminals()
+
+
+def test_load_terminals_rejects_duplicate_handle(monkeypatch):
+    monkeypatch.setattr(gc, "run_json", lambda args: {
+        "terminals": [{"handle": "t1"}, {"handle": "t1"}],
+        "truncated": False,
+        "totalCount": 2,
+    })
+    with pytest.raises(RuntimeError, match="duplicate handle"):
+        gc.load_terminals()
+
+
+@pytest.mark.parametrize("items", [[None], [{}], [{"handle": ""}], [{"handle": 123}]])
+def test_load_terminals_rejects_malformed_items(monkeypatch, items):
+    monkeypatch.setattr(gc, "run_json", lambda args: {
+        "terminals": items,
+        "truncated": False,
+        "totalCount": len(items),
+    })
+    with pytest.raises(RuntimeError, match="malformed"):
+        gc.load_terminals()
+
+
+@pytest.mark.parametrize(
+    "raw_layouts",
+    [
+        [None],
+        [{}],
+        [{"root": None}],
+        [{"tabs": None}],
+        [{"tabs": [None]}],
+        [{"tabs": [{"title": "Shell", "panes": None}]}],
+        [{"tabs": [{"title": "Shell", "panes": [None]}]}],
+        [{"tabs": [{"title": 123, "panes": {"type": "terminal", "handle": "term_live"}}]}],
+        [{"tabs": [{"title": "Shell", "tabId": [], "panes": {"type": "terminal", "handle": "term_live"}}]}],
+        [{"tabs": [{"title": "Shell", "panes": [{"type": "terminal"}]}]}],
+        [{"tabs": [{"title": "Shell", "panes": {"type": "terminal"}}]}],
+        [{"tabs": [{"title": "Shell", "panes": {"type": "pane-split", "first": {"type": "terminal", "handle": "term_live"}}}]}],
+        [{"tabs": [{"title": "Shell", "panes": [{"handle": None}]}]}],
+        [{"tabs": [{"title": "Shell"}]}],
+        [{"tabs": []}],
+        [{"root": {"type": "group", "tabs": []}}],
+        [{"tabs": [{"title": "Shell", "panes": []}]}],
+    ],
+)
+def test_malformed_visual_layouts_with_live_unregistered_panel_fails_closed(
+    monkeypatch, tmp_path, capsys, raw_layouts
+):
+    _wire_scene(monkeypatch, tmp_path, {})
+    closed = []
+    monkeypatch.setattr(
+        gc,
+        "load_terminals",
+        lambda: {"term_live": _term(handle="term_live", title="codex - live work", worktree="wt_live")},
+    )
+    monkeypatch.setattr(gc, "load_worktrees", lambda: [_wt("wt_live")])
+    monkeypatch.setattr(gc, "load_layout", lambda: {"visualLayouts": raw_layouts})
+    monkeypatch.setattr(gc, "close_registered", lambda h, *a, **kw: closed.append(h) or True)
+    rc = gc.main(["--apply"])
+    out = capsys.readouterr().out
+    assert rc == 2
+    assert "reap-violation" not in out
+    assert closed == []
+    assert "visualLayouts" in out
+
+
+def test_visual_layouts_positive_control_and_valid_nested_layout(monkeypatch, tmp_path, capsys):
+    _wire_scene(monkeypatch, tmp_path, {})
+    closed = []
+    monkeypatch.setattr(
+        gc,
+        "load_terminals",
+        lambda: {"term_live": _term(handle="term_live", title="codex - live work", worktree="wt_live")},
+    )
+    monkeypatch.setattr(gc, "load_worktrees", lambda: [_wt("wt_live")])
+    monkeypatch.setattr(gc, "close_registered", lambda h, *a, **kw: closed.append(h) or True)
+
+    monkeypatch.setattr(gc, "load_layout", lambda: {"visualLayouts": []})
+    rc_empty = gc.main(["--apply"])
+    out_empty = capsys.readouterr().out
+    assert rc_empty == 1
+    assert "reap-violation" in out_empty
+    assert closed == ["term_live"]
+
+    closed.clear()
+    valid_single = {
+        "visualLayouts": [{
+            "worktreeId": "wt_live",
+            "worktreePath": "/wt",
+            "root": {
+                "type": "group",
+                "groupId": None,
+                "activeTabId": "tab_1",
+                "tabs": [{
+                    "tabId": "tab_1",
+                    "title": None,
+                    "activeLeafId": "leaf_1",
+                    "panes": {"type": "terminal", "handle": "term_live"},
+                }],
+            },
+        }],
+        "terminals": [{"handle": "term_live"}],
+        "totalCount": 1,
+        "truncated": False,
+    }
+    monkeypatch.setattr(gc, "load_layout", lambda: valid_single)
+    rc_single = gc.main(["--apply"])
+    out_single = capsys.readouterr().out
+    assert rc_single == 0
+    assert "reap-violation" not in out_single
+    assert closed == []
+    assert "visualLayouts" not in out_single
+
+    closed.clear()
+    monkeypatch.setattr(
+        gc,
+        "load_terminals",
+        lambda: {
+            "term_live": _term(handle="term_live", title="codex - live work", worktree="wt_live"),
+            "term_other": _term(handle="term_other", title="codex - other", worktree="wt_live"),
+        },
+    )
+    valid_split = {
+        "visualLayouts": [{
+            "worktreeId": "wt_live",
+            "worktreePath": "/wt",
+            "root": {
+                "type": "split",
+                "direction": "vertical",
+                "first": {
+                    "type": "group",
+                    "groupId": "g1",
+                    "activeTabId": "t1",
+                    "tabs": [{
+                        "tabId": "t1",
+                        "title": None,
+                        "panes": {
+                            "type": "pane-split",
+                            "direction": "horizontal",
+                            "first": {"type": "terminal", "handle": "term_live"},
+                            "second": {"type": "terminal", "handle": "term_other"},
+                        },
+                    }],
+                },
+                "second": {
+                    "type": "group",
+                    "groupId": "g2",
+                    "activeTabId": "t2",
+                    "tabs": [{
+                        "tabId": "t2",
+                        "title": "Main",
+                        "panes": {"type": "terminal", "handle": "term_other"},
+                    }],
+                },
+            },
+        }],
+        "terminals": [{"handle": "term_live"}, {"handle": "term_other"}],
+        "totalCount": 2,
+        "truncated": False,
+    }
+    monkeypatch.setattr(gc, "load_layout", lambda: valid_split)
+    rc_split = gc.main(["--apply"])
+    out_split = capsys.readouterr().out
+    assert rc_split == 0
+    assert "reap-violation" not in out_split
+    assert closed == []
+    assert "visualLayouts" not in out_split
+
+
+@pytest.mark.parametrize(
+    "layout_extra",
+    [
+        {"terminals": [{"handle": "term_other"}], "totalCount": 2, "truncated": True},
+        {"terminals": [], "totalCount": 2, "truncated": False},
+        {"terminals": [None, {"handle": "term_other"}], "totalCount": 2, "truncated": False},
+        {"terminals": [{"handle": ""}, {"handle": "term_other"}], "totalCount": 2, "truncated": False},
+        {"terminals": [{"handle": "term_other"}, {"handle": "term_other"}], "totalCount": 2, "truncated": False},
+    ],
+)
+def test_truncated_or_incomplete_layout_with_live_panel_fails_closed(
+    monkeypatch, tmp_path, capsys, layout_extra
+):
+    _wire_scene(monkeypatch, tmp_path, {})
+    closed = []
+    monkeypatch.setattr(
+        gc,
+        "load_terminals",
+        lambda: {"term_live": _term(handle="term_live", title="codex - live work", worktree="wt_live")},
+    )
+    monkeypatch.setattr(gc, "load_worktrees", lambda: [_wt("wt_live")])
+    layout = {
+        "visualLayouts": [{
+            "root": {
+                "type": "group",
+                "tabs": [{"tabId": "t1", "title": None, "panes": {"type": "terminal", "handle": "term_other"}}],
+            }
+        }],
+        **layout_extra,
+    }
+    monkeypatch.setattr(gc, "load_layout", lambda: layout)
+    monkeypatch.setattr(gc, "close_registered", lambda h, *a, **kw: closed.append(h) or True)
+    rc = gc.main(["--apply"])
+    out = capsys.readouterr().out
+    assert rc == 2
+    assert "reap-violation" not in out
+    assert closed == []

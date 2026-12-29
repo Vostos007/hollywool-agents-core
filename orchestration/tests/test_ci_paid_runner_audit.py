@@ -404,3 +404,226 @@ def test_rule5_picks_freshest_listener_log_by_mtime(tmp_path, monkeypatch):
     monkeypatch.setenv("CI_AUDIT_RUNNER_DIAG", str(d))
     v, u = mod.check_host_runner()
     assert v == [] and u == []
+
+
+def test_rule5_ignores_csharp_socketerror_param_and_cancelled_longpoll(tmp_path, monkeypatch):
+    mod = import_audit()
+    stub_systemctl(tmp_path, monkeypatch, STUB_ACTIVE)
+    log_text = (
+        "[2026-12-29 11:43:17Z INFO Terminal] WRITE LINE: 2026-12-29 11:43:17Z: Listening for Jobs\n"
+        "[2026-12-29 15:34:20Z ERR  BrokerServer] Catch exception during request\n"
+        "[2026-12-29 15:34:20Z ERR  BrokerServer] System.Threading.Tasks.TaskCanceledException: The operation was canceled.\n"
+        "   at System.Net.Sockets.Socket.AwaitableSocketAsyncEventArgs.ThrowException(SocketError error, CancellationToken ct)\n"
+        "[2026-12-29 15:34:20Z ERR  BrokerServer] #####################################################\n"
+        "[2026-12-29 15:34:20Z ERR  BrokerServer] System.IO.IOException: Unable to read data from the transport connection: Operation canceled.\n"
+        "[2026-12-29 15:34:20Z ERR  BrokerServer] System.Net.Sockets.SocketException (125): Operation canceled\n"
+        "[2026-12-29 15:34:20Z INFO BrokerMessageListener] Get messages has been cancelled using local token source. Continue to get messages with new status.\n"
+    )
+    monkeypatch.setenv("CI_AUDIT_RUNNER_DIAG", str(write_diag(tmp_path, log_text)))
+    v, u = mod.check_host_runner()
+    assert v == [] and u == []
+
+
+def test_rule5_cancel_block_without_local_cancel_marker_is_violation(tmp_path, monkeypatch):
+    mod = import_audit()
+    stub_systemctl(tmp_path, monkeypatch, STUB_ACTIVE)
+    log_text = (
+        "[2026-12-29 11:43:17Z INFO Terminal] WRITE LINE: 2026-12-29 11:43:17Z: Listening for Jobs\n"
+        "[2026-12-29 15:34:20Z ERR  BrokerServer] System.Threading.Tasks.TaskCanceledException: The operation was canceled.\n"
+    )
+    monkeypatch.setenv("CI_AUDIT_RUNNER_DIAG", str(write_diag(tmp_path, log_text)))
+    v, u = mod.check_host_runner()
+    assert v and "соединение потеряно" in v[0]
+
+
+def test_rule5_real_unrecovered_err_is_violation(tmp_path, monkeypatch):
+    mod = import_audit()
+    stub_systemctl(tmp_path, monkeypatch, STUB_ACTIVE)
+    log_text = (
+        "[2026-12-29 11:43:17Z INFO Terminal] WRITE LINE: 2026-12-29 11:43:17Z: Listening for Jobs\n"
+        "[2026-12-29 15:34:20Z ERR  BrokerServer] System.Net.Http.HttpRequestException: Connection refused\n"
+    )
+    monkeypatch.setenv("CI_AUDIT_RUNNER_DIAG", str(write_diag(tmp_path, log_text)))
+    v, u = mod.check_host_runner()
+    assert v and "соединение потеряно" in v[0]
+
+
+@pytest.mark.parametrize(
+    "after_err",
+    [
+        "[2026-12-29 15:34:21Z INFO Terminal] WRITE LINE: 2026-12-29 15:34:21Z: Job route / route completed with result: Failed\n",
+        "[2026-12-29 15:34:21Z INFO Terminal] WRITE LINE: 2026-12-29 15:34:21Z: Job route / route completed with result: Succeeded\n",
+        "[2026-12-29 15:34:21Z INFO BrokerMessageListener] Get messages has been cancelled using local token source. Continue to get messages with new status.\n",
+    ],
+)
+def test_rule5_real_err_not_cleared_by_job_finish_or_local_cancel(tmp_path, monkeypatch, after_err):
+    mod = import_audit()
+    stub_systemctl(tmp_path, monkeypatch, STUB_ACTIVE)
+    log_text = (
+        "[2026-12-29 11:43:17Z INFO Terminal] WRITE LINE: 2026-12-29 11:43:17Z: Listening for Jobs\n"
+        "[2026-12-29 15:34:20Z ERR  BrokerServer] System.Net.Http.HttpRequestException: Connection refused\n"
+        + after_err
+    )
+    monkeypatch.setenv("CI_AUDIT_RUNNER_DIAG", str(write_diag(tmp_path, log_text)))
+    v, u = mod.check_host_runner()
+    assert v and "соединение потеряно" in v[0]
+
+
+def test_rule5_runner_connect_error_line_is_violation(tmp_path, monkeypatch):
+    mod = import_audit()
+    stub_systemctl(tmp_path, monkeypatch, STUB_ACTIVE)
+    log_text = (
+        "[2026-12-29 11:43:17Z INFO Terminal] WRITE LINE: 2026-12-29 11:43:17Z: Listening for Jobs\n"
+        "[2026-12-29 15:34:20Z INFO Terminal] WRITE LINE: Runner connect error: Failed to connect\n"
+    )
+    monkeypatch.setenv("CI_AUDIT_RUNNER_DIAG", str(write_diag(tmp_path, log_text)))
+    v, u = mod.check_host_runner()
+    assert v and "соединение потеряно" in v[0]
+
+
+@pytest.mark.parametrize(
+    "fake_listen",
+    [
+        "[2026-12-29 15:35:00Z INFO Terminal] WRITE LINE: 2026-12-29 15:35:00Z: Job Listening for Jobs completed with result: Succeeded\n",
+        "[2026-12-29 15:35:00Z INFO Terminal] WRITE LINE: 2026-12-29 15:35:00Z: Running job: Listening for Jobs\n",
+        "Job Listening for Jobs completed with result: Succeeded\n",
+    ],
+)
+def test_rule5_job_named_listening_for_jobs_does_not_clear_error(tmp_path, monkeypatch, fake_listen):
+    mod = import_audit()
+    stub_systemctl(tmp_path, monkeypatch, STUB_ACTIVE)
+    log_text = (
+        "[2026-12-29 11:43:17Z INFO Terminal] WRITE LINE: 2026-12-29 11:43:17Z: Listening for Jobs\n"
+        "[2026-12-29 15:34:20Z INFO Terminal] WRITE LINE: Runner connect error: Failed to connect\n"
+        + fake_listen
+    )
+    monkeypatch.setenv("CI_AUDIT_RUNNER_DIAG", str(write_diag(tmp_path, log_text)))
+    v, u = mod.check_host_runner()
+    assert v and "соединение потеряно" in v[0]
+
+
+def test_rule5_only_job_named_listening_for_jobs_is_violation(tmp_path, monkeypatch):
+    mod = import_audit()
+    stub_systemctl(tmp_path, monkeypatch, STUB_ACTIVE)
+    log_text = (
+        "[2026-12-29 15:35:00Z INFO Terminal] WRITE LINE: 2026-12-29 15:35:00Z: Job Listening for Jobs completed with result: Succeeded\n"
+    )
+    monkeypatch.setenv("CI_AUDIT_RUNNER_DIAG", str(write_diag(tmp_path, log_text)))
+    v, u = mod.check_host_runner()
+    assert v and "нет «Listening for Jobs»" in v[0]
+
+
+def test_rule5_job_containing_local_cancel_text_does_not_clear_cancel_error(tmp_path, monkeypatch):
+    mod = import_audit()
+    stub_systemctl(tmp_path, monkeypatch, STUB_ACTIVE)
+    log_text = (
+        "[2026-12-29 11:43:17Z INFO Terminal] WRITE LINE: 2026-12-29 11:43:17Z: Listening for Jobs\n"
+        "[2026-12-29 15:34:20Z ERR  BrokerServer] System.Threading.Tasks.TaskCanceledException: The operation was canceled.\n"
+        "[2026-12-29 15:34:21Z INFO Terminal] WRITE LINE: 2026-12-29 15:34:21Z: Job "
+        + mod.LOCAL_CANCEL_OK + " completed with result: Succeeded\n"
+    )
+    monkeypatch.setenv("CI_AUDIT_RUNNER_DIAG", str(write_diag(tmp_path, log_text)))
+    v, u = mod.check_host_runner()
+    assert v and "соединение потеряно" in v[0]
+
+
+def test_shopware_write_token_allowlist_handles_dict_inside_on_list(fake_gh, tmp_path):
+    bad_on = SHOPWARE_WRITE_WF.replace(
+        "on:\n  workflow_run:\n    workflows: [Unit tests]\n    types: [completed]",
+        "on:\n  - workflow_dispatch\n  - push: [main]",
+    )
+    write_repo(fake_gh, "Vostos007/shopware", {"nightly-recovery.yml": bad_on})
+    write_repo(fake_gh, "o/next", {"build.yml": WF_SELF_LABELS})
+    out = run_audit(repos_file(tmp_path, "Vostos007/shopware", "o/next"))
+    assert out.returncode == 1
+    assert "nightly-recovery.yml:resume: платный раннер вне маршрутизатора" in out.stdout
+
+
+SHOPWARE_WRITE_WF = """\
+name: resume
+on:
+  workflow_run:
+    workflows: [Unit tests]
+    types: [completed]
+jobs:
+  resume:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - run: echo resume
+"""
+
+SHOPWARE_NIGHT_WF = """\
+name: night
+on:
+  schedule:
+    - cron: '5 2 * * *'
+  workflow_dispatch:
+permissions:
+  actions: write
+jobs:
+  rerun:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo rerun
+"""
+
+SHOPWARE_PR_WRITE_WF = """\
+name: bad
+on:
+  pull_request:
+    branches: [main]
+jobs:
+  resume:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - run: echo bad
+"""
+
+
+def test_shopware_write_token_cloud_boundary_allowed_as_info(fake_gh, tmp_path):
+    write_repo(fake_gh, "Vostos007/shopware", {
+        "nightly-recovery.yml": SHOPWARE_WRITE_WF,
+        "unit-tests-strict-resume.yml": SHOPWARE_WRITE_WF,
+        "unit-tests-night.yml": SHOPWARE_NIGHT_WF,
+    })
+    out = run_audit(repos_file(tmp_path, "Vostos007/shopware"))
+    assert out.returncode == 0, out.stdout
+    assert "cloud-write-boundary" in out.stdout
+    assert "платный раннер вне маршрутизатора" not in out.stdout
+
+
+def test_shopware_write_token_allowlist_blocks_pull_request_push_and_other_repos(fake_gh, tmp_path):
+    push_wf = SHOPWARE_NIGHT_WF.replace("  workflow_dispatch:\n", "  workflow_dispatch:\n  push:\n    branches: [main]\n")
+    write_repo(fake_gh, "Vostos007/shopware", {
+        "nightly-recovery.yml": SHOPWARE_PR_WRITE_WF,
+        "unit-tests-night.yml": push_wf,
+    })
+    out = run_audit(repos_file(tmp_path, "Vostos007/shopware"))
+    assert out.returncode == 1
+    assert "nightly-recovery.yml:resume: платный раннер вне маршрутизатора" in out.stdout
+    assert "unit-tests-night.yml:rerun: платный раннер вне маршрутизатора" in out.stdout
+
+    write_repo(fake_gh, "o/other", {"nightly-recovery.yml": SHOPWARE_WRITE_WF})
+    out_other = run_audit(repos_file(tmp_path, "o/other"))
+    assert out_other.returncode == 1
+    assert "платный раннер вне маршрутизатора" in out_other.stdout
+
+
+def test_shopware_write_token_allowlist_requires_actions_write_and_honors_job_override(fake_gh, tmp_path):
+    no_write = SHOPWARE_WRITE_WF.replace("actions: write", "contents: read")
+    job_read_all = SHOPWARE_NIGHT_WF.replace(
+        "    runs-on: ubuntu-latest\n",
+        "    permissions: read-all\n    runs-on: ubuntu-latest\n",
+    )
+    write_repo(fake_gh, "Vostos007/shopware", {
+        "nightly-recovery.yml": no_write,
+        "unit-tests-night.yml": job_read_all,
+    })
+    out = run_audit(repos_file(tmp_path, "Vostos007/shopware"))
+    assert out.returncode == 1
+    assert "nightly-recovery.yml:resume: платный раннер вне маршрутизатора" in out.stdout
+    assert "unit-tests-night.yml:rerun: платный раннер вне маршрутизатора" in out.stdout

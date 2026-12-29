@@ -294,7 +294,7 @@ orchestration:
     kind: own
     source: hollywool-agents
     version: "12"
-    sha256: "2a7e778a90d563e6c1e9aee5dbcdaa3085cef29624d9dd02043a8426b844b8f4"
+    sha256: "984a3d602fa1cfb5cf50aa557de142b5f516144664401b8119b36dac1629926f"
 
   - name: worktree-gc
     path: orchestration/worktree_gc.py

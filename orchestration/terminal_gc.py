@@ -228,6 +228,94 @@ def _layout_tabs(layout):
             yield from _layout_tabs(value)
 
 
+def _valid_pane_node(node) -> str | None:
+    if not isinstance(node, dict):
+        return "visualLayouts содержит некорректный узел panes"
+    ntype = node.get("type")
+    if ntype == "pane-split":
+        if "first" not in node or "second" not in node:
+            return "visualLayouts содержит неполный pane-split"
+        return _valid_pane_node(node["first"]) or _valid_pane_node(node["second"])
+    if ntype == "terminal":
+        handle = node.get("handle")
+        if not isinstance(handle, str) or not handle.startswith("term_"):
+            return "visualLayouts содержит terminal без корректного handle"
+        return None
+    if ntype is None:
+        handle = node.get("handle")
+        if isinstance(handle, str) and handle.startswith("term_"):
+            return None
+        if "children" in node:
+            children = node["children"]
+            if not isinstance(children, list) or not children:
+                return "visualLayouts содержит некорректные children"
+            for child in children:
+                bad = _valid_pane_node(child)
+                if bad:
+                    return bad
+            return None
+    return "visualLayouts содержит некорректный узел panes"
+
+
+def _valid_layout_node(node) -> tuple[str | None, bool]:
+    if not isinstance(node, dict):
+        return "visualLayouts содержит некорректный узел раскладки", False
+    ntype = node.get("type")
+    if ntype == "split":
+        if "first" not in node or "second" not in node:
+            return "visualLayouts содержит неполный split", False
+        bad1, found1 = _valid_layout_node(node["first"])
+        if bad1:
+            return bad1, False
+        bad2, found2 = _valid_layout_node(node["second"])
+        if bad2:
+            return bad2, False
+        return None, found1 or found2
+    if ntype == "group" or (ntype is None and "tabs" in node):
+        tabs = node.get("tabs")
+        if not isinstance(tabs, list) or not tabs:
+            return "visualLayouts содержит некорректные tabs", False
+        for tab in tabs:
+            if not isinstance(tab, dict):
+                return "visualLayouts содержит некорректную вкладку", False
+            if "title" in tab and tab["title"] is not None and not isinstance(tab["title"], str):
+                return "visualLayouts содержит некорректный title вкладки", False
+            if "tabId" in tab and tab["tabId"] is not None and not isinstance(tab["tabId"], str):
+                return "visualLayouts содержит некорректный tabId вкладки", False
+            if "panes" not in tab:
+                return "visualLayouts содержит вкладку без panes", False
+            panes = tab["panes"]
+            if isinstance(panes, dict):
+                bad = _valid_pane_node(panes)
+                if bad:
+                    return bad, False
+            elif isinstance(panes, list):
+                if not panes:
+                    return "visualLayouts содержит пустой список panes", False
+                for item in panes:
+                    bad = _valid_pane_node(item)
+                    if bad:
+                        return bad, False
+            else:
+                return "visualLayouts содержит некорректные panes", False
+        return None, True
+    return "visualLayouts содержит некорректный узел раскладки", False
+
+
+def _invalid_visual_layouts_reason(raw_layouts: list) -> str | None:
+    """Отклоняет некорректные записи visualLayouts вместо трактовки их как пустой раскладки."""
+    for layout in raw_layouts:
+        if not isinstance(layout, dict):
+            return "visualLayouts содержит некорректный элемент"
+        target = layout["root"] if "root" in layout else layout
+        bad, found_tabs = _valid_layout_node(target)
+        if bad:
+            return bad
+        if not found_tabs:
+            return "visualLayouts не содержит tabs"
+    return None
+
+
 def load_layout() -> dict:
     # 21.09: без --json orca печатает текст, json.loads падал «Expecting value» —
     # раскладка «не читалась» на каждом прогоне.
@@ -247,8 +335,10 @@ def attached_handles(layout_data: dict, lane_tab_ids: set[str] | None = None) ->
         for tab in _layout_tabs(layout):
             panes = set(_panes(tab))
             attached |= panes
-            title = tab.get("title", "") if isinstance(tab, dict) else ""
-            if title.startswith("Полосы") or (tab.get("tabId") in (lane_tab_ids or set())):
+            raw_title = tab.get("title") if isinstance(tab, dict) else ""
+            title = raw_title if isinstance(raw_title, str) else ""
+            tab_id = tab.get("tabId") if isinstance(tab, dict) else None
+            if title.startswith("Полосы") or (isinstance(tab_id, str) and tab_id in (lane_tab_ids or set())):
                 lane_handles |= panes
     return attached, lane_handles
 
@@ -293,8 +383,28 @@ def run_json(args: list[str]) -> dict:
     return body.get("result", {})
 
 
+def _validate_terminal_items(items: list) -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    for t in items:
+        if not isinstance(t, dict) or not isinstance(t.get("handle"), str) or not t["handle"]:
+            raise RuntimeError("terminal list malformed")
+        handle = t["handle"]
+        if handle in out:
+            raise RuntimeError(f"terminal list has duplicate handle {handle!r}")
+        out[handle] = t
+    return out
+
+
 def load_terminals() -> dict[str, dict]:
-    return {t["handle"]: t for t in run_json(["terminal", "list", "--json"]).get("terminals", [])}
+    res = run_json(["terminal", "list", "--json"])
+    if res.get("truncated") is True:
+        raise RuntimeError("terminal list truncated")
+    items = res.get("terminals", [])
+    if not isinstance(items, list):
+        raise RuntimeError("terminal list malformed")
+    if "totalCount" in res and (type(res["totalCount"]) is not int or res["totalCount"] != len(items)):
+        raise RuntimeError(f"terminal list incomplete (totalCount={res['totalCount']!r}, got={len(items)})")
+    return _validate_terminal_items(items)
 
 
 def load_worktrees() -> list[dict]:
@@ -1396,11 +1506,45 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:  # noqa: BLE001
             gc_disabled = f"раскладка не прочитана ({str(exc)[:120]})"
         else:
-            if not isinstance(layout_data, dict) or not isinstance(
-                    layout_data.get("visualLayouts"), list):
+            raw_layouts = layout_data.get("visualLayouts") if isinstance(layout_data, dict) else None
+            if not isinstance(layout_data, dict):
                 gc_disabled = "visualLayouts отсутствуют"
+            elif isinstance(raw_layouts, list):
+                if "truncated" in layout_data and layout_data["truncated"] is not False:
+                    gc_disabled = "раскладка усечена (truncated)"
+                elif "terminals" in layout_data and not isinstance(layout_data["terminals"], list):
+                    gc_disabled = "некорректный список terminals в раскладке"
+                elif "totalCount" in layout_data and (
+                    type(layout_data["totalCount"]) is not int
+                    or ("terminals" in layout_data and layout_data["totalCount"] != len(layout_data["terminals"]))
+                    or ("terminals" not in layout_data and layout_data["totalCount"] != 0)
+                ):
+                    gc_disabled = "раскладка неполная (totalCount)"
+                else:
+                    if "terminals" in layout_data:
+                        try:
+                            _validate_terminal_items(layout_data["terminals"])
+                        except RuntimeError as exc:
+                            gc_disabled = f"некорректный список terminals в раскладке ({exc})"
+                    if not gc_disabled:
+                        bad_layout = _invalid_visual_layouts_reason(raw_layouts)
+                        if bad_layout:
+                            gc_disabled = bad_layout
+                        else:
+                            attached, lane_tab_panels = attached_handles(layout_data, lane_tabs_ids)
+            elif (
+                "visualLayouts" not in layout_data
+                and isinstance(layout_data.get("terminals"), list)
+                and len(layout_data["terminals"]) == 0
+                and type(layout_data.get("totalCount")) is int
+                and layout_data.get("totalCount") == 0
+                and layout_data.get("truncated") is False
+                and not terminals
+            ):
+                # Orca 1.4.320 omits visualLayouts when jnS() returns [] (0 live terminals).
+                attached, lane_tab_panels = set(), set()
             else:
-                attached, lane_tab_panels = attached_handles(layout_data, lane_tabs_ids)
+                gc_disabled = "visualLayouts отсутствуют"
     if gc_disabled:
         # 21.09: без раскладки «вне вкладки» недоказуемо — вердиктов-нарушений
         # нет. Наряд A-panel, A2: неполные доказательства запрещают и

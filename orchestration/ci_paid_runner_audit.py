@@ -53,6 +53,37 @@ EXPRESSION_RE = re.compile(r"^\s*\$\{\{")
 # route этого единственного репозитория может идти на GitHub-hosted.
 AGENTS_REPO = "Vostos007/hollywool-agents"
 AGENTS_ROUTE_EXPR = "${{ vars.CI_ROUTE_RUNNER || 'ubuntu-latest' }}"
+# Граница безопасности Vostos007/shopware (test_ci_runner_routing.py: WRITE_TOKEN_CLOUD_WORKFLOWS):
+# задания с правом actions: write не должны идти на общих self-hosted раннерах PR.
+SHOPWARE_WRITE_TOKEN_CLOUD_ALLOWLIST = {
+    ("Vostos007/shopware", "nightly-recovery.yml", "resume"),
+    ("Vostos007/shopware", "unit-tests-strict-resume.yml", "resume"),
+    ("Vostos007/shopware", "unit-tests-night.yml", "rerun"),
+}
+ALLOWED_CLOUD_WRITE_TRIGGERS = {"workflow_run", "workflow_dispatch", "schedule"}
+CANCEL_ERR_LINE_RE = re.compile(
+    r"^\[[^\]]+\s+ERR\s+BrokerServer\]\s*(?:"
+    r"Catch exception during request"
+    r"|#+"
+    r"|System\.Threading\.Tasks\.TaskCanceledException:\s*The operation was canceled\."
+    r"|System\.IO\.IOException:\s*Unable to read data from the transport connection:\s*Operation canceled\."
+    r"|System\.Net\.Sockets\.SocketException\s*\(125\):\s*Operation canceled"
+    r")\s*$"
+)
+REAL_ERR_LINE_RE = re.compile(
+    r"(?i)(?:^\[[^\]]+\s+(?:ERR|CRIT)\b|\[error\]|connection closed|Runner connect error)"
+)
+LOCAL_CANCEL_OK = "Get messages has been cancelled using local token source. Continue to get messages with new status."
+LOCAL_CANCEL_OK_RE = re.compile(
+    r"^\[[^\]]+\s+INFO\s+BrokerMessageListener\]\s+"
+    + re.escape(LOCAL_CANCEL_OK)
+    + r"\s*$"
+)
+LISTENING_LINE_RE = re.compile(
+    r"^(?:\[[^\]]+\]\s+(?:WRITE LINE:\s+)?)?"
+    r"(?:\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z:\s+)?"
+    r"Listening for Jobs(?:\s+on\s+\S+)?\s*$"
+)
 
 
 def gh_api(path: str) -> object:
@@ -97,6 +128,45 @@ def _router_expression_allowed(value: str, repo: str = "") -> bool:
     return repo == AGENTS_REPO and normalized == AGENTS_ROUTE_EXPR
 
 
+def _is_cloud_write_boundary(repo: str, name: str, job: str, data: dict, spec: dict) -> bool:
+    """Точечное исключение для WRITE_TOKEN_CLOUD_WORKFLOWS (строго доверенные триггеры и actions: write)."""
+    if (repo, name, job) not in SHOPWARE_WRITE_TOKEN_CLOUD_ALLOWLIST:
+        return False
+    triggers = data.get("on") if "on" in data else data.get(True)
+    if isinstance(triggers, dict):
+        trigger_names = set(triggers.keys())
+    elif isinstance(triggers, list):
+        if not all(isinstance(item, str) for item in triggers):
+            return False
+        trigger_names = set(triggers)
+    elif isinstance(triggers, str):
+        trigger_names = {triggers}
+    else:
+        return False
+    if not trigger_names or not (trigger_names <= ALLOWED_CLOUD_WRITE_TRIGGERS):
+        return False
+    perms = spec["permissions"] if "permissions" in spec else data.get("permissions")
+    return isinstance(perms, dict) and perms.get("actions") == "write"
+
+
+def _host_has_unrecovered_error(tail: str) -> bool:
+    """Игнорирует имена параметров C# (SocketError error) и штатную отмену long-poll после джобы.
+    Реальная ошибка снимается ТОЛЬКО новым «Listening for Jobs»."""
+    pending_real_err = False
+    pending_cancel_err = False
+    for line in tail.splitlines():
+        if LISTENING_LINE_RE.match(line):
+            pending_real_err = False
+            pending_cancel_err = False
+        elif LOCAL_CANCEL_OK_RE.match(line):
+            pending_cancel_err = False
+        elif CANCEL_ERR_LINE_RE.match(line):
+            pending_cancel_err = True
+        elif REAL_ERR_LINE_RE.search(line):
+            pending_real_err = True
+    return pending_real_err or pending_cancel_err
+
+
 def check_workflow(repo: str, name: str, text: str) -> tuple[list[str], list[str]]:
     """Возвращает (нарушения, строки «ручной платный запуск»)."""
     import yaml
@@ -135,6 +205,10 @@ def check_workflow(repo: str, name: str, text: str) -> tuple[list[str], list[str
                 # не нарушение, а строка «ручной платный запуск»
                 manual.append(
                     f"{repo}:{name}:{job}: ручной платный запуск (if: {job_if.strip()})"
+                )
+            elif _is_cloud_write_boundary(repo, name, job, data, spec):
+                manual.append(
+                    f"{repo}:{name}:{job}: cloud-write-boundary (actions: write вне PR-раннеров)"
                 )
             else:
                 found.append(
@@ -208,12 +282,16 @@ def check_host_runner() -> tuple[list[str], list[str]]:
         )
     else:
         text = logs[-1].read_text(encoding="utf-8", errors="replace")
-        last_listen = text.rfind("Listening for Jobs")
-        if last_listen < 0:
+        lines = text.splitlines()
+        last_listen_idx = max(
+            (i for i, line in enumerate(lines) if LISTENING_LINE_RE.match(line)),
+            default=-1,
+        )
+        if last_listen_idx < 0:
             violations.append(
                 f"host:{logs[-1].name}: в последнем журнале нет «Listening for Jobs»"
             )
-        elif re.search(r"(?i)\berror\b", text[last_listen:]):
+        elif _host_has_unrecovered_error("\n".join(lines[last_listen_idx + 1:])):
             violations.append(
                 f"host:{logs[-1].name}: соединение потеряно после "
                 f"«Listening for Jobs» (нет восстановления)"
