@@ -485,6 +485,181 @@ class TestBriefFormAnswer:
         assert "SHA: " + world.head in demand
 
 
+class TestJsonVerdictAndDuration:
+    """Строгий JSON-вердикт через hw_verdict.parse_verdict (без POISON_RE) и поле duration_s."""
+
+    @staticmethod
+    def _finding(severity="note", scenario="слово вердикт и blocking", evidence="SHA: deadbeef"):
+        return {"file": "a.py", "line": 1, "severity": severity,
+                "scenario": scenario, "class": "text", "evidence": evidence}
+
+    def test_json_accept_with_notes_ignores_poison_words_and_records_duration(self, world):
+        world.answer = json.dumps({
+            "verdict": "ПРИНЯТО с заметками",
+            "sha": world.head,
+            "reasons": ["чисто"],
+            "findings": [self._finding()],
+        }, ensure_ascii=False)
+        receipt, reasons = world.run()
+        assert reasons == [] and receipt is not None
+        assert receipt["verdict"] == "accept"
+        assert receipt["verdict_text"] == "ПРИНЯТО с заметками"
+        assert receipt["sha"] == world.head
+        assert isinstance(receipt["duration_s"], (int, float)) and receipt["duration_s"] >= 0
+
+    @pytest.mark.parametrize("severity", ["blocking", "NOTE"])
+    def test_json_accept_with_blocking_or_uppercase_note_becomes_return(self, world, severity):
+        world.answer = json.dumps({
+            "verdict": "ПРИНЯТО",
+            "sha": world.head,
+            "reasons": ["проверил"],
+            "findings": [self._finding(severity=severity)],
+        }, ensure_ascii=False)
+        receipt, reasons = world.run()
+        assert reasons == [] and receipt is not None
+        assert receipt["verdict"] == "return"
+        assert receipt["verdict_text"] == "ПРИНЯТО"
+
+    def test_json_return_with_blocking_finding_is_return(self, world):
+        world.answer = json.dumps({
+            "verdict": "ВОЗВРАТ",
+            "sha": world.head,
+            "reasons": ["поломка"],
+            "findings": [self._finding(severity="blocking")],
+        }, ensure_ascii=False)
+        receipt, reasons = world.run()
+        assert reasons == [] and receipt is not None
+        assert receipt["verdict"] == "return"
+        assert receipt["verdict_text"] == "ВОЗВРАТ"
+
+    _OMIT = object()
+
+    @pytest.mark.parametrize("findings", [[], _OMIT, [None], "bad", [{}], [{"file": "a.py", "line": 0, "severity": "blocking", "scenario": "s", "class": "c", "evidence": "e"}]])
+    def test_json_return_without_blocking_finding_gives_no_receipt(self, world, findings):
+        payload = {"verdict": "ВОЗВРАТ", "sha": world.head, "reasons": ["пусто"]}
+        if findings is not self._OMIT:
+            payload["findings"] = findings
+        world.answer = json.dumps(payload, ensure_ascii=False)
+        receipt, reasons = world.run()
+        assert receipt is None and reasons
+
+    def test_json_return_with_only_notes_never_downgrades_to_accept(self, world):
+        world.answer = json.dumps({
+            "verdict": "ВОЗВРАТ",
+            "sha": world.head,
+            "reasons": ["только заметки"],
+            "findings": [self._finding(severity="note")],
+        }, ensure_ascii=False)
+        receipt, reasons = world.run()
+        assert receipt is None and reasons
+
+    @pytest.mark.parametrize("raw", [
+        '{"verdict": "ПРИНЯТО", "sha": "' + "a" * 40 + '", "reasons": ["ok"], "extra": 1}',
+        '{"verdict": "ВОЗВРАТ", "sha": "' + "a" * 40 + '", "reasons": ["bad"], "findings": [{"severity": "blocking"}], "extra": 1}',
+        '{"verdict": "ВОЗВРАТ", "verdict": "ПРИНЯТО", "sha": "' + "a" * 40 + '", "reasons": ["ok"]}',
+        '{"verdict": "ПРИНЯТО", "sha": "deadbeef", "reasons": ["ok"]}',
+        '{"verdict": "ПРИНЯТО", "sha": "' + "A" * 40 + '", "reasons": ["ok"]}',
+        '{"verdict": "ПРИНЯТО", "sha": "' + "a" * 40 + '", "reasons": []}',
+        '{"verdict": "ACCEPT", "sha": "' + "a" * 40 + '", "reasons": ["ok"]}',
+        '{"verdict": "ПРИНЯТО", "sha": "' + "a" * 40 + '", "reasons": [NaN]}',
+        '{"verdict": "ПРИНЯТО", "sha": "' + "a" * 40 + '", "reasons": [Infinity]}',
+        '{"verdict": "ПРИНЯТО", "sha": "' + "a" * 40 + '", "reasons": ' + "[" * 2000 + "]" * 2000 + "}",
+        '{broken json',
+    ])
+    def test_json_rejects_malformed_extra_dup_and_bad_sha(self, raw):
+        assert hw_review.parse_answer(raw) == (None, None, None)
+
+    def test_json_wrong_sha_refused(self, world):
+        other = ("b" if world.head[0] != "b" else "c") + world.head[1:]
+        world.answer = json.dumps({"verdict": "ПРИНЯТО", "sha": other, "reasons": ["ok"]},
+                                  ensure_ascii=False)
+        receipt, reasons = world.run()
+        assert receipt is None and len(reasons) == 1
+        assert f"ответ назвал SHA {other}" in reasons[0]
+
+    @pytest.mark.parametrize("bad_dur", [-0.1, True, False, float("nan"), float("inf"), 10**309, "1.2", None])
+    def test_receipt_problem_rejects_invalid_duration_s(self, world, bad_dur):
+        receipt, reasons = world.run()
+        assert reasons == [] and receipt is not None
+        receipt["duration_s"] = bad_dur
+        assert hw_review.receipt_problem(receipt) == "duration_s: must be a non-negative finite number"
+
+    def test_receipt_problem_accepts_zero_positive_and_absent_duration_s(self, world):
+        receipt, reasons = world.run()
+        assert reasons == [] and receipt is not None
+        receipt["duration_s"] = 0
+        assert hw_review.receipt_problem(receipt) is None
+        receipt["duration_s"] = 1.25
+        assert hw_review.receipt_problem(receipt) is None
+        del receipt["duration_s"]
+        assert hw_review.receipt_problem(receipt) is None
+
+    def test_json_accept_with_empty_finding_and_deep_nesting_refuse_cleanly(self, world):
+        world.answer = json.dumps({
+            "verdict": "ПРИНЯТО",
+            "sha": world.head,
+            "reasons": ["проверил"],
+            "findings": [{}],
+        }, ensure_ascii=False)
+        receipt, reasons = world.run()
+        assert receipt is None and reasons
+
+        world.answer = '{"verdict": "ПРИНЯТО", "sha": "' + world.head + '", "reasons": ' + "[" * 5000 + "]" * 5000 + "}"
+        receipt, reasons = world.run()
+        assert receipt is None and reasons
+        assert "ответ без вердикта по форме" in reasons[0] or "ответ не засчитан" in reasons[0]
+
+    def test_json_huge_line_number_in_reasons_refuses_without_value_error(self, world):
+        world.answer = json.dumps({
+            "verdict": "ВОЗВРАТ",
+            "sha": world.head,
+            "reasons": ["ответ не по грамматике: строка " + "9" * 4500],
+            "findings": [{}],
+        }, ensure_ascii=False)
+        receipt, reasons = world.run()
+        assert receipt is None and len(reasons) == 1
+        assert "ответ не засчитан" in reasons[0]
+
+    @pytest.mark.parametrize("bad_note", [
+        {"severity": "note"},
+        {"file": "a.py", "line": 0, "severity": "note", "scenario": "s", "class": "c", "evidence": "e"},
+        {"file": "a.py", "line": True, "severity": "note", "scenario": "s", "class": "c", "evidence": "e"},
+        {"file": "a.py", "line": 1, "severity": "note", "scenario": "s", "class": "c", "evidence": "  "},
+        {"file": "a.py", "line": 1, "severity": "note", "scenario": "s", "class": "c", "evidence": "e", "extra": 1},
+    ])
+    def test_json_accept_with_incomplete_or_invalid_note_refuses(self, world, bad_note):
+        world.answer = json.dumps({
+            "verdict": "ПРИНЯТО с заметками",
+            "sha": world.head,
+            "reasons": ["проверил"],
+            "findings": [bad_note],
+        }, ensure_ascii=False)
+        assert hw_review.parse_answer(world.answer) == (None, None, None)
+        receipt, reasons = world.run()
+        assert receipt is None and reasons
+
+    def test_json_return_with_valid_blocking_and_incomplete_note_refuses(self, world):
+        world.answer = json.dumps({
+            "verdict": "ВОЗВРАТ",
+            "sha": world.head,
+            "reasons": ["поломка"],
+            "findings": [self._finding(severity="blocking"), {"severity": "note"}],
+        }, ensure_ascii=False)
+        assert hw_review.parse_answer(world.answer) == (None, None, None)
+        receipt, reasons = world.run()
+        assert receipt is None and reasons
+
+    def test_json_accept_with_blank_reasons_refuses(self, world):
+        world.answer = json.dumps({
+            "verdict": "ПРИНЯТО",
+            "sha": world.head,
+            "reasons": ["   "],
+        }, ensure_ascii=False)
+        assert hw_review.parse_answer(world.answer) == (None, None, None)
+        receipt, reasons = world.run()
+        assert receipt is None and reasons
+
+
 class TestCli:
     def test_cli_runs_codex_in_checked_repo_and_saves_overlay_journal(self, world, monkeypatch):
         def fake_runtime(args, cwd, stdin):

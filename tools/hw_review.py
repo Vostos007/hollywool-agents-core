@@ -36,6 +36,7 @@ import fcntl
 import hashlib
 import io
 import json
+import math
 import os
 import posixpath
 import pwd
@@ -1596,6 +1597,7 @@ def run_claude_review(repo: Path, *, runner, state_dir: Path, head: str, text: s
                       day_override: str | None = None,
                       round_choice: str | None = None) -> tuple[dict | None, list[str]]:
     """Claude Opus read-only review with a receipt (ADR 0006)."""
+    started = time.monotonic()
     try:
         diff, base = branch_diff(repo, head)
     except ReviewError as exc:
@@ -1641,6 +1643,7 @@ def run_claude_review(repo: Path, *, runner, state_dir: Path, head: str, text: s
                 "repo_common_dir": git_common_dir(repo), "reviewed_cwd": str(repo),
                 "brief_sha256": brief_sha256,
                 "reviewed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "duration_s": round(time.monotonic() - started, 3),
             }
             if day_override is not None:
                 receipt["day_override"] = day_override
@@ -1689,13 +1692,63 @@ def _return_finding_in_body(body: list[str]) -> bool:
     return any(hw_verdict._severity(item) == "blocking" for item in items)
 
 
+_JSON_FINDING_KEYS = frozenset(("file", "line", "severity", "scenario", "class", "evidence"))
+
+
+def _valid_json_finding(finding: object) -> bool:
+    if not isinstance(finding, dict) or set(finding.keys()) != _JSON_FINDING_KEYS:
+        return False
+    for key in ("file", "severity", "scenario", "class", "evidence"):
+        val = finding.get(key)
+        if not isinstance(val, str) or not val.strip():
+            return False
+    line = finding.get("line")
+    return type(line) is int and line >= 1
+
+
+def _parse_json_answer(stripped: str) -> tuple[str | None, str | None, str | None]:
+    """Строгий JSON-контракт {verdict, sha, reasons[, findings]} через hw_verdict.parse_verdict.
+    Без POISON_RE; лишние ключи, дубли ключей, NaN/Infinity, не-40-hex SHA, НЕ ПРИНЯТО и
+    ВОЗВРАТ без валидной блокирующей находки отклоняются; явный ВОЗВРАТ никогда не понижается в accept."""
+    try:
+        obj = json.loads(stripped, object_pairs_hook=hw_verdict._json_pairs,
+                         parse_constant=hw_verdict._no_constant)
+    except (ValueError, RecursionError):
+        return None, None, None
+    if not isinstance(obj, dict) or (set(obj.keys()) - set(hw_verdict.JSON_KEYS)):
+        return None, None, None
+    word = obj.get("verdict")
+    sha = obj.get("sha")
+    if not isinstance(word, str) or word not in hw_verdict.GRAMMAR_WORDS:
+        return None, None, None
+    if not isinstance(sha, str) or not FULL_SHA_RE.fullmatch(sha):
+        return None, None, None
+    try:
+        parsed = hw_verdict.parse_verdict(stripped, sha=sha, strict=True)
+    except (hw_verdict.VerdictError, RecursionError):
+        return None, None, None
+    if not all(isinstance(r, str) and r.strip() for r in parsed["reasons"]):
+        return None, None, None
+    all_findings = list(parsed["blocking"]) + list(parsed["notes"])
+    if not all(_valid_json_finding(f) for f in all_findings):
+        return None, None, None
+    if parsed["verdict"] in hw_verdict.ACCEPTING and ANSWER_VERDICTS[word] == "accept":
+        return "accept", word, sha
+    if parsed["verdict"] == hw_verdict.RETURNED and parsed["blocking"]:
+        return "return", word, sha
+    return None, None, None
+
+
 def parse_answer(answer: str) -> tuple[str | None, str | None, str | None]:
-    """(вердикт hw-run, вердикт текстом, SHA): форма брифа — «ВЕРДИКТ: <слово>» строкой 1
-    и «SHA: <hex>» строкой 2, либо прежняя замыкающая строка последней строкой; иначе
-    (None, …). Принимающее слово при блокирующей находке в ответе — противоречие, то есть
-    ВОЗВРАТ (правило hw_verdict); находки читает грамматика hw_verdict, второй разборщик
-    не пишется. Квитанция return — только когда тело ответа отвечает
-    _return_finding_in_body."""
+    """(вердикт hw-run, вердикт текстом, SHA): строгий JSON-объект контракта hw_verdict,
+    форма брифа — «ВЕРДИКТ: <слово>» строкой 1 и «SHA: <hex>» строкой 2, либо прежняя
+    замыкающая строка последней строкой; иначе (None, …). Принимающее слово при блокирующей
+    находке в ответе — противоречие, то есть ВОЗВРАТ (правило hw_verdict); находки читает
+    грамматика hw_verdict, второй разборщик не пишется. Квитанция return — только когда тело
+    ответа отвечает _return_finding_in_body (или блокирующая находка JSON)."""
+    stripped = (answer or "").strip()
+    if stripped.startswith("{"):
+        return _parse_json_answer(stripped)
     raw_lines = (answer or "").splitlines()
     first = next((i for i, line in enumerate(raw_lines) if line.strip()), None)
     lines = [line.strip() for line in raw_lines if line.strip()]
@@ -1774,15 +1827,16 @@ def _answer_problem(answer: str, head: str, sha: str | None) -> str:
         return NO_BLOCKING_FINDING
     try:
         parsed = hw_verdict.parse_verdict(answer or "")
-    except hw_verdict.VerdictError:
+    except (hw_verdict.VerdictError, RecursionError):
         return f"ответ без вердикта по форме (строка 1 «ВЕРДИКТ: …», строка 2 «SHA: {head}»)"
-    # reasons hw_verdict на JSON-пути — текст самого ответа: берётся только номер строки из
-    # причины грамматики «ответ не по грамматике: строка N», сама причина не выводится.
+    # reasons hw_verdict на JSON-пути — текст самого ответа: на JSON-ответе диагностика
+    # «строка N» текстовой грамматики не применяется, а длина цифр ограничена до int().
     reasons = [str(r) for r in parsed.get("reasons") or []]
-    grammar = reasons[0] if reasons and reasons[0].startswith(hw_verdict.GRAMMAR_REASON) else ""
-    match = re.search(r"строка (\d+)", grammar)
-    if match and 0 < int(match.group(1)) <= len(lines):
-        return OUTSIDE_GRAMMAR.format(int(match.group(1)))
+    if not (answer or "").strip().startswith("{"):
+        grammar = reasons[0] if reasons and reasons[0].startswith(hw_verdict.GRAMMAR_REASON) else ""
+        match = re.search(r"строка (\d+)", grammar)
+        if match and len(match.group(1)) <= 9 and 0 < int(match.group(1)) <= len(lines):
+            return OUTSIDE_GRAMMAR.format(int(match.group(1)))
     if not reasons and parsed.get("verdict") == hw_verdict.RETURNED:
         return NO_BLOCKING_FINDING
     return f"ответ не засчитан (вердикт {parsed.get('verdict')!r})"
@@ -1937,6 +1991,16 @@ def receipt_problem(receipt: dict) -> str | None:
         return f"verdict_text: {word!r} is not a verdict word of the shared dictionary"
     if verdict == "accept" and ANSWER_VERDICTS[word] != "accept":
         return f"verdict_text: {word!r} does not accept, but the verdict is accept"
+    if "duration_s" in receipt:
+        dur = receipt["duration_s"]
+        if isinstance(dur, bool) or not isinstance(dur, (int, float)) or dur < 0:
+            return "duration_s: must be a non-negative finite number"
+        try:
+            finite = math.isfinite(dur)
+        except OverflowError:
+            finite = False
+        if not finite:
+            return "duration_s: must be a non-negative finite number"
 
     # Answer evidence verification and recomputation:
     answer = receipt.get("answer")
@@ -2715,6 +2779,7 @@ def run_confined_review(repo: Path, *, state_dir: Path, head: str, text: str, br
                         kind: str, context: dict, exact_authors=(),
                         day_override: str | None = None,
                         round_choice: str | None = None) -> tuple[dict | None, list[str]]:
+    started = time.monotonic()
     agent, cli = HW_RUN_REVIEWERS[kind]
     head_file = head_identity(repo)
     common = git_common_dir(repo)
@@ -2780,7 +2845,8 @@ def run_confined_review(repo: Path, *, state_dir: Path, head: str, text: str, br
     receipt = {"schema": SCHEMA, "sha": head, "verdict": verdict, "verdict_text": word, "answer": answer,
                "reviewer": {**facts, "evidence_sha256": digest}, "review_context": context,
                "reviewed_cwd": str(repo), "repo_common_dir": common, "brief_sha256": brief_sha256,
-               "reviewed_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+               "reviewed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+               "duration_s": round(time.monotonic() - started, 3)}
     if day_override is not None:
         receipt["day_override"] = day_override
     if round_choice is not None:
@@ -3102,6 +3168,7 @@ def _run_codex_review(repo: Path, *, runner, state_dir: Path, sessions_dir: Path
                       day_override: str | None = None,
                       round_choice: str | None = None) -> tuple[dict | None, list[str]]:
     """Прямой запуск Codex (exec, read-only): квитанция по родному журналу и машинному stdout."""
+    started = time.monotonic()
     head_file = head_identity(repo)
     with tempfile.TemporaryDirectory(prefix="hwr-") as directory:
         job = Path(directory).resolve()
@@ -3169,6 +3236,7 @@ def _run_codex_review(repo: Path, *, runner, state_dir: Path, sessions_dir: Path
             "reviewer_family": info["model_family"], "reviewer_model": info["models"],
             "reviewer_provider": info["model_providers"],
             "reviewed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "duration_s": round(time.monotonic() - started, 3),
         }
         if day_override is not None:
             receipt["day_override"] = day_override
