@@ -21,6 +21,7 @@ import sys
 import threading
 import time
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -562,6 +563,7 @@ def test_unreadable_sink_reported_not_raised(calls, monkeypatch):
 
 
 def test_main_exit_nonzero_when_delivery_fails(calls, monkeypatch, capsys):
+    monkeypatch.setattr(wd, "tick", partial(wd.tick, now=DAY))
     set_snapshot(monkeypatch, A)
     assert wd.main(["--state-dir", str(calls["state_dir"])]) == 0     # первый такт: streak
     calls["result"] = False
@@ -572,6 +574,7 @@ def test_main_exit_nonzero_when_delivery_fails(calls, monkeypatch, capsys):
 
 
 def test_main_exit_nonzero_when_recovery_notice_fails(calls, monkeypatch, capsys):
+    monkeypatch.setattr(wd, "tick", partial(wd.tick, now=DAY))
     set_snapshot(monkeypatch, A)
     wd.main(["--state-dir", str(calls["state_dir"])])
     wd.main(["--state-dir", str(calls["state_dir"])])                 # тревога ушла
