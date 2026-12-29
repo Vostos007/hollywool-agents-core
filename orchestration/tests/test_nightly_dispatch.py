@@ -724,3 +724,50 @@ def test_dispatch_verified_unchanged_main(monkeypatch, case):
     receipt = json.loads((agents_dir() / f"{NIGHT}.json").read_text())
     assert receipt["state"] == ("reused" if case == "green" else "dispatched")
     assert state.counters["workflow_run"] == int(case != "green")
+
+
+def test_batch_inventory_and_isolated_failures(monkeypatch, tmp_path):
+    monkeypatch.setattr(nd, "_home", lambda: tmp_path)
+    monkeypatch.setenv("HW_NIGHTLY_BATCH", "1")
+    path = tmp_path / ".config/hw-run/nightly-repos.json"
+    path.parent.mkdir(parents=True)
+    with pytest.raises(OSError):
+        nd.batch_jobs()
+    for name in ("../escape", "elsewhere/example", REPO_NAME):
+        nd._write_json_private(path, {name: "suite / test"})
+        with pytest.raises(ValueError):
+            nd.batch_jobs()
+    targets = {"Vostos007/one": "suite / test", "Vostos007/two": "suite / rules"}
+    nd._write_json_private(path, targets)
+    calls = []
+
+    def fake(now, repo, **kwargs):
+        calls.append(repo)
+        if repo == REPO_NAME or repo.endswith("/one"):
+            raise OSError()
+        return 0
+
+    monkeypatch.setattr(nd, "dispatch", fake)
+    assert nd.main(["dispatch"]) == 1
+    assert calls == [REPO_NAME, *targets]
+    path.chmod(0o644)
+    with pytest.raises(ValueError):
+        nd.batch_jobs()
+    monkeypatch.delenv("HW_NIGHTLY_BATCH")
+    assert nd.batch_jobs() == {}
+
+
+def test_reuse_matches_private_repo_and_exact_recipe():
+    repo = "Vostos007/example"
+    receipt = nd._receipt_from_run("2026-12-10", repo, RUN_IN_WINDOW, SHA_A, NIGHT_0100)
+
+    def fake(argv):
+        latest = dict(id=12345, run_attempt=1, head_sha=SHA_A, head_branch="main",
+                      event="workflow_dispatch", status="completed", conclusion="success")
+        job = dict(name="suite / test", head_sha=SHA_A, status="completed", conclusion="success")
+        return 0, json.dumps({"workflow_runs": [latest], "jobs": [job], "total_count": 1}), ""
+
+    args = ("repositories/42", SHA_A, receipt, fake)
+    assert nd.verified_unchanged_run(*args, repo, ("suite / test",))
+    assert not nd.verified_unchanged_run(*args, REPO_NAME, ("suite / test",))
+    assert not nd.verified_unchanged_run(*args, repo, ("suite / rules",))

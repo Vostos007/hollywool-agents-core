@@ -170,7 +170,7 @@ COMPONENT_PART_MAX = 200      # detail и ссылка одного компон
 REQUIRED_JOBS = {
     dispatch.DEFAULT_REPO: dispatch.AGENTS_JOBS,
     "Vostos007/shopware": ("route / route", "nightly-full"),
-    "Vostos007/hollywool-ru": ("nightly-full",),
+    "Vostos007/hollywool-ru": ("nightly-full", "nightly-heavy"),
 }
 
 # Track the known public copy even if discovery fails. A split repository
@@ -354,7 +354,7 @@ def _gh_pages(base_url: str, runner: BudgetRunner, list_key: str):
     return None, f"больше {GH_MAX_PAGES} страниц ответа"
 
 
-def _verified_reuse(repo, end, runner):
+def _verified_reuse(repo, end, runner, required_jobs):
     """A missing run is acceptable only with a fresh, independently checked receipt."""
     night = end.astimezone(TZ).date().isoformat()
     root = _home() / ".local/state/hw-night/agents"
@@ -369,7 +369,8 @@ def _verified_reuse(repo, end, runner):
     if not receipt or receipt["night"] != night or receipt.get("state") != "reused":
         return None
     rc, sha, _ = runner.run(["gh", "api", f"repositories/{repo_id}/commits/main", "--jq", ".sha"])
-    if rc or not dispatch.verified_unchanged_run(f"repositories/{repo_id}", sha.strip(), receipt, runner.run):
+    if rc or not dispatch.verified_unchanged_run(f"repositories/{repo_id}", sha.strip(), receipt, runner.run,
+                                                  repo, required_jobs):
         return None
     return _component(repo.split("/")[-1], STATUS_OK, "reused", receipt.get("url"))
 
@@ -402,8 +403,8 @@ def _github_component(repo: str, required_jobs: tuple[str, ...],
                                   "запуск в окне без положительного int id")
             in_window.append((run, created))
     if not in_window:
-        if repo == dispatch.DEFAULT_REPO:
-            reused = _verified_reuse(repo, end, runner)
+        if repo == dispatch.DEFAULT_REPO or repo not in REQUIRED_JOBS:
+            reused = _verified_reuse(repo, end, runner, required_jobs)
             if reused:
                 return reused
         # hollywool-ru: nightly никто не запускает по расписанию (cron ни
@@ -854,7 +855,12 @@ def verdict(now: datetime, runner: BudgetRunner | None = None) -> dict:
                 lambda repo=repo, copy=copy: _public_copy_component(repo, copy, runner)))
 
     check_copies(PUBLIC_COPIES.items())
-    for repo, required in REQUIRED_JOBS.items():
+    targets = dict(REQUIRED_JOBS)
+    try:
+        targets.update(dispatch.batch_jobs())
+    except (OSError, ValueError, RecursionError) as exc:
+        components.append(_component("nightly inventory", STATUS_UNKNOWN, type(exc).__name__))
+    for repo, required in targets.items():
         components.append(collect(
             repo.split("/")[-1],
             lambda repo=repo, required=required:
@@ -876,8 +882,9 @@ def verdict(now: datetime, runner: BudgetRunner | None = None) -> dict:
                 + "; ".join(_component_text(c) for c in not_ok))
     else:
         line = f"Ночь {key}: всё зелёное"
-        if any(c.get("detail") == "reused" for c in components):
-            line += " (hollywool-agents: без изменений, подтверждён прошлый прогон)"
+        reused = [c["name"] for c in components if c.get("detail") == "reused"]
+        if reused:
+            line += f" ({', '.join(reused)}: без изменений, подтверждён прошлый прогон)"
     return {"key": key, "start": start, "end": end,
             "components": components, "line": _clean_line(line)}
 

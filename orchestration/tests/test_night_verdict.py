@@ -130,7 +130,7 @@ def green_jobs():
               gh_job("full-suite (2/2)", "success")],
         102: [gh_job("route / route", "success"),
               gh_job("nightly-full", "success")],
-        103: [gh_job("nightly-full", "success")],
+        103: [gh_job("nightly-full", "success"), gh_job("nightly-heavy", "success")],
     }
 
 
@@ -487,7 +487,7 @@ def test_missing_nightly_full_in_ru_is_red(monkeypatch):
     data = nv.verdict(NOW)
     comp = component(data, "hollywool-ru")
     assert comp["status"] == nv.STATUS_RED
-    assert comp["detail"] == "нет задания nightly-full"
+    assert comp["detail"] == "нет задания nightly-full; нет задания nightly-heavy"
 
 
 def test_red_job_on_second_jobs_page_is_seen(monkeypatch):
@@ -1815,3 +1815,40 @@ def test_morning_rechecks_reuse_on_current_main(monkeypatch, _tmp_home, valid):
 
     result = nv._github_component(AGENTS, LIVE_JOBS[AGENTS], start, end, SimpleNamespace(run=run))
     assert (result["status"] == nv.STATUS_OK) is valid
+
+
+def test_missing_heavy_job_is_red(monkeypatch):
+    jobs = green_jobs()
+    jobs[103].pop()
+    make_runner(monkeypatch, jobs=jobs)
+    assert component(nv.verdict(NOW), "hollywool-ru")["detail"] == "нет задания nightly-heavy"
+
+
+@pytest.mark.parametrize("outcome", ["success", "skipped", "failure", "missing"])
+def test_private_batch_requires_full_job(monkeypatch, outcome):
+    repo = "Vostos007/example"
+    monkeypatch.setattr(nv.dispatch, "batch_jobs", lambda: {repo: ("suite / test",)})
+    runs, jobs = green_runs(), green_jobs()
+    runs[repo] = [gh_run(repo, 104, IN_WINDOW_AT)]
+    jobs[104] = [] if outcome == "missing" else [gh_job("suite / test", outcome)]
+    make_runner(monkeypatch, jobs=jobs, runs=runs)
+    assert component(nv.verdict(NOW), "example")["status"] == (
+        nv.STATUS_OK if outcome == "success" else nv.STATUS_RED)
+
+
+def test_missing_batch_inventory_is_not_green(monkeypatch):
+    def missing():
+        raise FileNotFoundError()
+    monkeypatch.setattr(nv.dispatch, "batch_jobs", missing)
+    make_runner(monkeypatch)
+    assert component(nv.verdict(NOW), "nightly inventory")["status"] == nv.STATUS_UNKNOWN
+
+
+def test_reuse_names_only_the_verified_project(monkeypatch, _tmp_home):
+    write_night(_tmp_home)
+    make_runner(monkeypatch)
+    monkeypatch.setattr(nv.dispatch, "batch_jobs", lambda: {"Vostos007/example": ("suite / test",)})
+    monkeypatch.setattr(nv, "_verified_reuse", lambda *args: nv._component("example", nv.STATUS_OK, "reused"))
+    line = nv.verdict(NOW)["line"]
+    assert "example: без изменений" in line
+    assert "hollywool-agents: без изменений" not in line

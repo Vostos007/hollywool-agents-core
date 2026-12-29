@@ -407,9 +407,31 @@ def _poll_new_run(repo: str, sent_at: datetime, budget_s: float,
 AGENTS_JOBS = ("window-check", "full-suite (1/2)", "full-suite (2/2)")
 
 
-def verified_unchanged_run(repo_api, sha, receipt, run):
+def batch_jobs():
+    """Private, operator-installed inventory shared by dispatch and morning verification."""
+    if "HW_NIGHTLY_BATCH" not in os.environ:
+        return {}
+    path = _home() / ".config/hw-run/nightly-repos.json"
+    if _unsafe_state_parent(path) or not path.is_file() or path.stat().st_mode & 0o077:
+        raise ValueError("unsafe nightly inventory")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not data:
+        raise ValueError("missing nightly inventory")
+    result = {}
+    reserved = {DEFAULT_REPO.lower(), "vostos007/shopware", "vostos007/hollywool-ru"}
+    for repo, job in data.items():
+        _check_repo_name(repo)
+        if (not repo.startswith("Vostos007/") or repo.lower() in reserved
+                or not isinstance(job, str) or not re.fullmatch(r"suite / [a-zA-Z0-9_-]+", job)):
+            raise ValueError("invalid nightly target")
+        result[repo] = (job,)
+        reserved.add(repo.lower())
+    return result
+
+
+def verified_unchanged_run(repo_api, sha, receipt, run, repo=DEFAULT_REPO, jobs_required=AGENTS_JOBS):
     """Reuse only a previously recorded, still green, latest full run of this main SHA."""
-    if not receipt or not _is_sha(sha) or receipt.get("repo") != DEFAULT_REPO:
+    if not receipt or not _is_sha(sha) or receipt.get("repo") != repo:
         return False
     if receipt.get("head_sha") != sha or receipt.get("expected_sha") != sha:
         return False
@@ -429,15 +451,15 @@ def verified_unchanged_run(repo_api, sha, receipt, run):
             return False
         data = read(f"actions/runs/{rid}/attempts/{attempt}/jobs?per_page=100")
         jobs = data["jobs"]
-        return (len(jobs) == data["total_count"] == len(AGENTS_JOBS)
-                and {job["name"] for job in jobs} == set(AGENTS_JOBS)
+        return (len(jobs) == data["total_count"] == len(jobs_required)
+                and {job["name"] for job in jobs} == set(jobs_required)
                 and all(job["status"] == "completed" and job["conclusion"] == "success"
                         and job["head_sha"] == sha for job in jobs))
     except (ValueError, KeyError, TypeError, IndexError, OSError):
         return False
 
 
-def reuse_previous_night(directory, night, repo_api, expected, now):
+def reuse_previous_night(directory, night, repo_api, expected, now, repo, jobs_required):
     yesterday = (datetime.fromisoformat(night) - timedelta(days=1)).date().isoformat()
     try:
         previous = _read_receipt(directory / f"{yesterday}.json")
@@ -445,9 +467,10 @@ def reuse_previous_night(directory, night, repo_api, expected, now):
         return None
     if not previous or previous["night"] != yesterday or previous.get("state") not in ("dispatched", "reused"):
         return None
-    if not verified_unchanged_run(repo_api, expected, previous, lambda args: _run(args, timeout=GH_TIMEOUT_S)):
+    if not verified_unchanged_run(repo_api, expected, previous, lambda args: _run(args, timeout=GH_TIMEOUT_S),
+                                  repo, jobs_required):
         return None
-    if _main_sha(DEFAULT_REPO) != expected:
+    if _main_sha(repo) != expected:
         return None
     return {**previous, "night": night, "state": "reused", "verified_at": _to_paris(now).isoformat()}
 
@@ -455,7 +478,7 @@ def reuse_previous_night(directory, night, repo_api, expected, now):
 def dispatch(now: datetime, repo: str = DEFAULT_REPO, *,
              poll_budget_s: float = POLL_BUDGET_S,
              poll_interval_s: float = POLL_INTERVAL_S,
-             clock=None) -> int:
+             clock=None, jobs_required=None) -> int:
     """Запустить ночной полный набор; 0 — прогон этой ночи есть (запущен или
     уже был), иначе отказ."""
     if not _in_window(now):
@@ -532,8 +555,10 @@ def dispatch(now: datetime, repo: str = DEFAULT_REPO, *,
             print(f"ночь {night}: отправка уже была ({receipt['send_attempted_at']}), запуск в "
                   "run list не виден — второй запрос не шлю", file=sys.stderr)
             return 1
-        if repo == DEFAULT_REPO and receipt is None:
-            reused = reuse_previous_night(directory, night, repo_api, expected, now)
+        if repo == DEFAULT_REPO:
+            jobs_required = AGENTS_JOBS
+        if jobs_required and receipt is None:
+            reused = reuse_previous_night(directory, night, repo_api, expected, now, repo, jobs_required)
             if reused:
                 _write_json_private(receipt_path, reused)
                 print(f"Unchanged main {expected}, verified nightly run {reused['run_id']}")
@@ -602,8 +627,22 @@ def main(argv: list[str] | None = None) -> int:
     dispatch_cmd.add_argument("--repo", default=DEFAULT_REPO,
                               help="OWNER/NAME (по умолчанию %(default)s)")
     args = parser.parse_args(argv)
-    now = datetime.now(TZ)
-    return dispatch(now, args.repo, clock=lambda: datetime.now(TZ))
+    def clock():
+        return datetime.now(TZ)
+
+    try:
+        result = dispatch(clock(), args.repo, clock=clock)
+    except Exception as exc:
+        print(f"{args.repo}: {type(exc).__name__}", file=sys.stderr)
+        result = 1
+    if args.repo == DEFAULT_REPO:
+        for repo, jobs in batch_jobs().items():
+            try:
+                result |= dispatch(clock(), repo, clock=clock, jobs_required=jobs)
+            except Exception as exc:
+                print(f"{repo}: {type(exc).__name__}", file=sys.stderr)
+                result = 1
+    return result
 
 
 if __name__ == "__main__":
