@@ -450,3 +450,21 @@ def test_reviewed_background_results_leave_guards_binding(monkeypatch, sandbox, 
     code, out = run_next(sandbox, capsys, "--pr", "7")
     assert code == 0 and out[0] == expected
     assert "зелёный на этом же SHA" not in out[1]
+
+
+@pytest.mark.parametrize(("path", "expected"), [("tests/unit.py", "merge"), ("src/pay.py", "fix")])
+def test_matrix_security_remains_required(monkeypatch, sandbox, capsys, path, expected):
+    (sandbox / ".github/merge-gate.toml").write_text(
+        'required = ["test (3.12)", "test (3.13)", "security"]\nbackground_tests = true\n')
+    (sandbox / "ci_classes.txt").write_text("ordinary tests/\nrisky src/\n")
+    git(sandbox, "add", ".")
+    git(sandbox, "commit", "-qm", "enable matrix background tests")
+    git(sandbox, "update-ref", "refs/remotes/origin/main", "HEAD")
+    (sandbox / path).parent.mkdir()
+    sha = round(sandbox, path)
+    write_receipt(sandbox, sha, "accept")
+    for guard in ("SUCCESS", "FAILURE"):
+        monkeypatch.setattr(hw_next, "_gh", lambda workdir, *a: gh_json(sha, [
+            check("test (3.12)", "COMPLETED", "FAILURE"), check("security", "COMPLETED", guard)]))
+        code, out = run_next(sandbox, capsys, "--pr", "7")
+        assert code == 0 and out[0] == (expected if guard == "SUCCESS" else "fix")

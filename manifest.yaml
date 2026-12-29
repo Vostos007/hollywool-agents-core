@@ -414,8 +414,8 @@ orchestration:
     path: tools/hw_merge.py
     kind: own
     source: hollywool-agents
-    version: "2"
-    sha256: "b19a5de9a032c6e442dd36e09ebccc5962abf5eb935e4c5b0185a68c7d76d590"
+    version: "3"
+    sha256: "989a53253f0322165c895ce97381613e140c7df2343c8aa09f67506f5ab89848"
 
   - name: hw-m1-launcher
     path: bin/hw-m1

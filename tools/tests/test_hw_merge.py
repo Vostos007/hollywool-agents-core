@@ -1879,3 +1879,61 @@ def test_preview_needs_independent_export_guard(repo, required, guard, allowed):
         repo.rollup_later = [check("guards"), check("push-preview", status="QUEUED")]
         repo.sync()
         assert hw_merge.main(["--repo", str(repo.path), "--pr", "625", "--apply"]) == 1
+
+
+@pytest.mark.parametrize("path,allowed", [
+    ("tests/case.py", True), ("docs/example.md", True),
+    ("docs/risk/case.md", False), ("src/payment.py", False),
+    ("unknown", False), ("ci_classes.txt", False), ("tests/bad\nfile", False),
+    (".github/workflows/test.yml", False)])
+def test_matrix_requires_review_security_and_trusted_ordinary_paths(repo, path, allowed):
+    repo.commit('required = ["test (3.12)", "test (3.13)", "security"]\nbackground_tests = true\n',
+                ".github/merge-gate.toml")
+    repo.commit("ordinary tests/\nordinary docs/\nrisky docs/risk/\nrisky src/\n", "ci_classes.txt")
+    repo.git("update-ref", "refs/remotes/origin/main", repo.head)
+    repo.git("branch", "-f", "main", repo.head)
+    (repo.path / path).parent.mkdir(exist_ok=True, parents=True)
+    repo.commit("change", path)
+    repo.rollup = [check("security"), check("test (3.12)", status="QUEUED")]
+    assert not repo.decide().allowed
+    repo.receipt(repo.head)
+    decision = repo.decide()
+    assert decision.allowed is allowed
+    if allowed:
+        assert decision.deferred == {"test (3.12)", "test (3.13)"}
+    for result in ("FAILURE", "SKIPPED"):
+        repo.rollup = [check("security", conclusion=result)]
+        assert not repo.decide().allowed
+
+
+@pytest.mark.parametrize("case", ["missing", "malformed", "rename", "drift", "late-security"])
+def test_matrix_failure_cases(repo, case):
+    repo.commit('required = ["test (3.12)", "test (3.13)", "security"]\nbackground_tests = true\n',
+                ".github/merge-gate.toml")
+    if case != "missing":
+        repo.commit("broken" if case == "malformed" else "ordinary tests/\nrisky src/\n", "ci_classes.txt")
+    (repo.path / "src").mkdir()
+    repo.commit("payment", "src/pay")
+    repo.git("update-ref", "refs/remotes/origin/main", repo.head)
+    repo.git("branch", "-f", "main", repo.head)
+    (repo.path / "tests").mkdir()
+    if case == "rename":
+        repo.git("mv", "src/pay", "tests/pay")
+    repo.commit("change", "tests/case.py")
+    if case == "drift":
+        candidate = repo.head
+        repo.git("checkout", "main")
+        repo.commit("other change")
+        repo.git("update-ref", "refs/remotes/origin/main", repo.head)
+        repo.git("checkout", "feat")
+        repo.head_json = candidate
+    repo.rollup = [check("security"), check("test (3.12)", status="QUEUED")]
+    repo.receipt(repo.head)
+    if case == "late-security":
+        assert repo.decide().allowed
+        repo.rollup_later = [check("security", conclusion="FAILURE")]
+        repo.sync()
+        assert hw_merge.main(["--repo", str(repo.path), "--pr", "625", "--apply"]) == 1
+        assert not repo.merged
+    else:
+        assert not repo.decide().allowed

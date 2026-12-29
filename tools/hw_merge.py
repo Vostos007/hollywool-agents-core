@@ -15,6 +15,8 @@
 
 Exception to the default CI rules below: after approval, background_tests=true on
 unchanged main policy makes BACKGROUND_JOBS advisory, including failures and missing runs.
+For the exact two-version Python matrix with mandatory security, defer only its
+test jobs on ordinary paths classified by trusted main with no base drift.
 All other checks and GitHub protections remain in force.
 
 Правила (ci-flow: до включения лёгкой проверки — полный CI до слияния):
@@ -664,6 +666,35 @@ class Decision:
 BACKGROUND_JOBS = {"tests", "tested-receipt", "check", "public-ci", "wait-preview"}
 
 
+MATRIX_TESTS = frozenset({"test (3.12)", "test (3.13)"})
+MATRIX_REQUIRED = MATRIX_TESTS | {"security"}
+
+
+def _ordinary_matrix_change(repo: Path, base: str, head: str) -> bool:
+    """Only trusted, unmodified class lists may defer matrix tests."""
+    if not _is_ancestor(repo, base, head):
+        return False
+    # Read the classifier from the installed tool, never from the candidate.
+    source = Path(__file__).resolve().parents[1] / "orchestration" / "ci_decision.py"
+    spec = importlib.util.spec_from_file_location("hw_merge_ci_decision", source)
+    try:
+        classifier = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(classifier)
+        rules = classifier.parse_classes(_try_git(repo, "show", f"{base}:ci_classes.txt"))
+        if not rules or not rules["risky"]:
+            return False
+        proc = subprocess.run(_git_argv("diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+                                        "--ignore-submodules=none", "--name-only", "-z", base, head, "--"),
+                              cwd=repo, capture_output=True)
+        if proc.returncode or not proc.stdout.endswith(b"\0"):
+            return False
+        files = proc.stdout[:-1].decode("utf-8").split("\0")
+        return all(path != "ci_classes.txt" and not path.startswith(".github/")
+                   and classifier._path_class(path, rules) == "ordinary" for path in files)
+    except (OSError, ValueError, ImportError):
+        return False
+
+
 def background_tests(repo: Path, base: str | None, head: str) -> bool:
     """Only the integration branch can enable asynchronous test results."""
     if not base:
@@ -673,14 +704,18 @@ def background_tests(repo: Path, base: str | None, head: str) -> bool:
         config = tomllib.loads(raw or "")
         required = config.get("required")
         return (config.get("background_tests") is True and isinstance(required, list)
-                and "guards" in required and raw == _try_git(repo, "show", f"{head}:{GATE_CONFIG}")
-                and required == load_required(repo))
+                and raw == _try_git(repo, "show", f"{head}:{GATE_CONFIG}")
+                and required == load_required(repo)
+                and ("guards" in required or (set(required) == MATRIX_REQUIRED
+                                              and _ordinary_matrix_change(repo, base, head))))
     except (tomllib.TOMLDecodeError, MergeError):
         return False
 
 
 def background_jobs(required: list[str]) -> set[str]:
     """Preview preparation is advisory only with a separate mandatory export guard."""
+    if set(required) == MATRIX_REQUIRED:
+        return set(MATRIX_TESTS)
     if "export-guard" in required and "push-preview" not in required:
         return BACKGROUND_JOBS | {"push-preview"}
     return BACKGROUND_JOBS
