@@ -3,6 +3,8 @@
 Только внешнее поведение: реестр на входе → тревоги/запуски на выходе; время —
 подставное; сток — подставной скрипт, пишущий сообщения в файл. Настоящие стоки
 (orca) и сеть не вызываются. Все имена вымышленные.
+Ревью job-20261229T182739-28a846 (круг 3, п.4): замок стока — без следования
+симлинкам, без блокировки на FIFO, ожидание не выходит за рубеж срока.
 """
 
 import fcntl
@@ -12,6 +14,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -988,6 +991,143 @@ def test_sink_lock_wait_is_bounded_and_refuses(tmp_path, monkeypatch, capsys):
     assert "замок" in capsys.readouterr().err
 
 
+class _FakeTime:
+    """Детерминированные часы: sleep продвигает время, реального ожидания нет."""
+
+    def __init__(self):
+        self.now = 1000.0
+        self.slept = []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.now += seconds
+
+
+def test_sink_lock_wait_does_not_overshoot_deadline(tmp_path, monkeypatch):
+    """Круг 3 (п.4, ревью job-20261229T182739-28a846): сон в ожидании замка не
+    длиннее остатка срока, после сна срок сверяется заново — отказ не позже
+    wait_s (старый код спал полные 50 мс поверх срока: 0.15 > 0.12).
+    Круг 4 (ревью job-20261229T190024-40428f, п.3): в замок передаётся абсолютный
+    срок (time.monotonic), а не wait_s."""
+    fake = _FakeTime()
+    monkeypatch.setattr(hw_duties, "time", fake)
+    lock = tmp_path / "duties" / "sink.lock"
+    lock.parent.mkdir(parents=True)
+    held = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(held, fcntl.LOCK_EX)
+    try:
+        deadline = fake.now + 0.12
+        fd, reason = hw_duties._acquire_sink_lock(deadline)
+    finally:
+        fcntl.flock(held, fcntl.LOCK_UN)
+        os.close(held)
+    assert fd is None and "не освобождён" in reason
+    assert fake.now <= deadline             # рубеж срока не перейдён
+    assert all(s <= 0.05 for s in fake.slept)    # сон укорочен до остатка
+
+
+def test_sink_lock_fstat_failure_closes_fd_and_refuses(tmp_path, monkeypatch):
+    """Круг 4 (ревью job-20261229T190024-40428f, п.3): fstat по открытому fd
+    замка отказал — fd закрывается и возвращается нормальный отказ замка
+    (None, причина), без исключения наружу и без утечки дескриптора.
+    Python 3.13 (public-ci, hollywool-agents-core, shard 3): os.fstat подменяем
+    только для fd замка и восстанавливаем до проверок — сторонний fstat
+    процесса (pytest/stdlib) не ловит наш отказ."""
+    lock = tmp_path / "duties" / "sink.lock"
+    lock.parent.mkdir(parents=True)
+    seed = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)   # фиксируем inode замка
+    os.close(seed)
+    lock_stat = lock.stat()
+    real_fstat = os.fstat
+    seen = []
+
+    def failing_fstat(fd):   # отказ только по fd замка, прочие fstat — как есть
+        info = real_fstat(fd)
+        if (info.st_dev, info.st_ino) == (lock_stat.st_dev, lock_stat.st_ino):
+            seen.append(fd)
+            raise OSError("fstat отказал")
+        return info
+
+    monkeypatch.setattr(os, "fstat", failing_fstat)
+    try:
+        fd, reason = hw_duties._acquire_sink_lock(time.monotonic() + 0.5)
+    finally:
+        # до любых проверок: os.fstat нужен самому процессу (pytest/stdlib),
+        # нельзя держать глобальный отказ во время assert/pytest.raises
+        monkeypatch.setattr(os, "fstat", real_fstat)
+    assert fd is None and reason is not None
+    assert "fstat" in reason
+    assert seen, "fstat по fd замка не вызван"
+    with pytest.raises(OSError):    # EBADF: fd закрыт, не утёк
+        real_fstat(seen[0])
+
+
+def test_sink_lock_slow_setup_does_not_extend_caller_deadline(
+        tmp_path, monkeypatch):
+    """Круг 4 (п.3): медленный setup (mkdir/open/fstat) съедает часть срока
+    вызывающего — ожидание замка не продлевается за исходный рубеж: в замок
+    уходит абсолютный срок вызывающего, а не свежий wait_s после open/fstat
+    (старый код откладывал deadline на время setup: 1000.08 + 0.12 > 1000.12)."""
+    fake = _FakeTime()
+    monkeypatch.setattr(hw_duties, "time", fake)
+    lock = tmp_path / "duties" / "sink.lock"
+    lock.parent.mkdir(parents=True)
+    real_fstat = os.fstat
+
+    def slow_fstat(fd):
+        fake.now += 0.08          # setup «съедает» часть срока вызывающего
+        return real_fstat(fd)
+
+    monkeypatch.setattr(os, "fstat", slow_fstat)
+    held = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        deadline = fake.now + 0.12
+        fd, reason = hw_duties._acquire_sink_lock(deadline)
+    finally:
+        fcntl.flock(held, fcntl.LOCK_UN)
+        os.close(held)
+    assert fd is None and "не освобождён" in reason
+    assert fake.now <= deadline    # исходный рубеж срока не перейдён
+
+
+def test_sink_lock_refuses_fifo_without_blocking(tmp_path):
+    """Круг 3 (п.4): FIFO под именем sink.lock — открытие не блокируется
+    (O_NONBLOCK), файл не обычный — отказ замка без ожидания."""
+    lock = tmp_path / "duties" / "sink.lock"
+    lock.parent.mkdir(parents=True)
+    os.mkfifo(lock)
+    box = {}
+
+    def call():
+        box["result"] = hw_duties._acquire_sink_lock(time.monotonic() + 0.5)
+
+    worker = threading.Thread(target=call, daemon=True)
+    worker.start()
+    worker.join(timeout=10)
+    assert not worker.is_alive(), "открытие замка заблокировалось на FIFO"
+    fd, reason = box["result"]
+    assert fd is None and "не обычный файл" in reason
+
+
+def test_sink_lock_refuses_symlink(tmp_path):
+    """Круг 3 (п.4): симлинк под именем sink.lock — открытие без следования
+    (O_NOFOLLOW), отказ замка; чужой файл-цель не читается и не трогается."""
+    victim = tmp_path / "victim.lock"
+    victim.write_text("чужой замок\n", encoding="utf-8")
+    lock = tmp_path / "duties" / "sink.lock"
+    lock.parent.mkdir(parents=True)
+    lock.symlink_to(victim)
+    fd, reason = hw_duties._acquire_sink_lock(time.monotonic() + 0.5)
+    assert fd is None and reason is not None
+    assert "не открыт" in reason            # ELOOP пойман как отказ открытия
+    assert victim.read_text(encoding="utf-8") == "чужой замок\n"
+    assert lock.is_symlink()
+
+
 # --- круг 3 (ревью #809): доставка под абсолютным сроком программы ----------------------------------
 
 
@@ -997,8 +1137,8 @@ def _record_delivery(monkeypatch, tmp_path, *, show_sleep_s=0.0) -> dict:
     recorded = {}
     fd = os.open(tmp_path / "lock-fd.txt", os.O_WRONLY | os.O_CREAT, 0o600)
 
-    def fake_lock(wait_s):
-        recorded["lock_wait"] = wait_s
+    def fake_lock(lock_deadline):
+        recorded["lock_deadline"] = lock_deadline
         return fd, None
 
     def fake_read(selector, timeout_s=None):
@@ -1026,7 +1166,9 @@ def test_deliver_sink_deadline_recomputes_each_step(tmp_path, monkeypatch):
     registry = {"sink": {"worktree": "name:fake-wt"}}
     deadline = time.monotonic() + 5.0
     assert hw_duties.deliver_sink(registry, None, "строка", deadline=deadline)
-    assert 4.9 <= recorded["lock_wait"] <= 5.0
+    # в замок уходит сам срок вызывающего (ограниченный SINK_LOCK_TIMEOUT_S),
+    # а не остаток на момент вызова (круг 4, ревью job-20261229T190024-40428f, п.3)
+    assert recorded["lock_deadline"] == pytest.approx(deadline)
     assert 4.9 <= recorded["show"][0] <= 5.0
     assert 0 < recorded["set"][0] <= recorded["show"][0] - 0.1
 
@@ -1050,7 +1192,9 @@ def test_deliver_sink_without_deadline_keeps_watchdog_timeouts(
     recorded = _record_delivery(monkeypatch, tmp_path)
     registry = {"sink": {"worktree": "name:fake-wt"}}
     assert hw_duties.deliver_sink(registry, None, "тревога")
-    assert recorded["lock_wait"] == hw_duties.SINK_LOCK_TIMEOUT_S
+    left = recorded["lock_deadline"] - time.monotonic()
+    assert 0 < left <= hw_duties.SINK_LOCK_TIMEOUT_S
+    assert left > hw_duties.SINK_LOCK_TIMEOUT_S - 1.0   # почти весь бюджет замка
     assert recorded["show"] == [hw_duties.SINK_TIMEOUT_S]
     assert recorded["set"] == [hw_duties.SINK_TIMEOUT_S]
 

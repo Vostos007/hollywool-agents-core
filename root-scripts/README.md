@@ -132,3 +132,58 @@ sudo hw-root-apply hw-root-apply-self-update --apply  # применить
 `user@997.service`), `orca-worker.service` и `docker` не трогаются. Откат возвращает сохранённые значения
 (`unset` остаётся `unset`) и снимает таймер.
 Откат: `sudo hw-root-apply ci-priority-rollback --apply` (`ci-priority-rollback.sh`).
+
+## Автоперезапуск разблокировки keyring (orca-keyring-unlock-dropin)
+
+`orca-keyring-unlock-dropin.sh` (`HW_ORCA_KEYRING_DROPIN_v1`, 30.12.2026): ставит drop-in
+`/etc/systemd/system/orca-keyring-unlock.service.d/10-restart-replace.conf` — `Restart=on-failure`,
+`RestartSec=10`, `StartLimitIntervalSec=0` (гасим темп повторов, но редкий crash-loop не может
+отключить восстановление насовсем) и новый `ExecStart` (тот же
+`gnome-keyring-daemon --replace --foreground ... --unlock < %d/orca-login`). Смысл: сбой разблокировки
+keyring больше не гасит юнит насовсем — иначе индикаторы Orca (лимиты провайдеров) выпадают молча;
+их сторож — `tools/hw-run/hw_quota_watchdog.py` + таймер `hw-quota-watchdog` (см.
+`orchestration/systemd-user/`). Сухой прогон по умолчанию; `--apply` пишет файл (mktemp в каталоге
+drop-in, 0644, mv на место), делает `daemon-reload`, проверяет чтением. Базовый юнит обязан быть
+обычным непустым файлом (0 байт systemd считает пустой файл юнита маской); чужой drop-in
+(первая строка — не наша строка managed-by байт-в-байт, `cmp`, не `grep`), не-файл, симлинк на любом
+уровне (файл, каталог `.service.d`, сам юнит, корень юнитов) или записываем группой/чужой владелец
+каталог — `FAIL`, ничего не меняется. Повторный `--apply` идемпотентен.
+Откат (только наш файл; чужой drop-in не трогаем) — ОДНА команда `sudo bash -ec`:
+все проверки, удаление и перезапуск внутри одного корневого прогона с errexit
+(любая неувязка прерывает его до `rm`). Доверие: каталоги `/etc/systemd/system` и
+`.../orca-keyring-unlock.service.d` — настоящие каталоги (`-d` и не симлинки),
+принадлежат uid 0 и не записываемы группой/остальными (`stat -c "%u %a"`,
+маска 022); `10-restart-replace.conf` — обычный не-симлинк файл, принадлежит uid 0
+и не записываем группой/остальными (`stat -c "%u %a"`, маска 022; P3 ревью
+job-20261229T192008-e73fc0), его первая строка
+совпадает с нашей строкой managed-by байт-в-байт (`cmp`, не `grep`: NUL или обрезок
+не проходит). Всё сошлось — удаляем (`rm --`), пустой каталог убирается, и только
+после успешного `rm` — `daemon-reload` и перезапуск юнита. Каждая проверка —
+отдельная команда: errexit не видит отказ первого операнда AND-списка, связка
+`[ ... ] && [ ... ]` пропустила бы чужой uid:
+
+```bash
+sudo bash -ec '
+D=/etc/systemd/system
+S=$D/orca-keyring-unlock.service.d
+F=$S/10-restart-replace.conf
+for d in "$D" "$S"; do
+  [ -d "$d" ]
+  [ ! -L "$d" ]
+  set -- $(stat -c "%u %a" "$d")
+  [ "$1" -eq 0 ]
+  [ $((8#$2 & 8#022)) -eq 0 ]
+done
+[ -f "$F" ]
+[ ! -L "$F" ]
+set -- $(stat -c "%u %a" "$F")
+[ "$1" -eq 0 ]
+[ $((8#$2 & 8#022)) -eq 0 ]
+head -n 1 "$F" | cmp -s - <(printf "%s\n" "# managed-by: hollywool-agents orca-keyring-unlock-dropin")
+rm -- "$F"
+rmdir "$S" 2>/dev/null || true
+systemctl daemon-reload && systemctl restart orca-keyring-unlock.service
+'
+```
+Для юнит-тестов скрипт принимает `HW_TARGET_ROOT` и `HW_SYSTEMCTL` (подмена корня юнитов и
+systemctl; без root — в root-прогоне переменные игнорируются).

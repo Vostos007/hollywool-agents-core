@@ -1,0 +1,19 @@
+# managed-by: hollywool-agents hw-quota-watchdog
+[Unit]
+Description=HW quota watchdog: один такт проверки лимитов Orca и keyring
+
+[Service]
+Type=oneshot
+# PATH менеджера systemd --user не содержит ~/.local/bin: там orca (снимок лимитов
+# и сток зовут его), как у hw-night-verdict.service.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Сторож индикаторов Orca (tools/hw-run/hw_quota_watchdog.py): снимок лимитов и
+# keyring, тревога в карточку стока не чаще раза на инцидент, ночь — отложенно.
+# Из живого чекаота ~/Dev/hollywool-agents, как у сторожа дел (hw-run duties check).
+# Без OnFailure: наблюдатель раз в 5 минут при сбое засыпал бы контур оповещения
+# (спам каждые 5 минут); сбой такта виден по пропавшим свежим записям состояния.
+ExecStart=/usr/bin/python3 %h/Dev/hollywool-agents/tools/hw-run/hw_quota_watchdog.py
+UMask=0077
+TimeoutStartSec=90
+Nice=10
+NoNewPrivileges=yes

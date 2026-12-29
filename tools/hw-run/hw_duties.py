@@ -28,7 +28,8 @@ where-накопитель (например, задачи GitHub), в check н�
 через `orca worktree show --json`; нечитаемая карточка отменяет отправку: чужой
 текст не затирается). Чтение-слияние-запись комментария карточки идёт под flock
 на ~/.local/state/hw-run/duties/sink.lock (каталог 0700, домашний — из passwd;
-ожидание замка до SINK_LOCK_TIMEOUT_S, не дождался — отказ стока: сторож
+замок открывается без следования симлинкам и не блокируется на FIFO, ожидание
+замка до SINK_LOCK_TIMEOUT_S, не дождался — отказ стока: сторож
 оставляет тревоги в pending и возвращает ошибку, которую будит OnFailure
 юнита; утренняя строка итога ночи возвращает код 1): сторож дел и утренняя
 строка итога ночи сериализуются одним замком и не затирают комментарий
@@ -61,6 +62,7 @@ import pwd
 import re
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -840,27 +842,48 @@ def sink_lock_path() -> Path:
     return Path(home) / ".local" / "state" / "hw-run" / "duties" / "sink.lock"
 
 
-def _acquire_sink_lock(wait_s: float) -> tuple[int | None, str | None]:
-    """flock на sink.lock, ожидание до wait_s: (fd, None) либо (None, причина).
-    Каталог создаётся 0700. sink_lock_path() внутри try: KeyError (нет
-    записи passwd) и OSError — отказ захвата замка, а не исключение наружу:
-    тревога остаётся в pending (ревью #809, круг 5)."""
+def _acquire_sink_lock(lock_deadline: float) -> tuple[int | None, str | None]:
+    """flock на sink.lock до абсолютного срока lock_deadline (time.monotonic):
+    (fd, None) либо (None, причина). Открытие O_RDWR|O_CREAT с O_NOFOLLOW
+    (симлинк на чужой файл — отказ) и O_NONBLOCK (FIFO под именем замка не
+    подвешивает открытие); регулярность проверяется по fstat до flock — отказ
+    fstat закрывает fd и возвращает отказ замка, а не исключение наружу.
+    Срок — абсолютный срок вызывающего: сверяется до первой попытки flock и
+    после каждого сна, сон не длиннее остатка; медленные mkdir/open/fstat
+    не продлевают ожидание за исходный рубеж (ревью job-20261229T190024-40428f,
+    п.3). Каталог создаётся 0700. sink_lock_path() внутри try: KeyError
+    (нет записи passwd) и OSError — отказ захвата замка, а не исключение
+    наружу: тревога остаётся в pending (ревью #809, круг 5)."""
+    start = time.monotonic()
     try:
         path = sink_lock_path()
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC
+                     | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     except (OSError, KeyError) as exc:
         return None, f"замок стока не открыт: {type(exc).__name__}"
-    deadline = time.monotonic() + wait_s
+    try:
+        info = os.fstat(fd)
+    except OSError:
+        os.close(fd)
+        return None, "замок стока не прочитан: fstat"
+    if not stat.S_ISREG(info.st_mode):
+        os.close(fd)
+        return None, "замок стока не обычный файл"
+    wait_s = max(lock_deadline - start, 0.0)
     while True:
+        if time.monotonic() >= lock_deadline:
+            os.close(fd)
+            return None, (f"замок стока не освобождён за {wait_s:g} с")
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return fd, None
         except OSError:
-            if time.monotonic() >= deadline:
+            rem = lock_deadline - time.monotonic()
+            if rem <= 0:
                 os.close(fd)
                 return None, (f"замок стока не освобождён за {wait_s:g} с")
-            time.sleep(0.05)
+            time.sleep(min(0.05, rem))
 
 
 def deliver_sink(registry: dict, sink_cmd: str | None, message: str,
@@ -888,10 +911,15 @@ def deliver_sink(registry: dict, sink_cmd: str | None, message: str,
         step = timeout_s if left is None else min(timeout_s, left)
         return _send(sink_argv(registry, sink_cmd, message, timeout_s=step),
                      timeout_s=step)
-    lock_wait = SINK_LOCK_TIMEOUT_S
-    if left is not None:
-        lock_wait = min(lock_wait, left)
-    lock_fd, reason = _acquire_sink_lock(lock_wait)
+    # Круг 4 (ревью job-20261229T190024-40428f, п.3): в замок уходит абсолютный
+    # срок вызывающего (ограничен SINK_LOCK_TIMEOUT_S от старта), а не остаток
+    # на момент вызова: медленные mkdir/open/fstat не продлевают ожидание за
+    # исходный рубеж.
+    start_monotonic = time.monotonic()
+    lock_deadline = start_monotonic + SINK_LOCK_TIMEOUT_S
+    if deadline is not None:
+        lock_deadline = min(lock_deadline, deadline)
+    lock_fd, reason = _acquire_sink_lock(lock_deadline)
     if lock_fd is None:
         print(f"сток: {reason}", file=sys.stderr)
         return False

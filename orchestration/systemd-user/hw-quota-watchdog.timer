@@ -1,0 +1,13 @@
+# managed-by: hollywool-agents hw-quota-watchdog
+[Unit]
+Description=Такт сторожа лимитов Orca и keyring раз в 5 минут
+
+[Timer]
+OnBootSec=3m
+OnUnitActiveSec=5m
+AccuracySec=30s
+Persistent=true
+Unit=hw-quota-watchdog.service
+
+[Install]
+WantedBy=timers.target
