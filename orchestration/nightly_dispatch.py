@@ -421,10 +421,14 @@ def batch_jobs():
     reserved = {DEFAULT_REPO.lower(), "vostos007/shopware", "vostos007/hollywool-ru"}
     for repo, job in data.items():
         _check_repo_name(repo)
+        jobs = job if isinstance(job, list) else [job]
         if (not repo.startswith("Vostos007/") or repo.lower() in reserved
-                or not isinstance(job, str) or not re.fullmatch(r"suite / [a-zA-Z0-9_-]+", job)):
+                or not jobs or len(jobs) > 100 or any(
+                    not isinstance(name, str)
+                    or not re.fullmatch(r"suite / [a-zA-Z0-9_-]+(?: \([0-9]+\.[0-9]+\))?", name)
+                    for name in jobs) or len(set(jobs)) != len(jobs)):
             raise ValueError("invalid nightly target")
-        result[repo] = (job,)
+        result[repo] = tuple(jobs)
         reserved.add(repo.lower())
     return result
 

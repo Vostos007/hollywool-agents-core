@@ -771,3 +771,18 @@ def test_reuse_matches_private_repo_and_exact_recipe():
     assert nd.verified_unchanged_run(*args, repo, ("suite / test",))
     assert not nd.verified_unchanged_run(*args, REPO_NAME, ("suite / test",))
     assert not nd.verified_unchanged_run(*args, repo, ("suite / rules",))
+
+
+def test_batch_matrix_requires_distinct_named_legs(monkeypatch, tmp_path):
+    monkeypatch.setattr(nd, "_home", lambda: tmp_path)
+    monkeypatch.setenv("HW_NIGHTLY_BATCH", "1")
+    path = tmp_path / ".config/hw-run/nightly-repos.json"
+    path.parent.mkdir(parents=True)
+    jobs = ["suite / test (3.12)", "suite / test (3.13)", "suite / security"]
+    repo = "Vostos007/example"
+    nd._write_json_private(path, {repo: jobs})
+    assert nd.batch_jobs() == {repo: tuple(jobs)}
+    for invalid in ([], [None], [jobs[0], jobs[0]], ["suite / test (*)"], "suite / ", {}):
+        nd._write_json_private(path, {repo: invalid})
+        with pytest.raises(ValueError):
+            nd.batch_jobs()

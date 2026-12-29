@@ -1852,3 +1852,16 @@ def test_reuse_names_only_the_verified_project(monkeypatch, _tmp_home):
     line = nv.verdict(NOW)["line"]
     assert "example: без изменений" in line
     assert "hollywool-agents: без изменений" not in line
+
+
+@pytest.mark.parametrize("missing", ["suite / test (3.12)", "suite / test (3.13)", "suite / security"])
+def test_matrix_cannot_hide_a_missing_job(monkeypatch, missing):
+    repo = "Vostos007/example"
+    required = ("suite / test (3.12)", "suite / test (3.13)", "suite / security")
+    monkeypatch.setattr(nv.dispatch, "batch_jobs", lambda: {repo: required})
+    runs, jobs = green_runs(), green_jobs()
+    runs[repo] = [gh_run(repo, 104, IN_WINDOW_AT)]
+    jobs[104] = [gh_job(name, "success") for name in required if name != missing]
+    make_runner(monkeypatch, jobs=jobs, runs=runs)
+    part = component(nv.verdict(NOW), "example")
+    assert part["status"] == nv.STATUS_RED and missing in part["detail"]
