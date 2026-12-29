@@ -6,8 +6,11 @@ OnFailure=hollywool-hw-work-failure@%N.service
 
 [Service]
 Type=oneshot
-WorkingDirectory=%h/Dev/hollywool-agents
-ExecStart=/usr/bin/python3 %h/Dev/hollywool-agents/orchestration/ci_paid_runner_audit.py --host-check
+# PATH менеджера systemd --user не содержит ~/.local/bin; код запускается из
+# неизменяемого установленного выпуска hw-run (как hw-night-verdict.service),
+# а не из рабочего чекаута разработчика.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/bin/sh -c 'set -e; bin="$$(readlink -e "$$1/.local/bin/hw-run")"; root="$$(dirname "$$(dirname "$$bin")")"; test -f "$$root/orchestration/ci_paid_runner_audit.py"; exec /usr/bin/python3 "$$root/orchestration/ci_paid_runner_audit.py" --host-check' ci-paid-audit %h
 # Нарушения и «не проверен <repo>» уходят в журнал юнита
 # (journalctl --user -u ci-paid-audit); отправка владельцу — только через
 # контур оповещения хоста, своего канала у сторожа нет.
