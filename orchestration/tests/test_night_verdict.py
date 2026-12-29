@@ -1865,3 +1865,406 @@ def test_matrix_cannot_hide_a_missing_job(monkeypatch, missing):
     make_runner(monkeypatch, jobs=jobs, runs=runs)
     part = component(nv.verdict(NOW), "example")
     assert part["status"] == nv.STATUS_RED and missing in part["detail"]
+
+
+# --- CI-1228: batch-режим установленного хоста (HW_NIGHTLY_BATCH) -------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _batch_env_off(monkeypatch):
+    """Batch-режим включается только явной фикстурой: прежние тесты — legacy."""
+    monkeypatch.delenv("HW_NIGHTLY_BATCH", raising=False)
+
+
+@pytest.fixture
+def batch_env(monkeypatch, _batch_env_off):
+    monkeypatch.setenv("HW_NIGHTLY_BATCH", "1")
+
+
+BATCH_TIMERS = ("hw-nightly-dispatch.timer", "hw-nightly-dispatch-ru.timer",
+                "hw-nightly-dispatch-shopware.timer", "hw-run-night.timer",
+                "ci-night-shift.timer", "hw-night-verdict.timer")
+BATCH_TIMERS_NAME = "ночные таймеры"
+
+
+def timers_show(*rows):
+    """Блоки `systemctl --user show <шесть таймеров> -p Id -p UnitFileState
+    -p ActiveState`: строки (юнит, UnitFileState, ActiveState)."""
+    blocks = [f"Id={unit}\nUnitFileState={file_state}\nActiveState={active}"
+              for unit, file_state, active in rows]
+    return "\n\n".join(blocks) + "\n"
+
+
+TIMERS_GREEN = timers_show(*[(unit, "enabled", "active") for unit in BATCH_TIMERS])
+
+
+def with_timers(monkeypatch, runner, *, out=TIMERS_GREEN, rc=0):
+    """Вешает на вызовы таймеров свой ответ поверх общего подменного _run."""
+    inner = nv._run
+
+    def fake(argv, timeout=None):
+        argv = tuple(str(a) for a in argv)
+        runner.calls.append(argv)
+        if any(str(a).endswith(".timer") for a in argv):
+            if rc:
+                return rc, "", "systemctl: отказ таймеров"
+            return 0, out, ""
+        return inner(argv, timeout=timeout)
+
+    monkeypatch.setattr(nv, "_run", fake)
+    return runner
+
+
+def write_report(home: Path, *, date=KEY, dry=False, iterations=0, accepted=0,
+                 reverted=0, stop="кандидатов больше нет", mtime=MTIME_FRESH,
+                 omit=(), extra_tail=False) -> Path:
+    """REPORT.md в настоящем формате tools/hw-run/hw_night.py: шапка с датой
+    (меткой dry-run), строки итераций, сводка «итераций/принято/откатов» и итог."""
+    path = home / ".local" / "state" / "hw-run" / "night" / KEY / "REPORT.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = ["# Ночной цикл hw-run", "",
+             f"- дата: {date}" + (" (dry-run: без push и PR)" if dry else ""),
+             "- дедлайн: 2026-12-11T06:00:00+01:00"]
+    if iterations:
+        lines += [f"- итерация 1: сигнатура sig (exit_nonzero, count=3), "
+                  f"ветка night/{KEY}-1",
+                  "  → принято (PR создан: "
+                  "https://github.com/Vostos007/hollywool-agents/pull/9)"]
+        lines += ["  → пропуск с остыванием: база красная — 3 упавших на main"]
+    if "iter" not in omit:
+        lines.append(f"- итераций: {iterations}, принято: {accepted} "
+                     f"(PR opened, dry-run simulated), откатов: {reverted}")
+    if "stop" not in omit:
+        lines.append(f"- итог: {stop}")
+    if extra_tail:  # hw_feedback дописывает строки после «итог»
+        lines += ["- Night follow-up unavailable. No effect inferred."]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    ts = (mtime or MTIME_FRESH).timestamp()
+    os.utime(path, (ts, ts))
+    return path
+
+
+def batch_green(monkeypatch, _tmp_home):
+    make_runner(monkeypatch)
+    monkeypatch.setattr(nv.dispatch, "batch_jobs", lambda: {})
+    write_night(_tmp_home)
+
+
+def test_batch_off_keeps_legacy(monkeypatch, _tmp_home):
+    """Без HW_NIGHTLY_BATCH — прежний режим: таймеры не проверяются,
+    hw-run-night не читает REPORT.md."""
+    write_night(_tmp_home)
+    runner = make_runner(monkeypatch)
+    data = nv.verdict(NOW)
+    assert not any(c["name"] == BATCH_TIMERS_NAME for c in data["components"])
+    assert component(data, "hw-run-night")["status"] == nv.STATUS_OK
+    assert not any(any(str(a).endswith(".timer") for a in call)
+                   for call in runner.calls)
+
+
+def test_batch_timers_one_call_before_remote(monkeypatch, _tmp_home, batch_env):
+    """Одна ограниченная проверка всех шести таймеров до удалённых вызовов."""
+    batch_green(monkeypatch, _tmp_home)
+    runner = with_timers(monkeypatch, make_runner(monkeypatch))
+    nv.verdict(NOW)
+    timer_calls = [c for c in runner.calls
+                   if any(str(a).endswith(".timer") for a in c)]
+    assert len(timer_calls) == 1
+    call = timer_calls[0]
+    assert all(unit in call for unit in BATCH_TIMERS)
+    assert list(call[call.index("-p") + 1:]) == ["Id", "-p", "UnitFileState",
+                                                 "-p", "ActiveState"]
+    first_gh = next((i for i, c in enumerate(runner.calls)
+                     if c[:2] == ("gh", "api")), len(runner.calls))
+    assert runner.calls.index(call) < first_gh
+
+
+def test_batch_all_green(monkeypatch, _tmp_home, batch_env):
+    """Таймеры enabled+active, отчёт чистый — вся ночь зелёная."""
+    batch_green(monkeypatch, _tmp_home)
+    with_timers(monkeypatch, make_runner(monkeypatch))
+    write_report(_tmp_home, iterations=1, accepted=1)
+    data = nv.verdict(NOW)
+    assert component(data, BATCH_TIMERS_NAME)["status"] == nv.STATUS_OK
+    assert component(data, "hw-run-night")["status"] == nv.STATUS_OK
+    assert data["line"] == f"Ночь {KEY}: всё зелёное"
+
+
+@pytest.mark.parametrize("unit", list(BATCH_TIMERS))
+def test_batch_each_required_timer_is_checked(monkeypatch, _tmp_home,
+                                              batch_env, unit):
+    """Каждый из шести таймеров обязателен: отключён хоть один — не зелёное
+    с именем юнита."""
+    batch_green(monkeypatch, _tmp_home)
+    rows = [(u, "enabled", "active") for u in BATCH_TIMERS]
+    rows = [(unit, "disabled", "active") if u == unit else r
+            for u, r in zip(BATCH_TIMERS, rows)]
+    with_timers(monkeypatch, make_runner(monkeypatch), out=timers_show(*rows))
+    comp = component(nv.verdict(NOW), BATCH_TIMERS_NAME)
+    assert comp["status"] == nv.STATUS_RED
+    assert unit in comp["detail"]
+
+
+def test_batch_timer_inactive_is_red(monkeypatch, _tmp_home, batch_env):
+    """Таймер есть и enabled, но не активен — красное."""
+    batch_green(monkeypatch, _tmp_home)
+    rows = [(u, "enabled", "failed" if u == "hw-run-night.timer" else "active")
+            for u in BATCH_TIMERS]
+    with_timers(monkeypatch, make_runner(monkeypatch), out=timers_show(*rows))
+    comp = component(nv.verdict(NOW), BATCH_TIMERS_NAME)
+    assert comp["status"] == nv.STATUS_RED
+    assert "hw-run-night.timer: ActiveState=failed" in comp["detail"]
+
+
+def test_batch_timer_missing_unit_is_not_green(monkeypatch, _tmp_home,
+                                               batch_env):
+    """Юнита нет в ответе — не зелёное (не пропуск молча)."""
+    batch_green(monkeypatch, _tmp_home)
+    rows = [(u, "enabled", "active") for u in BATCH_TIMERS[1:]]
+    with_timers(monkeypatch, make_runner(monkeypatch), out=timers_show(*rows))
+    comp = component(nv.verdict(NOW), BATCH_TIMERS_NAME)
+    assert comp["status"] != nv.STATUS_OK
+    assert "hw-nightly-dispatch.timer" in comp["detail"]
+
+
+def test_batch_timer_without_props_is_not_green(monkeypatch, _tmp_home,
+                                                batch_env):
+    """Блок юнита без UnitFileState/ActiveState — не зелёное."""
+    batch_green(monkeypatch, _tmp_home)
+    body = "\n\n".join(
+        f"Id={unit}\nUnitFileState=enabled\nActiveState=active"
+        if unit != "ci-night-shift.timer" else f"Id={unit}"
+        for unit in BATCH_TIMERS) + "\n"
+    with_timers(monkeypatch, make_runner(monkeypatch), out=body)
+    comp = component(nv.verdict(NOW), BATCH_TIMERS_NAME)
+    assert comp["status"] != nv.STATUS_OK
+    assert "ci-night-shift.timer" in comp["detail"]
+
+
+def test_batch_timers_systemctl_refused_is_unknown(monkeypatch, _tmp_home,
+                                                   batch_env):
+    batch_green(monkeypatch, _tmp_home)
+    with_timers(monkeypatch, make_runner(monkeypatch), rc=1)
+    comp = component(nv.verdict(NOW), BATCH_TIMERS_NAME)
+    assert comp["status"] == nv.STATUS_UNKNOWN
+
+
+def test_batch_reverted_iteration_is_red_even_when_service_succeeded(
+        monkeypatch, _tmp_home, batch_env):
+    """Служба вышла чисто, но итерация откатана — красное со счётчиком."""
+    batch_green(monkeypatch, _tmp_home)
+    with_timers(monkeypatch, make_runner(monkeypatch))
+    write_report(_tmp_home, iterations=2, accepted=1, reverted=1)
+    comp = component(nv.verdict(NOW), "hw-run-night")
+    assert comp["status"] == nv.STATUS_RED
+    assert "откатов: 1" in comp["detail"]
+
+
+def test_batch_report_missing_after_clean_service_is_missing(
+        monkeypatch, _tmp_home, batch_env):
+    """Служба зелёная, отчёта нет — «нет данных о ночном запуске», не зелёное."""
+    batch_green(monkeypatch, _tmp_home)
+    with_timers(monkeypatch, make_runner(monkeypatch))
+    comp = component(nv.verdict(NOW), "hw-run-night")
+    assert comp["status"] == nv.STATUS_MISSING
+    assert comp["detail"] == nv.WORD_NO_NIGHT_DATA
+
+
+def test_batch_reboot_baseline_red_with_real_report(monkeypatch, _tmp_home,
+                                                    batch_env):
+    """После перезагрузки метки времени пусты (SYSTEMCTL_NO_START): решает
+    настоящий отчёт ночи. Отчёт в реальном формате с красной базой — красное
+    с подлинными счётчиками, успех из неоднозначного вывода не выводится."""
+    batch_green(monkeypatch, _tmp_home)
+    with_timers(monkeypatch,
+                make_runner(monkeypatch, systemctl=SYSTEMCTL_NO_START))
+    write_report(_tmp_home, iterations=1, accepted=0, reverted=1,
+                 stop="кандидатов больше нет")
+    comp = component(nv.verdict(NOW), "hw-run-night")
+    assert comp["status"] == nv.STATUS_RED
+    assert "откатов: 1" in comp["detail"]
+    assert "принято: 0" in comp["detail"]
+
+
+def test_batch_reboot_with_clean_report_is_green(monkeypatch, _tmp_home,
+                                                 batch_env):
+    """После перезагрузки зелёное берётся только из подлинного отчёта:
+    чистый отчёт с нулевыми откатами — зелёное."""
+    batch_green(monkeypatch, _tmp_home)
+    with_timers(monkeypatch,
+                make_runner(monkeypatch, systemctl=SYSTEMCTL_NO_START))
+    write_report(_tmp_home)
+    data = nv.verdict(NOW)
+    assert component(data, "hw-run-night")["status"] == nv.STATUS_OK
+    assert data["line"] == f"Ночь {KEY}: всё зелёное"
+
+
+def test_batch_running_is_preserved(monkeypatch, _tmp_home, batch_env):
+    """Ещё идёт — running, отчёт не перебивает."""
+    batch_green(monkeypatch, _tmp_home)
+    with_timers(monkeypatch, make_runner(monkeypatch,
+                                         systemctl=SYSTEMCTL_RUNNING))
+    write_report(_tmp_home)
+    assert component(nv.verdict(NOW), "hw-run-night")["status"] \
+        == nv.STATUS_RUNNING
+
+
+def test_batch_explicit_failure_is_preserved(monkeypatch, _tmp_home, batch_env):
+    """Явный отказ службы — красное, даже если отчёт рисует зелёное."""
+    batch_green(monkeypatch, _tmp_home)
+    with_timers(monkeypatch, make_runner(monkeypatch,
+                                         systemctl=SYSTEMCTL_FAILED))
+    write_report(_tmp_home, iterations=1, accepted=1)
+    comp = component(nv.verdict(NOW), "hw-run-night")
+    assert comp["status"] == nv.STATUS_RED
+    assert "Result=failed" in comp["detail"]
+
+
+def test_batch_daytime_start_report_decides(monkeypatch, _tmp_home, batch_env):
+    """Старт вне окна (дневной перезапуск) — не running и не отказ: решает
+    отчёт ночи."""
+    batch_green(monkeypatch, _tmp_home)
+    with_timers(monkeypatch, make_runner(monkeypatch,
+                                         systemctl=SYSTEMCTL_DAYTIME))
+    write_report(_tmp_home, iterations=1, accepted=1)
+    assert component(nv.verdict(NOW), "hw-run-night")["status"] == nv.STATUS_OK
+
+
+@pytest.mark.parametrize("kw,fragment", [
+    ({"dry": True}, "dry-run"),
+    ({"stop": "3 неудачи подряд"}, "итог: 3 неудачи подряд"),
+    ({"stop": "не успел до дедлайна"}, "итог: не успел до дедлайна"),
+])
+def test_batch_dry_run_and_partial_stop_is_red(monkeypatch, _tmp_home,
+                                               batch_env, kw, fragment):
+    """dry-run и частичный итог — красное, даже при службе без отказов."""
+    batch_green(monkeypatch, _tmp_home)
+    with_timers(monkeypatch, make_runner(monkeypatch))
+    write_report(_tmp_home, iterations=1, accepted=1, **kw)
+    comp = component(nv.verdict(NOW), "hw-run-night")
+    assert comp["status"] == nv.STATUS_RED
+    assert fragment in comp["detail"]
+
+
+@pytest.mark.parametrize("omit", [("iter",), ("stop",)])
+def test_batch_malformed_report_is_unknown(monkeypatch, _tmp_home, batch_env,
+                                           omit):
+    """Нет сводки или нет итога — отчёт не разобран, не зелёное."""
+    batch_green(monkeypatch, _tmp_home)
+    with_timers(monkeypatch, make_runner(monkeypatch))
+    write_report(_tmp_home, omit=omit)
+    assert component(nv.verdict(NOW), "hw-run-night")["status"] \
+        == nv.STATUS_UNKNOWN
+
+
+def test_batch_tail_after_stop_does_not_break_green(monkeypatch, _tmp_home,
+                                                    batch_env):
+    """hw_feedback дописывает строки после «итог» — разбор не ломается."""
+    batch_green(monkeypatch, _tmp_home)
+    with_timers(monkeypatch, make_runner(monkeypatch))
+    write_report(_tmp_home, iterations=1, accepted=1, extra_tail=True)
+    assert component(nv.verdict(NOW), "hw-run-night")["status"] == nv.STATUS_OK
+
+
+def test_batch_contradictory_counts_is_unknown(monkeypatch, _tmp_home,
+                                               batch_env):
+    """принято + откатов > итераций — противоречивые счётчики, не зелёное."""
+    batch_green(monkeypatch, _tmp_home)
+    with_timers(monkeypatch, make_runner(monkeypatch))
+    write_report(_tmp_home, iterations=1, accepted=1, reverted=1)
+    comp = component(nv.verdict(NOW), "hw-run-night")
+    assert comp["status"] == nv.STATUS_UNKNOWN
+    assert "счётчики" in comp["detail"]
+
+
+def test_batch_report_wrong_date_is_unknown(monkeypatch, _tmp_home, batch_env):
+    """Дата отчёта не дата ночи (окно в Париже) — не зелёное."""
+    batch_green(monkeypatch, _tmp_home)
+    with_timers(monkeypatch, make_runner(monkeypatch))
+    write_report(_tmp_home, date="2026-12-10")
+    comp = component(nv.verdict(NOW), "hw-run-night")
+    assert comp["status"] == nv.STATUS_UNKNOWN
+    assert "2026-12-10" in comp["detail"]
+
+
+def test_batch_report_mtime_outside_night_is_unknown(monkeypatch, _tmp_home,
+                                                     batch_env):
+    """mtime отчёта вне окна ночи — не зелёное."""
+    batch_green(monkeypatch, _tmp_home)
+    with_timers(monkeypatch, make_runner(monkeypatch))
+    write_report(_tmp_home, mtime=MTIME_STALE)
+    comp = component(nv.verdict(NOW), "hw-run-night")
+    assert comp["status"] == nv.STATUS_UNKNOWN
+
+
+def test_batch_report_symlink_is_unknown(monkeypatch, _tmp_home, batch_env):
+    """Отчёт — символьная ссылка: не читается, не зелёное."""
+    batch_green(monkeypatch, _tmp_home)
+    with_timers(monkeypatch, make_runner(monkeypatch))
+    target = _tmp_home / "elsewhere.md"
+    target.write_text("- итог: изменений нет\n", encoding="utf-8")
+    path = _tmp_home / ".local" / "state" / "hw-run" / "night" / KEY / "REPORT.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(target)
+    comp = component(nv.verdict(NOW), "hw-run-night")
+    assert comp["status"] == nv.STATUS_UNKNOWN
+
+
+def test_batch_report_directory_is_unknown(monkeypatch, _tmp_home, batch_env):
+    batch_green(monkeypatch, _tmp_home)
+    with_timers(monkeypatch, make_runner(monkeypatch))
+    path = _tmp_home / ".local" / "state" / "hw-run" / "night" / KEY / "REPORT.md"
+    path.mkdir(parents=True)
+    assert component(nv.verdict(NOW), "hw-run-night")["status"] \
+        == nv.STATUS_UNKNOWN
+
+
+def test_batch_report_too_big_is_unknown(monkeypatch, _tmp_home, batch_env):
+    """Файл больше жёсткого предела — не читается и не разбирается."""
+    batch_green(monkeypatch, _tmp_home)
+    with_timers(monkeypatch, make_runner(monkeypatch))
+    path = write_report(_tmp_home)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write("x" * (nv.NIGHT_REPORT_MAX_BYTES + 1))
+    ts = MTIME_FRESH.timestamp()
+    os.utime(path, (ts, ts))
+    assert component(nv.verdict(NOW), "hw-run-night")["status"] \
+        == nv.STATUS_UNKNOWN
+
+
+def test_batch_unknown_stop_is_never_echoed(monkeypatch, _tmp_home, batch_env):
+    batch_green(monkeypatch, _tmp_home)
+    with_timers(monkeypatch, make_runner(monkeypatch))
+    write_report(_tmp_home, stop="private-detail")
+    data = nv.verdict(NOW)
+    assert component(data, "hw-run-night")["status"] == nv.STATUS_RED
+    assert "private-detail" not in data["line"]
+
+
+def test_batch_duplicate_timer_is_unknown(monkeypatch, _tmp_home, batch_env):
+    batch_green(monkeypatch, _tmp_home)
+    with_timers(monkeypatch, make_runner(monkeypatch), out=TIMERS_GREEN + TIMERS_GREEN)
+    assert component(nv.verdict(NOW), BATCH_TIMERS_NAME)["status"] == nv.STATUS_UNKNOWN
+
+
+@pytest.mark.parametrize("stop", [
+    "baseline pytest timeout (124), deferred until next night", "кандидатов больше нет",
+])
+def test_unfinished_attempt_requires_followup(monkeypatch, _tmp_home, batch_env, stop):
+    batch_green(monkeypatch, _tmp_home)
+    with_timers(monkeypatch, make_runner(monkeypatch))
+    write_report(_tmp_home, iterations=1, stop=stop)
+    result = component(nv.verdict(NOW), "hw-run-night")
+    assert result["status"] == nv.STATUS_RED
+    assert "незавершённых итераций: 1" in result["detail"]
+    if "timeout" in stop:
+        assert stop in result["detail"]
+
+
+def test_regular_duty_failure_survives_reboot(monkeypatch, _tmp_home, batch_env):
+    batch_green(monkeypatch, _tmp_home)
+    with_timers(monkeypatch, make_runner(monkeypatch, systemctl=SYSTEMCTL_NO_START))
+    report = write_report(_tmp_home)
+    report.write_text(report.read_text().replace("- итераций:", "- регулярные дела: audit (неуспех)\n- итераций:"))
+    os.utime(report, (MTIME_FRESH.timestamp(),) * 2)
+    assert component(nv.verdict(NOW), "hw-run-night")["status"] == nv.STATUS_RED

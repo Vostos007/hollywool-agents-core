@@ -200,6 +200,13 @@ attempt. A rerun of a single job alone may leave that verdict incomplete.
 
 ### Morning report
 
+With HW_NIGHTLY_BATCH set, check six enabled and active timers before remote
+queries. Combine live service status with the dated REPORT.md written under
+~/.local/state/hw-run/night on this host. A missing boot history can be
+recovered from that report. A failed or running service keeps its status.
+Incomplete iterations, rollbacks and failed regular duties stay visible.
+A successful cycle does not establish that a proposed fix shipped.
+
 Утренняя строка итога ночи — `orchestration/night_verdict.py` (задача #806):
 читатель без состояния, ничего не пишет и не помнит прошлых строк. За
 последнюю закрывшуюся ночь читает запуски `nightly.yml` на main в

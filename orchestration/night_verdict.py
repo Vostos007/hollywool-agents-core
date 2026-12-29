@@ -67,6 +67,13 @@
   включая UnicodeDecodeError и OSError, — unknown этого источника, строка
   всё равно доставляется; нет started_at (старый файл) — unknown «старый
   формат»; started_at вне окна — missing; непонятная структура — unknown.
+With HW_NIGHTLY_BATCH set, check six enabled and active timers before remote
+queries. Combine live service status with the dated REPORT.md written under
+~/.local/state/hw-run/night on this host. A missing boot history can be
+recovered from that report. A failed or running service keeps its status.
+Incomplete iterations, rollbacks and failed regular duties stay visible.
+A successful cycle does not establish that a proposed fix shipped.
+
 - hw-run-night.service: `systemctl --user show -p ActiveState -p Result
   -p ExecMainStartTimestamp -p ExecMainExitTimestamp -p ExecMainCode
   -p ExecMainStatus` (systemctl show печатает ExecMainCode числом,
@@ -135,6 +142,7 @@ import json
 import os
 import pwd
 import re
+import stat
 import subprocess
 import sys
 import threading
@@ -192,6 +200,31 @@ CI_NIGHT_NAME = "ci-night-shift"
 HW_RUN_NIGHT_NAME = "hw-run-night"
 HW_RUN_NIGHT_UNIT = "hw-run-night.service"
 
+# --- batch-режим установленного хоста (HW_NIGHTLY_BATCH; CI-1228) ------------------------------------
+# Monitor the dispatchers, both nightly services and the morning report.
+BATCH_TIMERS = (
+    "hw-nightly-dispatch.timer",
+    "hw-nightly-dispatch-ru.timer",
+    "hw-nightly-dispatch-shopware.timer",
+    "hw-run-night.timer",
+    "ci-night-shift.timer",
+    "hw-night-verdict.timer",
+)
+BATCH_TIMERS_NAME = "ночные таймеры"
+# Дневной отчёт ночного цикла (пишет tools/hw-run/hw_night.py); предел чтения.
+NIGHT_REPORT_MAX_BYTES = 256 * 1024
+# Настоящий формат REPORT.md: дата с меткой dry-run, сводка итераций, итог.
+REPORT_DATE_RE = re.compile(
+    r"^- дата: (\d{4}-\d{2}-\d{2})( \(dry-run: без push и PR\))?$", re.M)
+REPORT_ITER_RE = re.compile(
+    r"^- итераций: (\d+), принято: (\d+) \(PR opened, dry-run simulated\),"
+    r" откатов: (\d+)$", re.M)
+REPORT_STOP_RE = re.compile(r"^- итог: (.+)$", re.M)
+# Итоги честно завершённой ночи; прочие («не успел до дедлайна», «3 неудачи
+# подряд», красная база, таймауты) — частичная ночь.
+REPORT_GOOD_STOPS = frozenset({"изменений нет", "кандидатов больше нет",
+                               "потолок итераций исчерпан"})
+
 STATUS_OK = "ok"
 STATUS_RUNNING = "running"
 # Прогон, без которого копия не проверена: шаблон repo-split и имя у hollywool-shopware.
@@ -210,6 +243,16 @@ WORD_RED = "провален"
 WORD_UNKNOWN = "неизвестно"
 WORD_NO_TIME = "нет времени"
 WORD_NOT_CONNECTED = "не подключён ночной запуск"
+WORD_NO_UNIT = "нет юнита"
+WORD_NO_UNIT_PROPS = "нет свойств"
+WORD_DRY_RUN = "отчёт dry-run"
+WORD_BAD_COUNTS = "счётчики противоречивы"
+WORD_REPORT_NOT_NIGHT = "отчёт не этой ночи"
+WORD_REPORT_MTIME = "mtime отчёта вне окна ночи"
+WORD_REPORT_SYMLINK = "отчёт — символьная ссылка"
+WORD_REPORT_NOT_FILE = "отчёт — не обычный файл"
+WORD_REPORT_TOO_BIG = "отчёт больше предела чтения"
+WORD_REPORT_MALFORMED = "сводка отчёта не разобрана"
 
 # systemd печатает метки старта и выхода в зоне хоста; ночь живёт в
 # Europe/Paris, сокращения её зон известны, прочее — честное «неизвестно»
@@ -794,6 +837,177 @@ def _hw_run_night_component(start, end, runner: BudgetRunner) -> dict:
     return _component(HW_RUN_NIGHT_NAME, STATUS_OK)
 
 
+# --- batch-режим: таймеры и отчёт ночного цикла ------------------------------------------------------
+
+
+def _batch_enabled() -> bool:
+    """Режим установленного хоста: тот же признак, что у
+    nightly_dispatch.batch_jobs (окружение HW_NIGHTLY_BATCH)."""
+    return "HW_NIGHTLY_BATCH" in os.environ
+
+
+def _batch_timers_component(runner: BudgetRunner) -> dict:
+    """Одна ограниченная проверка всех шести обязательных таймеров (до
+    удалённых вызовов): systemctl --user show с Id, UnitFileState и
+    ActiveState. Юнита нет в ответе или без свойств — unknown; выключен
+    (не enabled) или не активен — красное: зелёным не бывает ни то ни другое."""
+    rc, out, err = runner.run(
+        ["systemctl", "--user", "show", *BATCH_TIMERS,
+         "-p", "Id", "-p", "UnitFileState", "-p", "ActiveState"])
+    if rc != 0:
+        return _component(BATCH_TIMERS_NAME, STATUS_UNKNOWN,
+                          err or f"systemctl rc={rc}")
+    if any(out.splitlines().count(f"Id={unit}") > 1 for unit in BATCH_TIMERS):
+        return _component(BATCH_TIMERS_NAME, STATUS_UNKNOWN, "повтор таймера")
+    units: dict[str, dict[str, str]] = {}
+    props: dict[str, str] = {}
+    for line in out.splitlines():
+        if not line.strip():  # юниты разделены пустой строкой
+            if props.get("Id"):
+                units[props["Id"]] = props
+            props = {}
+            continue
+        key, sep, value = line.partition("=")
+        if sep:
+            props[key.strip()] = value
+    if props.get("Id"):
+        units[props["Id"]] = props
+    problems: list[str] = []
+    unknown_unit = False
+    for unit in BATCH_TIMERS:
+        unit_props = units.get(unit)
+        if unit_props is None:
+            problems.append(f"{unit}: {WORD_NO_UNIT}")
+            unknown_unit = True
+            continue
+        file_state = unit_props.get("UnitFileState")
+        active = unit_props.get("ActiveState")
+        if file_state is None or active is None:
+            problems.append(f"{unit}: {WORD_NO_UNIT_PROPS}")
+            unknown_unit = True
+            continue
+        if file_state != "enabled":
+            problems.append(f"{unit}: UnitFileState={file_state}")
+        if active != "active":
+            problems.append(f"{unit}: ActiveState={active}")
+    if problems:
+        status = STATUS_UNKNOWN if unknown_unit else STATUS_RED
+        return _component(BATCH_TIMERS_NAME, status, "; ".join(problems))
+    return _component(BATCH_TIMERS_NAME, STATUS_OK)
+
+
+def _batch_report_path(key: str) -> Path:
+    """Дневной отчёт ночного цикла: ~/.local/state/hw-run/night/<дата>/REPORT.md;
+    дата папки — дата конца окна (key), сам hw_night ставит её по Парижу."""
+    return _home() / ".local" / "state" / "hw-run" / "night" / key / "REPORT.md"
+
+
+def _batch_report_component(key, start, end, runner: BudgetRunner) -> dict:
+    """Отчёт ночи решает, что ночь сделала: чтение — в отдельном потоке под
+    call_timeout(), файл — обычный, не симлинк, в пределах чтения, mtime в
+    окне ночи, дата отчёта — дата ночи по Парижу. Dry-run, частичный итог,
+    откаты и противоречивые счётчики — красное; нет файла — missing (о
+    работе ночи сказать нечего); порченый формат — unknown. Текст отчёта в
+    строку не утечёт: только счётчики и итог из словаря известных форм."""
+    timeout = runner.call_timeout()
+    if timeout <= 0:
+        return _component(HW_RUN_NIGHT_NAME, STATUS_UNKNOWN, WORD_NO_TIME)
+    outcome = {}
+
+    def _read():
+        try:
+            path = _batch_report_path(key)
+            if path.is_symlink() or path.parent.resolve() != path.parent:
+                outcome["detail"] = WORD_REPORT_SYMLINK
+                return
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(path, flags), "rb") as report:
+                info = os.fstat(report.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                    outcome["detail"] = WORD_REPORT_NOT_FILE
+                    return
+                mtime = datetime.fromtimestamp(info.st_mtime, timezone.utc)
+                if not start <= mtime < end:
+                    outcome["detail"] = WORD_REPORT_MTIME
+                    return
+                data = report.read(NIGHT_REPORT_MAX_BYTES + 1)
+                if len(data) > NIGHT_REPORT_MAX_BYTES:
+                    outcome["detail"] = WORD_REPORT_TOO_BIG
+                    return
+                outcome["text"] = data.decode("utf-8")
+        except FileNotFoundError:
+            outcome["missing"] = True
+        except Exception as exc:  # OSError, не-UTF-8 — наружу в общую обёртку
+            outcome["exc"] = exc
+
+    reader = threading.Thread(target=_read, daemon=True)
+    reader.start()
+    reader.join(timeout)
+    if reader.is_alive():
+        return _component(HW_RUN_NIGHT_NAME, STATUS_UNKNOWN, WORD_NO_TIME)
+    if outcome.get("missing"):
+        return _component(HW_RUN_NIGHT_NAME, STATUS_MISSING, WORD_NO_NIGHT_DATA)
+    if "detail" in outcome:
+        return _component(HW_RUN_NIGHT_NAME, STATUS_UNKNOWN, outcome["detail"])
+    if "exc" in outcome:
+        raise outcome["exc"]
+    if runner.call_timeout() <= 0:  # разбор тоже под сроком сбора
+        return _component(HW_RUN_NIGHT_NAME, STATUS_UNKNOWN, WORD_NO_TIME)
+    text = outcome["text"]
+    dates = REPORT_DATE_RE.findall(text)
+    if len(dates) != 1:
+        return _component(HW_RUN_NIGHT_NAME, STATUS_UNKNOWN,
+                          f"{WORD_REPORT_MALFORMED}: строк «дата» {len(dates)}")
+    report_date, dry = dates[0][0], bool(dates[0][1])
+    if report_date != key:
+        return _component(HW_RUN_NIGHT_NAME, STATUS_UNKNOWN,
+                          f"{WORD_REPORT_NOT_NIGHT}: {report_date} ≠ {key}")
+    iters = REPORT_ITER_RE.findall(text)
+    if len(iters) != 1:
+        return _component(HW_RUN_NIGHT_NAME, STATUS_UNKNOWN,
+                          f"{WORD_REPORT_MALFORMED}: строк «итераций» {len(iters)}")
+    total, accepted, reverted = (int(value) for value in iters[0])
+    if accepted + reverted > total or not text.startswith("# Ночной цикл hw-run\n"):
+        return _component(HW_RUN_NIGHT_NAME, STATUS_UNKNOWN, WORD_BAD_COUNTS)
+    stops = REPORT_STOP_RE.findall(text)
+    if len(stops) != 1:
+        return _component(HW_RUN_NIGHT_NAME, STATUS_UNKNOWN,
+                          f"{WORD_REPORT_MALFORMED}: строк «итог» {len(stops)}")
+    if not text.endswith("\n") or text.index("- итераций: ") > text.index("- итог: "):
+        return _component(HW_RUN_NIGHT_NAME, STATUS_UNKNOWN, WORD_REPORT_MALFORMED)
+    if dry:
+        return _component(HW_RUN_NIGHT_NAME, STATUS_RED, WORD_DRY_RUN)
+    # частичный итог и откаты видны вместе: подлинные счётчики и причина
+    problems = []
+    if total > accepted + reverted:
+        problems.append(f"незавершённых итераций: {total - accepted - reverted}")
+    if re.search(r"^- регулярные дела: (?:сбой запуска|.*\(неуспех\))", text, re.M):
+        problems.append("сбой регулярных дел")
+    if "- свёртка вердиктов не удалась" in text or "- обзор моделей: шаг не удался" in text:
+        problems.append("сбой подготовки ночного цикла")
+    stop = stops[0].strip()
+    if stop not in REPORT_GOOD_STOPS:
+        known = {"3 неудачи подряд", "не успел до дедлайна", "база не определена",
+                 "worktree не создан", "collection timeout", "branch timeout",
+                 "red test timeout", "baseline pytest timeout (124), deferred until next night",
+                 "тесты не запускались: очередь не освободилась, отложено до следующей ночи",
+                 "не успел до дедлайна: после тестов базы не осталось времени на исполнителя"}
+        problems.append("итог: " + (stop if stop in known else "неподтверждённое завершение"))
+    if reverted:
+        problems.append(f"итераций: {total}, принято: {accepted}, откатов: {reverted}")
+    if problems:
+        return _component(HW_RUN_NIGHT_NAME, STATUS_RED, "; ".join(problems))
+    return _component(HW_RUN_NIGHT_NAME, STATUS_OK)
+
+
+def _batch_hw_run_night_component(start, end, key, runner: BudgetRunner) -> dict:
+    """Keep live failures and running jobs. Recover missing boot history from disk."""
+    live = _hw_run_night_component(start, end, runner)
+    if live["status"] not in (STATUS_MISSING, STATUS_OK):
+        return live
+    return _batch_report_component(key, start, end, runner)
+
+
 # --- строка и доставка ------------------------------------------------------------------------------
 
 
@@ -842,6 +1056,10 @@ def verdict(now: datetime, runner: BudgetRunner | None = None) -> dict:
 
     components = []
     found: dict[str, str] = {}
+    batch = _batch_enabled()
+    if batch:  # одна ограниченная проверка таймеров до удалённых вызовов
+        components.append(collect(BATCH_TIMERS_NAME,
+                                  lambda: _batch_timers_component(runner)))
 
     def search() -> dict:
         pairs, error = _split_pairs(runner)
@@ -869,8 +1087,11 @@ def verdict(now: datetime, runner: BudgetRunner | None = None) -> dict:
                               lambda: _ci_night_shift_component(start, end,
                                                                 runner)))
     components.append(collect(HW_RUN_NIGHT_NAME,
-                              lambda: _hw_run_night_component(start, end,
-                                                              runner)))
+                              lambda: (_batch_hw_run_night_component(start, end,
+                                                                     key, runner)
+                                       if batch else
+                                       _hw_run_night_component(start, end,
+                                                               runner))))
     # Поиск — последним: медленный GitHub не должен отнять время у проверок выше.
     components.append(collect(SPLIT_SEARCH_NAME, search))
     check_copies((repo, copy) for repo, copy in found.items() if PUBLIC_COPIES.get(repo) != copy)
