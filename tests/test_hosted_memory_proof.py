@@ -695,3 +695,323 @@ def test_matrix_workflow_proof(proof, change):
         return push_jobs() if path.endswith("/jobs") else push
 
     assert m.verified(root, fetch) == change.startswith("pass_")
+
+
+CLI_FILES = {
+    "bin/hw-merge": "100755",
+    "bin/hw-review": "100755",
+    "bin/hw-run": "100755",
+    "tools/hw-run/hw_run.py": "100644",
+    "tools/hw-run/hw_verdict.py": "100644",
+    "tools/hw_merge.py": "100644",
+    "tools/hw_review.py": "100644",
+    "tools/hw_review_runtime.py": "100644",
+    "tools/tests/test_decision_board_browser.py": "100644",
+    "tools/tests/test_hw_review.py": "100644",
+    "tools/tests/test_hw_review_cli.py": "100644",
+}
+
+
+@pytest.fixture
+def cli_proof(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(
+        str(Path(__file__).resolve().parents[1] / ".github/checks")
+    )
+    import public_memory as m
+
+    preview = tmp_path / "public/workflows/preview.yml"
+    preview.parent.mkdir(parents=True)
+    preview.write_text("preview workflow")
+    fake_blob = m.blob(preview)
+    monkeypatch.setattr(m, "REUSE_WORKFLOW", fake_blob)
+    monkeypatch.setattr(m, "MATRIX_WORKFLOWS", (fake_blob,))
+    lock = {
+        "commit": "a" * 40,
+        "tree": "b" * 40,
+        "run": 123,
+        "workflow_blob": fake_blob,
+    }
+    (tmp_path / "public.lock").write_text(json.dumps(lock))
+    lines = [
+        f"PUBLIC_REPO={m.REPO}",
+        "SCHEME=snapshot",
+        "PREFIX=.",
+        "ADOPT=" + "0" * 40,
+        "INCLUDE=public/workflows/preview.yml:.github/workflows/preview.yml",
+    ]
+    lines += [f"INCLUDE={name}" for name in sorted(CLI_FILES) if not name.endswith("browser.py")]
+    (tmp_path / ".github").mkdir()
+    (tmp_path / ".github/repo-split.conf").write_text("\n".join(lines) + "\n")
+    tracked = {"public/workflows/preview.yml": ("100644", fake_blob),
+               ".github/repo-split.conf": ("100644", m.blob(tmp_path / ".github/repo-split.conf"))}
+    entries = [
+        {
+            "type": "blob",
+            "path": ".github/workflows/preview.yml",
+            "mode": "100644",
+            "sha": fake_blob,
+        }
+    ]
+    for name, mode in sorted(CLI_FILES.items()):
+        if name.endswith("browser.py"):
+            continue
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(name)
+        if mode == "100755":
+            path.chmod(0o755)
+        sha = m.blob(path)
+        tracked[name] = (mode, sha)
+        entries.append({"type": "blob", "path": name, "mode": mode, "sha": sha})
+    # Reviewed private-only sibling stays local and unexported.
+    browser = tmp_path / "tools/tests/test_decision_board_browser.py"
+    browser.write_text("private sibling")
+    monkeypatch.setattr(m, "_tracked", lambda root: dict(tracked))
+    listing = {"sha": lock["tree"], "truncated": False, "tree": entries}
+    run = {
+        "id": 123,
+        "repository": {"id": 1498371695, "full_name": m.REPO},
+        "event": "push",
+        "head_branch": "main",
+        "head_sha": lock["commit"],
+        "head_commit": {"tree_id": lock["tree"]},
+        "path": m.WORKFLOW,
+        "status": "completed",
+        "conclusion": "success",
+        "run_attempt": 1,
+        "run_started_at": datetime.now(timezone.utc).isoformat(),
+    }
+    head = {
+        "name": "main",
+        "commit": {
+            "sha": lock["commit"],
+            "commit": {"tree": {"sha": lock["tree"]}},
+        },
+    }
+    push_runs = {
+        "total_count": 1,
+        "workflow_runs": [{"id": 123, "head_sha": lock["commit"]}],
+    }
+    return m, tmp_path, lock, run, listing, head, push_runs, tracked
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "pass",
+        "stale",
+        "attempt",
+        "failed",
+        "renamed",
+        "branch",
+        "missing_shard",
+        "extra_shard",
+        "dup_shard",
+        "wrong_workflow",
+        "moved_main",
+        "moved_tree",
+        "not_latest",
+        "no_push",
+        "push_sha",
+        "tree_sha",
+        "truncated",
+        "extra_public",
+        "missing_public",
+        "public_mode",
+        "local_changed",
+        "local_missing",
+        "local_link",
+        "tracked_sha",
+        "tracked_mode",
+        "moved_during_check",
+        "conf_dirty",
+        "conf_traversal",
+        "conf_unknown",
+        "conf_dup",
+        "conf_repo",
+        "conf_mapping",
+        "required_missing",
+        "conftest_local",
+        "conftest_public",
+        "private_module",
+        "private_dir",
+        "gitlink",
+    ],
+)
+def test_cli_credit_needs_current_main_matrix_push(cli_proof, change):
+    m, root, _lock, run, listing, head, push_runs, tracked = cli_proof
+    name = "tools/tests/test_hw_review_cli.py"
+    if change == "stale":
+        run["run_started_at"] = (
+            datetime.now(timezone.utc) - timedelta(days=2)
+        ).isoformat()
+    if change == "attempt":
+        run["run_attempt"] = 2
+    if change == "failed":
+        run["conclusion"] = "failure"
+    if change == "renamed":
+        run["repository"]["id"] += 1
+    if change == "branch":
+        run["head_branch"] = "dev"
+    if change == "wrong_workflow":
+        listing["tree"][0]["sha"] = "c" * 40
+    if change == "pass":
+        (root / "public.lock").write_text("{}")
+    if change == "moved_main":
+        head["commit"]["sha"] = "d" * 40
+    if change == "moved_tree":
+        head["commit"]["commit"]["tree"]["sha"] = "d" * 40
+    if change == "not_latest":
+        push_runs["workflow_runs"][0]["id"] = 999
+    if change == "no_push":
+        push_runs.update(total_count=0, workflow_runs=[])
+    if change == "push_sha":
+        push_runs["workflow_runs"][0]["head_sha"] = "d" * 40
+    if change == "tree_sha":
+        listing["sha"] = "e" * 40
+    if change == "truncated":
+        listing["truncated"] = True
+    if change == "extra_public":
+        listing["tree"].append(
+            {"type": "blob", "path": "docs/extra.md", "mode": "100644", "sha": "1" * 40}
+        )
+    if change == "missing_public":
+        listing["tree"] = [e for e in listing["tree"] if e["path"] != "bin/hw-run"]
+    if change == "public_mode":
+        for entry in listing["tree"]:
+            if entry["path"] == "tools/hw_review.py":
+                entry["mode"] = "100755"
+    if change == "local_changed":
+        (root / name).write_text("changed")
+    if change == "local_missing":
+        (root / "bin/hw-run").unlink()
+    if change == "local_link":
+        module = root / "tools/hw_review.py"
+        module.unlink()
+        module.symlink_to(root / "public.lock")
+    if change == "tracked_sha":
+        tracked[name] = ("100644", "d" * 40)
+    if change == "tracked_mode":
+        tracked[name] = ("100755", tracked[name][1])
+    if change in {"conf_dirty", "conf_traversal"}:
+        conf = root / ".github/repo-split.conf"
+        conf.write_text(conf.read_text() + ("# dirty" if change == "conf_dirty" else "INCLUDE=../outside"))
+    if change == "conf_unknown":
+        conf = root / ".github/repo-split.conf"
+        conf.write_text(conf.read_text() + "MYSTERY=1\n")
+    if change == "conf_dup":
+        conf = root / ".github/repo-split.conf"
+        conf.write_text(conf.read_text() + f"INCLUDE={name}\n")
+    if change == "conf_repo":
+        conf = root / ".github/repo-split.conf"
+        conf.write_text(conf.read_text().replace(m.REPO, "other/repo"))
+    if change == "conf_mapping":
+        conf = root / ".github/repo-split.conf"
+        conf.write_text(
+            conf.read_text().replace(
+                "INCLUDE=tools/hw_review.py", "INCLUDE=tools/hw_review.py:tools/other.py"
+            )
+        )
+    if change == "required_missing":
+        conf = root / ".github/repo-split.conf"
+        conf.write_text(conf.read_text().replace("INCLUDE=bin/hw-run\n", ""))
+    if change in {"conftest_local", "conftest_public"}:
+        fixture = root / "tools/tests/conftest.py"
+        fixture.write_text("fix")
+        tracked["tools/tests/conftest.py"] = ("100644", m.blob(fixture))
+    if change == "conftest_public":
+        conf = root / ".github/repo-split.conf"
+        conf.write_text(conf.read_text() + "INCLUDE=tools/tests/conftest.py\n")
+        listing["tree"].append(
+            {
+                "type": "blob",
+                "path": "tools/tests/conftest.py",
+                "mode": "100644",
+                "sha": tracked["tools/tests/conftest.py"][1],
+            }
+        )
+    if change == "private_module":
+        (root / "tools/hw-run/private_helper.py").write_text("private")
+    if change == "private_dir":
+        sibling = root / "tools/tests/test_decision_board_browser.py"
+        sibling.unlink()
+        sibling.mkdir()
+    if change == "gitlink":
+        listing["tree"].append({"type": "commit", "path": "sub", "sha": "2" * 40})
+
+    if change.startswith("conf_") and change != "conf_dirty":
+        tracked[".github/repo-split.conf"] = ("100644", m.blob(root / ".github/repo-split.conf"))
+
+    shard_step = {"name": "Test exported Python shard", "conclusion": "success"}
+
+    def jobs():
+        items = [
+            {
+                "name": f"shard ({idx})",
+                "run_id": run["id"],
+                "head_sha": run["head_sha"],
+                "conclusion": "success",
+                "steps": [dict(shard_step)],
+            }
+            for idx in range(6)
+        ]
+        if change == "missing_shard":
+            items = items[:5]
+        if change == "extra_shard":
+            items.append({**items[0], "name": "shard (6)"})
+        if change == "dup_shard":
+            items.append(dict(items[0]))
+        items.append(
+            {
+                "name": "preview-result",
+                "run_id": run["id"],
+                "head_sha": run["head_sha"],
+                "conclusion": "success",
+                "steps": [{"name": "Verify matrix shards", "conclusion": "success"}],
+            }
+        )
+        return {"total_count": len(items), "jobs": items}
+
+    def fetch(path):
+        if path == "branches/main":
+            return head
+        if path == (
+            "actions/workflows/preview.yml/runs?branch=main&event=push&per_page=1"
+        ):
+            return push_runs
+        if path.startswith("actions/workflows/"):
+            raise AssertionError("cli credit must not consult other workflow runs")
+        if path.startswith("git/"):
+            if change == "moved_during_check":
+                head["commit"]["sha"] = "d" * 40
+            return listing
+        if path.endswith("/jobs"):
+            return jobs()
+        if path.startswith("actions/runs/"):
+            return run
+        raise AssertionError(path)
+
+    assert m.verified(root, fetch, cli=True) == (change == "pass")
+
+
+def test_cli_credit_is_nightly_only(cli_proof, monkeypatch):
+    m, root, *_ = cli_proof
+    for name, value in (
+        ("GITHUB_REPOSITORY", "Vostos007/hollywool-agents"),
+        ("GITHUB_REF", "refs/heads/main"),
+        ("GITHUB_EVENT_NAME", "workflow_dispatch"),
+    ):
+        monkeypatch.setenv(name, value)
+    targets = [*m.CLI_SUITES, "private.py"]
+    calls = []
+
+    def verify(_root, *, fetch=None, cli=False, wrappers=False, chat=False):
+        calls.append((wrappers, chat, cli))
+        return cli
+
+    monkeypatch.setattr(m, "verified", verify)
+    assert m.remaining(root, targets) == ["private.py"]
+    assert calls == [(False, False, True)]
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    assert m.remaining(root, targets) == targets
+    assert calls == [(False, False, True)]

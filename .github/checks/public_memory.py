@@ -8,6 +8,7 @@ import http.client
 import json
 import os
 import re
+import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 
@@ -40,6 +41,67 @@ def blob(path):
     return hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
 
 
+def _tracked(root):
+    """Map every tracked path to its index (mode, blob): git content, fail closed."""
+    try:
+        listing = subprocess.run(
+            ["git", "ls-files", "-s", "-z", "--"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    tracked = {}
+    for line in listing.removesuffix("\0").split("\0"):
+        meta, _, name = line.partition("\t")
+        columns = meta.split()
+        if len(columns) != 3 or columns[2] != "0" or not name or name in tracked:
+            return None
+        tracked[name] = (columns[0], columns[1])
+    return tracked
+
+
+def _split_map(root):
+    """Parse every INCLUDE line of the split config; unknown format fails."""
+    pairs, directives = [], {}
+    try:
+        text = (root / ".github/repo-split.conf").read_text()
+    except OSError:
+        return None
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("INCLUDE="):
+            spec = line[len("INCLUDE="):]
+            private, sep, public = spec.partition(":")
+            if not private or (sep and not public) or ":" in public:
+                return None
+            for path in (private, public or private):
+                if any(part in ("", ".", "..") for part in path.split("/")):
+                    return None
+            if sep and not private.startswith("public/"):
+                return None
+            pairs.append((private, public or private))
+            continue
+        key, sep, value = line.partition("=")
+        if not sep or key in directives or key not in ("PUBLIC_REPO", "SCHEME", "PREFIX", "ADOPT"):
+            return None
+        directives[key] = value
+    if (
+        directives.get("PUBLIC_REPO") != REPO
+        or directives.get("SCHEME") != "snapshot"
+        or directives.get("PREFIX") != "."
+        or len({p for p, _ in pairs}) != len(pairs)
+        or len({q for _, q in pairs}) != len(pairs)
+    ):
+        return None
+    return pairs
+
+
 CHAT = ("tests/test_hw_chat.py",)
 WRAPPERS = ("tests/test_hw_run_classify.py", "tests/test_hw_run_state.py")
 COURIERS = "tools/hw-run/wrap/couriers.json"
@@ -55,6 +117,26 @@ WRAPPER_INPUTS = (
     "tools/hw-run/wrap/hw_run_state.py",
     "tools/hw-run/wrap/hw_run_classify.py",
 )
+# The CLI suite, the World fixture it imports, the launchers it runs and their
+# direct module imports. Each must be exported under its own path.
+CLI_SUITES = ("tools/tests/test_hw_review_cli.py",)
+CLI_REQUIRED = (
+    "bin/hw-merge",
+    "bin/hw-review",
+    "bin/hw-run",
+    "tools/hw_merge.py",
+    "tools/hw_review.py",
+    "tools/hw_review_runtime.py",
+    "tools/hw-run/hw_run.py",
+    "tools/tests/test_hw_review.py",
+    "tools/tests/test_hw_review_cli.py",
+)
+# Directories whose local file names must equal the exported names exactly,
+# so a private-only module cannot change what these suites import.
+CLI_DIRS = ("bin", "tools", "tools/hw-run")
+CLI_TEST_DIR = "tools/tests"
+# Reviewed private-only test sibling; imported by no exported module.
+CLI_TEST_PRIVATE = ("tools/tests/test_decision_board_browser.py",)
 # Both reviewed workflows run all suites on push. Only the newer schedule may reuse a push.
 FULL_WORKFLOW = "70c46b1f38c710228c50080ce5c72d58ff5b79d2"
 
@@ -211,10 +293,32 @@ def _executed(fetch, lock, run_id, event):
     return False
 
 
-def verified(root, fetch=get, *, wrappers=False, chat=False):
+def verified(root, fetch=get, *, wrappers=False, chat=False, cli=False):
     if chat and not wrappers:
         return False
-    lock = json.loads((root / "public.lock").read_text())
+    if cli and (wrappers or chat):
+        return False
+    if cli:
+        # The static memory package lock is independent of the current export.
+        head = fetch("branches/main")
+        latest = fetch("actions/workflows/preview.yml/runs?branch=main&event=push&per_page=1")
+        pushes = latest["workflow_runs"]
+        if (
+            head.get("name") != "main"
+            or latest["total_count"] < 1
+            or not isinstance(pushes, list)
+            or len(pushes) != 1
+            or pushes[0]["head_sha"] != head["commit"]["sha"]
+        ):
+            return False
+        lock = {
+            "commit": head["commit"]["sha"],
+            "tree": head["commit"]["commit"]["tree"]["sha"],
+            "run": pushes[0]["id"],
+            "workflow_blob": REUSE_WORKFLOW,
+        }
+    else:
+        lock = json.loads((root / "public.lock").read_text())
     sha, tree, run_id = lock["commit"], lock["tree"], lock["run"]
     if (
         not all(re.fullmatch("[0-9a-f]{40}", x) for x in (sha, tree))
@@ -225,7 +329,7 @@ def verified(root, fetch=get, *, wrappers=False, chat=False):
     # Only the newest scheduled run for the reviewed public revision can
     # supersede its initial push. A failed refresh keeps this package local.
     runs = []
-    if not wrappers:
+    if not cli and not wrappers:
         recent = fetch(
             f"actions/workflows/preview.yml/runs?branch=main&event=schedule&head_sha={sha}&per_page=1"
         )
@@ -251,6 +355,8 @@ def verified(root, fetch=get, *, wrappers=False, chat=False):
     directories = (
         ("", "tests/")
         if wrappers
+        else ("", "tools/", "tools/tests/")
+        if cli
         else ("", "tools/", "tools/memory/", "tools/memory/tests/")
     )
     for directory in directories:
@@ -270,6 +376,79 @@ def verified(root, fetch=get, *, wrappers=False, chat=False):
                 continue
             if path.exists() or path.is_symlink() or name in public:
                 return False
+    if cli:
+        # The public snapshot must be exactly the mapped export of this tree:
+        # every mapped file tracked and byte-identical locally, nothing extra,
+        # nothing missing, no symlinks, no unknown mapping syntax.
+        pairs = _split_map(root)
+        if not pairs:
+            return False
+        mapping = dict(pairs)
+        entries = [e for e in listing["tree"] if e["type"] == "blob"]
+        hosted = {e["path"]: e for e in entries}
+        if (
+            len(hosted) != len(entries)
+            or any(e["type"] == "commit" for e in listing["tree"])
+            or set(hosted) != {q for _, q in pairs}
+            or any(mapping.get(n) != n for n in CLI_REQUIRED)
+        ):
+            return False
+        tracked = _tracked(root)
+        config = root / ".github/repo-split.conf"
+        if (tracked is None or config.resolve() != config
+                or tracked.get(".github/repo-split.conf") != ("100644", blob(config))):
+            return False
+        for name in CLI_TEST_PRIVATE:
+            path = root / name
+            if path.is_symlink() or not path.is_file():
+                return False
+        for directory in CLI_DIRS:
+            local, depth = set(), directory.count("/") + 1
+            for item in (root / directory).iterdir():
+                if item.is_symlink():
+                    return False
+                if item.is_dir():
+                    continue
+                if not item.is_file():
+                    return False
+                local.add(directory + "/" + item.name)
+            hosted_names = {
+                n
+                for n in hosted
+                if n.startswith(directory + "/") and n.count("/") == depth
+            }
+            if local != hosted_names:
+                return False
+        if any(item.is_symlink() for item in (root / CLI_TEST_DIR).rglob("*")):
+            return False
+        local_tests = {
+            item.relative_to(root).as_posix()
+            for item in (root / CLI_TEST_DIR).rglob("*")
+            if not item.is_dir() and not item.is_symlink() and "__pycache__" not in item.parts
+        }
+        hosted_tests = {n for n in hosted if n.startswith(CLI_TEST_DIR + "/")}
+        if local_tests - set(CLI_TEST_PRIVATE) != hosted_tests:
+            return False
+        for private, name in pairs:
+            entry, path = hosted[name], root / private
+            mode, tracked_sha = tracked.get(private, ("", ""))
+            if (
+                not path.is_file()
+                or path.is_symlink()
+                or path.resolve() != path
+                or mode not in ("100644", "100755")
+            ):
+                return False
+            content = blob(path)
+            if (
+                tracked_sha != content
+                or entry["sha"] != content
+                or entry["mode"] != mode
+                or entry["mode"]
+                != ("100755" if path.stat().st_mode & 0o100 else "100644")
+            ):
+                return False
+        return fetch("branches/main")["commit"]["sha"] == sha
     if wrappers:
         couriers = public.get(COURIERS, {})
         if (couriers.get("mode"), couriers.get("sha")) != (
@@ -394,12 +573,19 @@ def remaining(root, targets):
     local = targets
     # Share immutable run, job and tree responses only within this decision.
     fetch = functools.cache(get)
-    for suites, label in ((SUITES, "memory"), (WRAPPERS, "wrapper"), (CHAT, "chat")):
+    for suites, label in (
+        (SUITES, "memory"),
+        (WRAPPERS, "wrapper"),
+        (CHAT, "chat"),
+        (CLI_SUITES, "cli"),
+    ):
         if not set(local).intersection(suites):
             continue
         try:
             if suites == SUITES:
                 ok = verified(root)
+            elif suites == CLI_SUITES:
+                ok = verified(root, fetch=get, cli=True)
             else:
                 ok = verified(root, fetch=fetch, wrappers=True, chat=suites == CHAT)
         except (
