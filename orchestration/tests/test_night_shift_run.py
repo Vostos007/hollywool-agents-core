@@ -736,3 +736,33 @@ def test_release_probes_use_the_same_environment_as_the_browser_installer():
             if line.startswith("Environment=HW_VENV=")]
     assert env == "%h/Dev/shopware-night/.venv"
     assert f"ExecStartPre={env}/bin/python3 -m playwright install chromium" in lines
+
+
+@pytest.mark.parametrize("full_ok,expected", [(True, 0), (False, 1)])
+def test_service_exit_reflects_full_suite_after_receipt(tmp_path, monkeypatch, full_ok, expected):
+    wt = _repo(tmp_path)
+    calls = _patch_full(monkeypatch, result=full_ok)
+    rc, out = _shift(tmp_path, wt, extra=("--fail-on-red",))
+    data = json.loads(out.read_text())
+    assert rc == expected and len(calls) == 1
+    assert data["observe"] is True
+    assert set(_steps(data)) == {"backup", "full"}
+    assert (_steps(data)["full"]["result"] is True) == full_ok
+    unit = (SYSTEMD / "ci-night-shift.service").read_text()
+    command, = [line for line in unit.splitlines() if line.startswith("ExecStart=")]
+    assert "--fail-on-red" in command.split() and "--apply" not in command.split()
+
+
+def test_shift_prepares_pinned_shopware_comparisons_and_missing_babel():
+    service = (SYSTEMD / "ci-night-shift.service").read_text()
+    pre, checks = _clean_checks(service)
+    history, = [line for line in pre if "--no-write-fetch-head" in line]
+    assert history.endswith(
+        "--no-tags origin b67231cbe27a43b95e308e1b353109106fd99c2e "
+        "f6e8213f041622add9ec61f7dafe108302de4fc9")
+    assert "-C %h/Dev/shopware-night fetch" in history
+    bootstrap, = [line for line in pre if "babel==" in line]
+    assert pre.index(bootstrap) > checks["shopware-night"][0]
+    assert "--python %h/Dev/shopware-night/.venv/bin/python3" in bootstrap
+    assert "--no-deps --only-binary=:all: --require-hashes" in bootstrap
+    assert "babel==2.18.0 --hash=sha256:e2b422b277c2b9a9630c1d7903c2a00d0830c409c59ac8cae9081c92f1aeba35" in bootstrap

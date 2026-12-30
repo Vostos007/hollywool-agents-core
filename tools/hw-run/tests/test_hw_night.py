@@ -619,7 +619,7 @@ def test_red_base_before_worker_skips_candidate_without_pr(workroot, repo, monke
     monkeypatch.setattr(hw_night, "_run", red_clean_base)
     add_problem_events("trouble one")
     out = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
-    assert out["accepted"] == 0 and out["reverted"] == 1
+    assert out["accepted"] == 0 and out["reverted"] == 0  # красная база — не откат кандидата
     report = Path(out["report"]).read_text(encoding="utf-8")
     assert "база красная: tools/hw-run/tests/test_flaky.py::test_flaky" in report
     rec = read_iterations()[-1]
@@ -656,7 +656,7 @@ def test_red_base_skip_quarantines_in_dlq_without_cooling_candidate(workroot, re
     monkeypatch.setattr(hw_night, "_run", red_clean_base)
     add_problem_events("trouble one")
     first = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
-    assert first["reverted"] == 1 and first["run_status"] == "degraded"
+    assert first["reverted"] == 0 and first["run_status"] == "degraded"  # база — не откат кандидата
     assert first["baseline_red"] == ["tools/hw-run/tests/test_flaky.py::test_flaky"]
     assert first["dlq_added"] == 1
     rec = read_iterations()[-1]
@@ -675,6 +675,127 @@ def test_red_base_skip_quarantines_in_dlq_without_cooling_candidate(workroot, re
     second = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
     assert second["iterations"] == 1 and second["accepted"] == 1
     assert any(argv[0] == "good-edit" for argv in calls)
+
+
+def test_baseline_red_flake_recovers_via_lf_isolation_and_fresh_full_green(workroot, repo, monkeypatch):
+    """CI-1228 #802: настоящий код 1 базы с именами падений — одна ограниченная попытка
+    восстановления: изоляция упавших (pytest --lf по кэшу задачи, --lfnf=none) зелёная,
+    свежий полный прогон базы зелёный → исполнитель запускается, кандидат принят.
+    Плавающая база честно в отчёте и в iterations.jsonl; DLQ нет, откатов и страйков нет;
+    первый красный след сохранён в pytest-1-basepre.log."""
+    write_night_config(worker_agent="glm-pi", worker_model="m", worker_effort="max")
+    night_setup(monkeypatch, repo)
+    fake_clock(monkeypatch)
+    make_executor(
+        monkeypatch, repo,
+        worker={"good-edit": {"files": {"tools/hw-run/tests/test_nightfix.py": "def test_new():\n    assert True\n"}}})
+    inner = hw_night._run
+    lf_argv_seen: list[list[str]] = []
+
+    def flaky_base(argv, cwd=None, timeout=None):
+        argv = [str(a) for a in argv]
+        if (argv[1:3] == ["-m", "pytest"] and "--collect-only" not in argv and cwd
+                and "-base" not in Path(cwd).name
+                and not (Path(cwd) / "tools/hw-run/tests/test_nightfix.py").exists()):
+            if any(a.startswith("--junitxml=") and "basepre-full" in a for a in argv):
+                return 0, "PASSED tools/hw-run/tests/test_flaky.py::test_flaky\n", ""  # свежий полный прогон базы: зелёный
+            if "--lf" in argv:
+                lf_argv_seen.append(argv)
+                return 0, "PASSED tools/hw-run/tests/test_flaky.py::test_flaky\n", ""  # изоляция упавших: зелёная
+            # первый полный прогон базы: красный
+            assert any(a.startswith("--override-ini=cache_dir=") for a in argv)
+            return 1, "FAILED tools/hw-run/tests/test_flaky.py::test_flaky - assert False\n1 failed in 0.01s\n", ""
+        return inner(argv, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(hw_night, "_run", flaky_base)
+    add_problem_events("trouble one")
+    out = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=True, repo=str(repo))
+    assert out["accepted"] == 1 and out["reverted"] == 0 and out["dlq_added"] == 0
+    assert out["baseline_red"] == ["tools/hw-run/tests/test_flaky.py::test_flaky"]
+    assert not (night_dir() / "dlq.jsonl").exists()
+    flat = [a for argv in lf_argv_seen for a in argv]
+    assert "--lf" in flat and "--lfnf=none" in flat  # пустой кэш не превращается в полный прогон
+    assert any(a.startswith("--override-ini=cache_dir=") and not Path(a.split("=", 2)[2]).exists() for a in flat)
+    day = night_dir() / "2026-01-15" / "dry-run"
+    assert (day / "pytest-1-basepre.log").is_file()       # первый красный след сохранён
+    assert (day / "pytest-1-basepre-lf.log").is_file()    # изоляция
+    assert (day / "pytest-1-basepre-full.log").is_file()  # свежий полный зелёный
+    rec = read_iterations()[-1]
+    assert rec["baseline_flake_recovered"] is True
+    report = Path(out["report"]).read_text(encoding="utf-8")
+    assert "плавающая база" in report and "test_flaky" in report
+    status = json.loads((day / "run-status.dry-run.json").read_text(encoding="utf-8"))
+    assert status["status"] == "degraded"
+    assert status["baseline_red"] == ["tools/hw-run/tests/test_flaky.py::test_flaky"]
+
+
+@pytest.mark.parametrize("lf_rc", [1, hw_night.CAPACITY_RC, 124])
+def test_baseline_red_without_green_isolation_stays_p0_with_base_commit(lf_rc, workroot, repo, monkeypatch):
+    """Изоляция не зелёная (красный повтор, очередь или таймаут) — восстановление не
+    открывается: свежего полного прогона нет, P0 в DLQ с базовым коммитом и следом;
+    кандидат без остывания, без страйков и без откатов; исполнитель не запускался."""
+    write_night_config(worker_agent="glm-pi", worker_model="m", worker_effort="max")
+    night_setup(monkeypatch, repo)
+    fake_clock(monkeypatch)
+    calls = make_executor(
+        monkeypatch, repo,
+        worker={"good-edit": {"files": {"tools/hw-run/tests/test_nightfix.py": "def test_new():\n    assert True\n"}}})
+    inner = hw_night._run
+
+    def red_base(argv, cwd=None, timeout=None):
+        argv = [str(a) for a in argv]
+        if (argv[1:3] == ["-m", "pytest"] and "--collect-only" not in argv and cwd
+                and "-base" not in Path(cwd).name
+                and not (Path(cwd) / "tools/hw-run/tests/test_nightfix.py").exists()):
+            if "--lf" in argv:
+                return lf_rc, "", ""
+            return 1, "FAILED tools/hw-run/tests/test_flaky.py::test_flaky - assert False\n1 failed in 0.01s\n", ""
+        return inner(argv, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(hw_night, "_run", red_base)
+    add_problem_events("trouble one")
+    out = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
+    assert out["accepted"] == 0 and out["reverted"] == 0 and out["dlq_added"] == 1
+    assert out["stopped"] == f"{hw_night.BASE_RED_PREFIX}: P0 в DLQ"
+    assert not any(a.startswith("--junitxml=") and "basepre-full" in a for argv in calls for a in argv)
+    assert not any(argv[0] == "good-edit" for argv in calls)
+    dlq = [json.loads(ln) for ln in (night_dir() / "dlq.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert dlq[-1]["kind"] == "baseline_red"
+    assert dlq[-1]["nodes"] == ["tools/hw-run/tests/test_flaky.py::test_flaky"]
+    base_sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "origin/main"],
+                              capture_output=True, text=True, check=True).stdout.strip()
+    assert dlq[-1]["base"] == base_sha  # воспроизводимость: на каком коммите красно
+    assert Path(dlq[-1]["log"]).is_file()
+    rec = read_iterations()[-1]
+    assert rec["skip_code"] == "baseline_red" and rec["is_revert"] is False
+    assert rec["sig"] not in hw_night._cooldown_sigs("2026-01-16")
+
+
+def test_baseline_red_without_parseable_failures_gets_no_recovery(workroot, repo, monkeypatch):
+    """Код 1 без разобранных FAILED-строк — изолировать нечего, восстановление не
+    открывается (пустой разбор не превращается в зелёную базу): P0 в DLQ."""
+    write_night_config(worker_agent="glm-pi", worker_model="m", worker_effort="max")
+    night_setup(monkeypatch, repo)
+    fake_clock(monkeypatch)
+    calls = make_executor(
+        monkeypatch, repo,
+        worker={"good-edit": {"files": {"tools/hw-run/tests/test_nightfix.py": "def test_new():\n    assert True\n"}}})
+    inner = hw_night._run
+
+    def opaque_red(argv, cwd=None, timeout=None):
+        argv = [str(a) for a in argv]
+        if (argv[1:3] == ["-m", "pytest"] and "--collect-only" not in argv and cwd
+                and "-base" not in Path(cwd).name
+                and not (Path(cwd) / "tools/hw-run/tests/test_nightfix.py").exists()):
+            return 1, "1 failed in 0.01s\n", ""
+        return inner(argv, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(hw_night, "_run", opaque_red)
+    add_problem_events("trouble one")
+    out = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
+    assert out["stopped"] == f"{hw_night.BASE_RED_PREFIX}: P0 в DLQ" and out["dlq_added"] == 1
+    assert not any("--lf" in argv for argv in calls)
+    assert not any(a.startswith("--junitxml=") and "basepre-full" in a for argv in calls for a in argv)
 
 
 def test_night_does_not_retake_signature_after_pr(workroot, repo, monkeypatch):
@@ -3339,3 +3460,61 @@ def test_red_run_outsider_failure_scrubs_secrets_in_report_and_iterations(workro
     ):
         text = path.read_text(encoding="utf-8")
         assert "a::b" not in text and "alice" not in text and "fakeTail" not in text and "a[b" not in text, path
+
+
+@pytest.mark.parametrize("stage", ["first_empty", "isolated_empty", "isolated_skipped", "full_empty", "full_skipped"])
+def test_baseline_empty_or_skipped_never_counts_as_recovered(tmp_path, monkeypatch, stage):
+    node = "tools/hw-run/tests/test_flaky.py::test_flaky"
+    outcomes = {
+        "first": (1, f"FAILED {node} - assertion\n1 failed in 0.01s\n", ""),
+        "isolated": (0, f"PASSED {node}\n1 passed in 0.01s\n", ""),
+        "full": (0, f"PASSED {node}\n1 passed in 0.01s\n", ""),
+    }
+    phase, result = stage.split("_")
+    outcomes[phase] = ((5, "no tests ran in 0.01s", "") if result == "empty" else
+                       (0, "PASSED tools/hw-run/tests/test_other.py::test_other\n1 passed, 1 skipped in 0.01s", ""))
+    calls = []
+
+    def stub(argv, cwd, timeout):
+        name = "first" if not calls else ("isolated" if "--lf" in argv else "full")
+        calls.append(name)
+        return outcomes[name]
+
+    monkeypatch.setattr(hw_night, "_run", stub)
+    evidence = {}
+    reason = hw_night._verify_base_green(tmp_path, hw_night._now() + 20000, tmp_path, 1, [], [], evidence)
+    assert reason and not evidence.get("recovered")
+    assert calls[-1] == phase
+
+
+@pytest.mark.parametrize("confirmation", [124, hw_night.CAPACITY_RC, 1])
+def test_baseline_confirmation_keeps_evidence(workroot, repo, monkeypatch, confirmation):
+    night_setup(monkeypatch, repo)
+    fake_clock(monkeypatch)
+    make_executor(monkeypatch, repo, worker={})
+    inner = hw_night._run
+    first = "tools/hw-run/tests/test_one.py::test_a"
+    second = "tools/hw-run/tests/test_two.py::test_b"
+
+    def stub(argv, cwd=None, timeout=None):
+        if argv[1:3] != ["-m", "pytest"]:
+            return inner(argv, cwd=cwd, timeout=timeout)
+        if "--lf" in argv:
+            return 0, f"PASSED {first}\n1 passed in 0.01s\n", ""
+        if any("basepre-full" in str(arg) for arg in argv):
+            return confirmation, (f"FAILED {second}\n1 failed in 0.01s\n" if confirmation == 1 else ""), ""
+        return 1, f"FAILED {first}\n1 failed in 0.01s\n", ""
+
+    monkeypatch.setattr(hw_night, "_run", stub)
+    add_problem_events("trouble one")
+    out = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
+    expected = [first, second] if confirmation == 1 else [first]
+    assert out["baseline_red"] == expected
+    assert out["accepted"] == out["reverted"] == 0
+    assert out["dlq_added"] == 1
+    entry = json.loads((night_dir() / "dlq.jsonl").read_text().splitlines()[-1])
+    assert entry["nodes"] == expected
+    assert entry["base"] == read_iterations()[-1]["base_sha"]
+    assert entry["initial_log"].endswith("basepre.log")
+    if confirmation != 1:
+        assert out["run_status"] == "failed"

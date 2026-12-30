@@ -24,8 +24,10 @@ limit/auth/blocked — провайдер, отмена или блокер ис
 iterations.jsonl каталога состояния) → свежий worktree от origin/main, ветка night/<дата>-<n>;
 кандидат с пустым образцом пропускается со строкой в отчёте и записью в память;
 база проверяется на зелёность ДО исполнителя: красная база — не доказательство
-«красное стало зелёным», PR по такому кандидату не открывается, сигнатура уходит
-в остывание как пропуск → бриф с
+«красное стало зелёным», PR по такому кандидату не открывается; настоящий код 1 pytest
+с именами падений получает одну ограниченную попытку восстановления: изоляция упавших
+через --lf по кэшу задачи, зелёная изоляция требует свежего полного зелёного прогона
+базы до исполнителя; устойчиво красная база — P0 в DLQ с базовым коммитом → бриф с
 одной гипотезой (публикация запрещена: коммит, push, PR — только драйвер) → исполнитель
 (для учений — --worker-cmd) → драйвер сверяет, что исполнитель сам не публиковал ветку
 (ls-remote; локальные коммиты поверх базы считаются и складываются драйвером в один коммит) → проверка, не на
@@ -787,23 +789,85 @@ def _scrub_junit(path: Path) -> None:
             pass
 
 
+def _confirmed_cases(text: str, expected: set[str]) -> bool:
+    """A zero exit can mean skips. Require every originally red node to pass."""
+    passed = {line.removeprefix("PASSED ").strip() for line in text.splitlines()
+              if line.startswith("PASSED ")}
+    return bool(expected) and expected <= passed
+
+
+def _retry_log(output: str) -> str:
+    # Successful parameter IDs are needed only in memory for the comparison.
+    return "\n".join(line for line in output.splitlines() if not line.startswith("PASSED "))
+
+
+def _recover_baseline_red(worktree: Path, deadline: float, day_dir: Path, n: int,
+                          logs: list[str], failed: list[str], raw: set[str], cache_arg: str) -> tuple[str | None, dict]:
+    """Retry the failed cases once. Only a second full pass permits a worker."""
+    red_reason = f"{BASE_RED_PREFIX}: {', '.join(failed[:3])}"
+    timeout = _test_timeout(deadline)
+    if timeout is None:
+        return red_reason, {"recovery": "нет времени на изоляцию падений"}
+    argv_lf = [sys.executable, "-m", "pytest", "-q", "--tb=short", "-rfEp", "--lf", "--lfnf=none",
+               cache_arg, "tools/hw-run/tests", f"--junitxml={_junit_path(day_dir, n, 'basepre-lf')}"]
+    rc_lf, out_lf, err_lf = _run([str(a) for a in argv_lf], cwd=worktree, timeout=timeout)
+    _scrub_junit(_junit_path(day_dir, n, "basepre-lf"))
+    path_lf = _write_pytest_log(day_dir, n, "basepre-lf", [str(a) for a in argv_lf], rc_lf, _retry_log(out_lf + err_lf))
+    if path_lf and logs is not None:
+        logs.append(path_lf)
+    if rc_lf != 0 or not _confirmed_cases(out_lf, raw):
+        return red_reason, {"recovery": f"изоляция код {rc_lf}"}
+    timeout = _test_timeout(deadline)
+    if timeout is None:
+        return red_reason, {"recovery": "нет времени на свежий полный прогон"}
+    argv_full = [sys.executable, "-m", "pytest", "-q", "--tb=short", "-rfEp", cache_arg,
+                 "tools/hw-run/tests", f"--junitxml={_junit_path(day_dir, n, 'basepre-full')}"]
+    rc_full, out_full, err_full = _run([str(a) for a in argv_full], cwd=worktree, timeout=timeout)
+    _scrub_junit(_junit_path(day_dir, n, "basepre-full"))
+    path_full = _write_pytest_log(day_dir, n, "basepre-full", [str(a) for a in argv_full], rc_full,
+                                  _retry_log(out_full + err_full))
+    if path_full and logs is not None:
+        logs.append(path_full)
+    text_full = out_full + err_full
+    if rc_full == 0 and _confirmed_cases(out_full, raw):
+        return None, {"recovered": True, "nodes": list(failed)}
+    if rc_full == 0:
+        return red_reason, {"recovery": "full retry did not confirm every failed case"}
+    fresh = sorted(_failed_tests(text_full))
+    failed.extend(_scrub_node_id(node) for node in fresh)
+    why_full = ", ".join(_scrub_node_id(node) for node in fresh[:3]) if fresh else f"код pytest {rc_full}"
+    if rc_full == CAPACITY_RC:
+        return TEST_QUEUE, {"recovery": "очередь на свежем полном прогоне"}
+    if rc_full == 124:
+        return BASE_TIMEOUT, {"recovery": "таймаут свежего полного прогона"}
+    if rc_full == 127 or (not fresh and ("No module named pytest" in text_full
+                                         or "No module named 'pytest'" in text_full)):
+        return BASE_LAUNCH_ERR, {"recovery": "pytest не запустился на свежем полном прогоне"}
+    return f"{BASE_RED_PREFIX}: {why_full}", {"recovery": "свежий полный прогон снова красный"}
+
+
 def _verify_base_green(worktree: Path, deadline: float, day_dir: Path, n: int,
-                       logs: list[str], failed_nodes: list[str] | None = None) -> str | None:
-    """База обязана быть зелёной ДО работы исполнителя: красная база не доказывает
-    «красное стало зелёным» — плавающий тест базы покрасит любую гипотезу, и PR
-    по такому кандидату ночь не открывает. None — база зелёная (rc 0/5: без тестов
-    тоже не красная), иначе причина пропуска кандидата. Вывод — pytest-<n>-basepre.log."""
+                       logs: list[str], failed_nodes: list[str] | None = None,
+                       flake: dict | None = None) -> str | None:
+    """Keep pytest lastfailed local to this invocation, including parameter data."""
+    with tempfile.TemporaryDirectory(prefix="night-base-") as cache:
+        return _check_baseline(worktree, deadline, day_dir, n, logs, failed_nodes, flake,
+                               f"--override-ini=cache_dir={cache}")
+
+
+def _check_baseline(worktree, deadline, day_dir, n, logs, failed_nodes, flake, cache_arg):
     timeout = _test_timeout(deadline)
     if timeout is None:
         return "не успел до дедлайна: тесты базы до исполнителя"
-    argv = [sys.executable, "-m", "pytest", "-q", "--tb=short", "-rfE", "tools/hw-run/tests",
-            f"--junitxml={_junit_path(day_dir, n, 'basepre')}"]
+    argv = [sys.executable, "-m", "pytest", "-q", "--tb=short", "-rfE", cache_arg,
+            "tools/hw-run/tests", f"--junitxml={_junit_path(day_dir, n, 'basepre')}"]
     rc, out, err = _run([str(a) for a in argv], cwd=worktree, timeout=timeout)
     _scrub_junit(_junit_path(day_dir, n, "basepre"))
-    if rc in (0, 5):
+    if rc == 0:
         return None
     text = out + err
-    failed = [_scrub_node_id(node) for node in sorted(_failed_tests(text))]
+    raw = _failed_tests(text)
+    failed = [_scrub_node_id(node) for node in sorted(raw)]
     why = ", ".join(failed[:3]) if failed else f"код pytest {rc}"
     path = _write_pytest_log(day_dir, n, "basepre", [str(a) for a in argv], rc, text)
     if path and logs is not None:
@@ -814,6 +878,13 @@ def _verify_base_green(worktree: Path, deadline: float, day_dir: Path, n: int,
         return BASE_TIMEOUT
     if rc == 127 or (not failed and ("No module named pytest" in text or "No module named 'pytest'" in text)):
         return BASE_LAUNCH_ERR
+    if rc == 1 and failed and _reported_failures(text) == len(raw):
+        reason, evidence = _recover_baseline_red(worktree, deadline, day_dir, n, logs, failed, raw, cache_arg)
+        if failed_nodes is not None:
+            failed_nodes.extend(failed)
+        if evidence.get("recovered") and flake is not None:
+            flake.update(evidence)
+        return reason
     if failed_nodes is not None:
         failed_nodes.extend(failed)
     return f"{BASE_RED_PREFIX}: {why}"
@@ -1505,8 +1576,19 @@ def _night_body(
             )
             pytest_logs: list[str] = []
             base_failed_nodes: list[str] = []
+            base_flake: dict = {}
             # база до исполнителя обязана быть зелёной: красная база — не доказательство
-            reason = _verify_base_green(worktree, deadline, day_dir, n, pytest_logs, base_failed_nodes)
+            reason = _verify_base_green(worktree, deadline, day_dir, n, pytest_logs,
+                                        base_failed_nodes, flake=base_flake)
+            if base_flake.get("recovered"):
+                # плавающая база: честно в отчёт и в память итерации, DLQ и откатов нет
+                nodes = sorted(set(base_flake.get("nodes") or []))
+                baseline_red_nodes.update(nodes)
+                lines.append(
+                    "  → плавающая база: первый прогон красный (" + ", ".join(nodes[:3])
+                    + "), изоляция --lf зелёная, свежий полный зелёный — восстановлено, "
+                    "кандидат продолжен; в DLQ не записано"
+                )
             worker_commits = None
             worker_timed_out = False
             remote_ok = True
@@ -1569,6 +1651,8 @@ def _night_body(
             }
             if worker_commits is not None:
                 iteration["worker_commits"] = worker_commits
+            if base_flake.get("recovered"):
+                iteration["baseline_flake_recovered"] = True
             if not remote_ok:
                 iteration["remote_check"] = "не удалось"
             checked: dict[str, str] = {}   # рассмотренные манифесты: имя → рассчитанный текст
@@ -1657,59 +1741,65 @@ def _night_body(
                 pytest_log = pytest_logs[-1] if pytest_logs else None  # вывод ветки важнее вывода базы
                 if pytest_log:
                     iteration["log"] = pytest_log
-                if reason in TEST_TIMEOUTS or reason == BASE_LAUNCH_ERR:
-                    skipped_count += 1
-                    skip_code = "pytest_launch_failed" if reason == BASE_LAUNCH_ERR else TEST_TIMEOUTS[reason]
-                    iteration |= {"accepted": False, "skipped": reason, "reason": reason,
-                                  "skip_code": skip_code, "is_revert": False}
-                    _append_iteration(iteration)
-                    # Other hypotheses need the same expensive prerequisite.
-                    stopped = reason
-                    _write_status("running")
-                    break
-                reverted += 1
-                consecutive += 1
-                if reason.startswith(BASE_RED_PREFIX):
-                    # красная база — дефект origin/main (P0 в DLQ), а не вина кандидата
-                    skipped_count += 1
+                if reason.startswith(BASE_RED_PREFIX) or (base_failed_nodes and not base_flake):
                     nodes = [_scrub_node_id(node) for node in (sorted(set(base_failed_nodes)) if base_failed_nodes else [reason])]
                     baseline_red_nodes.update(nodes)
-                    iteration |= {"accepted": False, "skipped": reason, "reason": reason,
-                                  "skip_code": "baseline_red", "baseline_red": nodes, "is_revert": False}
+                    iteration["baseline_red"] = nodes
                     if not dry_run:
                         base_hash = hashlib.sha256(",".join(nodes).encode("utf-8")).hexdigest()[:12]
                         _append_dlq({
                             "kind": "baseline_red",
                             "sig": f"base:{base_hash}",
                             "nodes": nodes,
+                            "base": base,  # коммит базы: на нём воспроизводится
                             "date": date,
+                            "initial_log": pytest_logs[0] if pytest_logs else None,
                             "log": pytest_log,
                         })
                         dlq_added += 1
+                if reason in TEST_TIMEOUTS or reason == BASE_LAUNCH_ERR:
+                    skipped_count += 1
+                    skip_code = "pytest_launch_failed" if reason == BASE_LAUNCH_ERR else TEST_TIMEOUTS[reason]
+                    iteration |= {"accepted": False, "skipped": reason, "reason": reason,
+                                  "skip_code": skip_code, "is_revert": False}
+                    if iteration.get("baseline_red"):
+                        lines.append("  → P0: " + ", ".join(iteration["baseline_red"][:3]))
+                    _append_iteration(iteration)
+                    # Other hypotheses need the same expensive prerequisite.
+                    stopped = reason
+                    _write_status("running")
+                    break
+                if reason.startswith(BASE_RED_PREFIX):
+                    # красная база — дефект origin/main (P0 в DLQ), а не вина кандидата:
+                    # без откатов и страйков исполнителя
+                    skipped_count += 1
+                    iteration |= {"accepted": False, "skipped": reason, "reason": reason,
+                                  "skip_code": "baseline_red", "is_revert": False}
                     log_note = f" (вывод: {pytest_log})" if pytest_log else ""
                     lines.append(f"  → P0 база красная (кандидат не отправлен в остывание): {reason}{log_note}")
                     _append_iteration(iteration)
                     stopped = f"{BASE_RED_PREFIX}: P0 в DLQ"
                     _write_status("running")
                     break
-                else:
-                    is_real_revert = not dry_run and not worker_timed_out
-                    iteration |= {"accepted": False, "reason": reason, "is_revert": is_real_revert}
-                    if is_real_revert:
-                        prior_reverts = _recent_revert_count(candidate["sig"], date)
-                        if prior_reverts + 1 >= DLQ_MAX_REVERTS:
-                            until = (datetime.strptime(date, "%Y-%m-%d").date()
-                                     + timedelta(days=DLQ_COOLDOWN_DAYS)).isoformat()
-                            _append_dlq({
-                                "kind": "candidate_dlq",
-                                "sig": candidate["sig"],
-                                "reason": hw_events.scrub_secrets(reason),
-                                "date": date,
-                                "cooldown_until": until,
-                                "reverts": prior_reverts + 1,
-                            })
-                            dlq_added += 1
-                            iteration["dlq"] = True
+                reverted += 1
+                consecutive += 1
+                is_real_revert = not dry_run and not worker_timed_out
+                iteration |= {"accepted": False, "reason": reason, "is_revert": is_real_revert}
+                if is_real_revert:
+                    prior_reverts = _recent_revert_count(candidate["sig"], date)
+                    if prior_reverts + 1 >= DLQ_MAX_REVERTS:
+                        until = (datetime.strptime(date, "%Y-%m-%d").date()
+                                 + timedelta(days=DLQ_COOLDOWN_DAYS)).isoformat()
+                        _append_dlq({
+                            "kind": "candidate_dlq",
+                            "sig": candidate["sig"],
+                            "reason": hw_events.scrub_secrets(reason),
+                            "date": date,
+                            "cooldown_until": until,
+                            "reverts": prior_reverts + 1,
+                        })
+                        dlq_added += 1
+                        iteration["dlq"] = True
                 marker = "ВНИМАНИЕ: " if reason == WORKER_PUBLISH_REASON else ""
                 log_note = f" (вывод: {pytest_log})" if pytest_log else ""
                 lines.append(f"  → {marker}откат: {reason}{log_note}")

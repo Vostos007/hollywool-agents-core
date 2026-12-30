@@ -108,13 +108,13 @@ def _agents_as_nightly_repo(monkeypatch):
 
 def gh_run(repo, run_id, created, status="completed", conclusion="success",
            attempt=1):
-    return {"id": run_id, "created_at": created, "status": status,
+    return {"id": run_id, "head_sha": SHA, "head_branch": "main", "created_at": created, "status": status,
             "conclusion": conclusion, "run_attempt": attempt,
             "html_url": f"https://github.com/{repo}/actions/runs/{run_id}"}
 
 
 def gh_job(name, conclusion, attempt=1):
-    return {"name": name, "conclusion": conclusion, "status": "completed",
+    return {"name": name, "head_sha": SHA, "conclusion": conclusion, "status": "completed",
             "run_attempt": attempt}
 
 
@@ -165,6 +165,8 @@ def make_runner(monkeypatch, *, runs=None, jobs=None, systemctl=SYSTEMCTL_GREEN,
             if gh_rc != 0:
                 return gh_rc, "", "gh: отказ"
             url = argv[2]
+            if url.endswith("/git/ref/heads/main"):
+                return 0, json.dumps({"object": {"type": "commit", "sha": SHA}}), ""
             if url == "graphql":
                 return 0, split_page({}), ""
             page = int(url.split("&page=")[1]) if "&page=" in url else 1
@@ -1132,6 +1134,8 @@ def test_slow_pages_leave_60s_before_delivery_and_deliver(
             return 0, SYSTEMCTL_GREEN, ""
         if argv[:2] == ("gh", "api"):
             url = argv[2]
+            if url.endswith("/git/ref/heads/main"):
+                return 0, json.dumps({"object": {"type": "commit", "sha": SHA}}), ""
             page = int(url.split("&page=")[1]) if "&page=" in url else 1
             if "workflows/nightly.yml/runs?" in url:
                 repo = url.removeprefix("repos/").split("/actions/")[0]
@@ -1621,7 +1625,7 @@ def test_whole_line_with_the_live_settings(monkeypatch, _tmp_home, green):
     nightly = nv._run
     monkeypatch.setattr(nv, "_run", lambda argv, timeout=None: (
         copy if argv[0] == "gh" and argv[2].startswith((f"repos/{AGENTS}/", f"repos/{CORE}/"))
-        and "workflows/nightly.yml/" not in argv[2] and "/actions/runs/101/" not in argv[2]
+        and "/git/ref/heads/main" not in argv[2] and "workflows/nightly.yml/" not in argv[2] and "/actions/runs/101/" not in argv[2]
         else nightly)(argv, timeout))
     monkeypatch.setattr(nv, "PUBLIC_COPIES", LIVE_COPIES)
     monkeypatch.setattr(nv, "REQUIRED_JOBS", LIVE_JOBS)
@@ -2451,6 +2455,36 @@ def test_batch_status_json_file_guards(monkeypatch, _tmp_home, batch_env):
     write_status(_tmp_home, raw="{}" + " " * (nv.NIGHT_REPORT_MAX_BYTES + 1))
     assert component(nv.verdict(NOW), "hw-run-night")["status"] \
         == nv.STATUS_UNKNOWN
+
+
+@pytest.mark.parametrize("change", ["moved", "unknown", "bad_sha", "branch", "wrong_job", "duplicate", "attempt"])
+def test_nightly_needs_current_main_and_unambiguous_jobs(monkeypatch, change):
+    runs, jobs = green_runs(), green_jobs()
+    if change == "moved":
+        runs[AGENTS][0]["head_sha"] = "b" * 40
+        for job in jobs[101]:
+            job["head_sha"] = "b" * 40
+    elif change == "bad_sha":
+        runs[AGENTS][0].pop("head_sha")
+    elif change == "branch":
+        runs[AGENTS][0]["head_branch"] = "feature"
+    elif change == "wrong_job":
+        jobs[101][1]["head_sha"] = "c" * 40
+    elif change == "duplicate":
+        jobs[101].insert(0, gh_job("full-suite (1/2)", "failure"))
+    elif change == "attempt":
+        jobs[101][1]["run_attempt"] += 1
+    make_runner(monkeypatch, runs=runs, jobs=jobs)
+    if change == "unknown":
+        original = nv._run
+        monkeypatch.setattr(nv, "_run", lambda argv, timeout=None:
+                            (1, "", "offline") if argv[2].endswith("/git/ref/heads/main")
+                            else original(argv, timeout))
+    start, end, _ = nv.night_window(NOW)
+    result = nv._github_component(AGENTS, LIVE_JOBS[AGENTS], start, end, nv.BudgetRunner())
+    assert result["status"] == nv.STATUS_UNKNOWN
+    if change == "moved":
+        assert "bbbbbbbb" in result["detail"] and "aaaaaaaa" in result["detail"]
 
 
 @pytest.mark.parametrize("other_red", [True, False])

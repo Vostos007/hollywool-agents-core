@@ -113,7 +113,7 @@ json.dump, ответы GitHub считаются внутренне согла�
 
 Бюджет времени: один абсолютный срок программы 240 с (TimeoutStartSec
 юнита — 5 мин); одна функция call_timeout() = min(30, deadline - 60 - now)
-— её получает КАЖДЫЙ вызов сбора, включая каждую страницу gh, systemctl и
+— верхний предел сбора (20 с для runs, jobs и сверки main), включая systemctl и
 чтение night.json (отдельным потоком с join(timeout));
 если она <= 0 — вызов не делается, источник unknown «нет времени»: на
 доставку остаётся не меньше 60 с, строка всё равно собирается и
@@ -290,8 +290,8 @@ def _run(argv, timeout=RUN_TIMEOUT_S) -> tuple[int, str, str]:
 
 class BudgetRunner:
     """Все внешние вызовы программы через один бюджет (240 с). Одна функция
-    call_timeout() = min(30, deadline - 60 - now) — таймаут КАЖДОГО вызова
-    сбора, включая каждую страницу gh и systemctl; <= 0 — вызов не делается
+    call_timeout() = min(30, deadline - 60 - now) — верхний предел вызова
+    сбора (20 с для runs, jobs и сверки main); <= 0 — вызов не делается
     (rc 124, «нет времени»), источник — unknown «нет времени»: на доставку
     остаётся не меньше 60 с. deadline — абсолютный срок программы
     (time.monotonic): доставка получает исходный deadline и пересчитывает
@@ -315,6 +315,12 @@ class BudgetRunner:
         timeout = self.call_timeout()
         if timeout <= 0:
             return 124, "", WORD_NO_TIME
+        # Three requests per nightly (runs, jobs, current ref). Keep the
+        # original 60 s per repository on slow single-page responses.
+        if len(argv) >= 3 and argv[0] == "gh" and (
+                "workflows/nightly.yml/runs?" in argv[2] or "/jobs?" in argv[2]
+                or argv[2].endswith("/git/ref/heads/main")):
+            timeout = min(timeout, 20.0)
         return _run(argv, timeout)
 
 
@@ -511,11 +517,34 @@ def _github_component(repo: str, required_jobs: tuple[str, ...],
                   else str(conclusion))
         if reason not in reasons:
             reasons.append(reason)
-    if not reasons:
-        if any(dispatch.recovered_after_failure(job) for job in jobs):
-            return _component(name, STATUS_OK, "recovered", url)
-        return _component(name, STATUS_OK, url=url)
-    return _component(name, STATUS_RED, "; ".join(reasons), url)
+    if reasons:
+        return _component(name, STATUS_RED, "; ".join(reasons), url)
+
+    # A successful run only proves its own revision. Check the branch last,
+    # after fetching all pages of the selected attempt.
+    tested = best.get("head_sha")
+    if (best.get("head_branch") != "main" or not isinstance(tested, str)
+            or not re.fullmatch(r"[0-9a-f]{40}", tested)):
+        return _component(name, STATUS_UNKNOWN, "нет проверенной версии main", url)
+    for job_name in required_jobs:
+        matches = [job for job in jobs if job.get("name") == job_name]
+        if (len(matches) != 1 or matches[0].get("head_sha") != tested
+                or type(matches[0].get("run_attempt")) is not int
+                or matches[0]["run_attempt"] != attempt
+                or matches[0].get("status") != "completed"):
+            return _component(name, STATUS_UNKNOWN, f"не подтверждено задание {job_name}", url)
+    ref, error = _gh_object(f"repos/{repo}/git/ref/heads/main", runner)
+    obj = ref.get("object") if isinstance(ref, dict) else None
+    current = obj.get("sha") if isinstance(obj, dict) else None
+    if (error or not isinstance(current, str) or not re.fullmatch(r"[0-9a-f]{40}", current)
+            or obj.get("type") != "commit"):
+        return _component(name, STATUS_UNKNOWN, "не удалось сверить текущую main", url)
+    if current != tested:
+        return _component(name, STATUS_UNKNOWN,
+                          f"проверен {tested[:8]}, текущий {current[:8]} не проверен", url)
+    if any(dispatch.recovered_after_failure(job) for job in jobs):
+        return _component(name, STATUS_OK, "recovered", url)
+    return _component(name, STATUS_OK, url=url)
 
 
 def _gh_object(url: str, runner: BudgetRunner):

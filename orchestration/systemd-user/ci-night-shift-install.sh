@@ -18,6 +18,8 @@ echo
 echo "Перед включением проверьте пути в ci-night-shift.service:"
 echo "  - %h/Dev/shopware-night — своя копия Shopware для ночи; создать один раз:"
 echo "    из чекаута Shopware: git worktree add --detach <эта копия> origin/main"
+echo "    The missing Babel wheel requires /usr/local/bin/uv. Install this unit after the matching main commit."
+echo "    Rollback: restore the old unit and reload the user manager before reverting the code."
 echo "    и окружение рецепта в ней (.venv переживает ночной git clean):"
 echo "    cd ~/Dev/shopware-night"
 echo "    ~/.pyenv/versions/3.13.12/bin/python3 -m venv ~/Dev/shopware-night/.venv"

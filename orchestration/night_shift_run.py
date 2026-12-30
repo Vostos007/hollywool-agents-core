@@ -281,6 +281,8 @@ def main(argv=None) -> int:
                              "поле timestamp, не старше 24 ч)")
     parser.add_argument("--apply", action="store_true",
                         help="не реализован: режим записи отдельное решение")
+    parser.add_argument("--fail-on-red", action="store_true",
+                        help="Return 1 after saving a failed full-suite receipt")
     args = parser.parse_args(argv)
 
     if args.apply:
@@ -348,6 +350,11 @@ def main(argv=None) -> int:
         return 2
     print(f"ночная смена (наблюдение): {name}@{sha[:12]}, ref {args.ref}, "
           f"итог: {args.out}")
+    if args.fail_on_red:
+        full = [row for row in result["steps"] if row["step"] == STEP_FULL]
+        if len(full) != 1 or full[0]["result"] is not True:
+            print("Nightly full suite failed, see the saved receipt", file=sys.stderr)
+            return 1
     return 0
 
 
