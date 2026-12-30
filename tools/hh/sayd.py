@@ -157,10 +157,11 @@ def _mask_case_contact(match: re.Match) -> str:
 
 _OWNER_MENTION_TAIL = r"(?:\|[^>\r\n]+)?>"
 CASE_LIMIT = 1500
-SITE_DIGEST_ACK = "Записал, передал в работу."
-# Said instead of SITE_DIGEST_ACK when no issue exists yet: only what is true.
-SITE_PENDING_ACK = "Записал. Задачу завести пока не удалось, повторю сам и напишу сюда."
-SITE_QUEUED_ACK = "Записал и передал координатору."
+# A registered issue proves neither assignment nor work in progress.
+SITE_DIGEST_ACK = "Задача зарегистрирована."
+# A failed call can leave the outcome of issue creation unknown.
+SITE_PENDING_ACK = "Обращение записал. Пока не удалось подтвердить регистрацию задачи."
+SITE_QUEUED_ACK = "Добавил обращение в очередь."
 # An issue comment starting with this is the answer for staff (tools/hh/cases.py).
 REPLY_PREFIX = "hh-reply:"
 # Site rows older than this are backlog: a person takes them, no worker turn.

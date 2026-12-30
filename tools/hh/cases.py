@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
@@ -43,7 +44,7 @@ ANSWERED_BUDGET_S = 20.0
 RAISE_LINES = 40  # the coordinator inbox cuts a record at 60 lines
 # A row younger than this may still be inside the hh-say request that wrote it.
 IN_FLIGHT_S = 180.0
-ACK_LATE_TEXT = "Задачу завёл, передал в работу."
+ACK_LATE_TEXT = sayd.SITE_DIGEST_ACK
 LATER_TEXT = "Это ответ на одну жалобу из этого треда, не на остальные сообщения."
 SEND_WHY = "ответ не уходит в Slack"
 UNREAD_WHY = "GitHub не отвечает"
@@ -124,9 +125,15 @@ class CaseLoop:
         # Their own budget: slow open cases must not keep an answered one from its second answer.
         self._pass(self._store.answered_case_keys(watch_s=AFTER_ANSWER_S, tried_before=now - AFTER_ANSWER_EVERY_S),
                    ANSWERED_BUDGET_S, waiting, now)
+        self._store.close_settled_watch_rows()
+        for channel, thread, trigger in self._store.stale_site_followups(before=now - TAKEN_S):
+            case = self._store.case(channel, thread)
+            link = sayd.message_link(channel, trigger)
+            if case and case["state"] == "closed" and link:
+                waiting.setdefault(case["repo"], []).append(
+                    (case, f"после ответа осталось уточнение без отметки о результате {link}"))
         for repo, rows in waiting.items():
             self._raise(repo, rows, now)
-        self._store.close_settled_watch_rows()
 
     def _pass(self, keys: list[tuple[str, str]], budget: float, waiting: dict, now: float) -> None:
         self._deadline = time.monotonic() + budget
@@ -135,9 +142,18 @@ class CaseLoop:
                 break
             try:
                 with sayd.ticket_thread_lock(*key):
-                    if lead_owns(self._store, self._routes, *key):
-                        continue
                     case = self._store.case(*key)
+                    if lead_owns(self._store, self._routes, *key):
+                        # A newer lead turn owns all posts. Only settle older explicit receipts.
+                        if (case and case["state"] == "closed" and case["issue"]
+                                and self._store.has_site_followup(*key)):
+                            self._set(case, tried_at=now)
+                            info = self._read_issue(case)
+                            if info and info["state"] == "CLOSED":
+                                reopened = self._last_reopening(case)
+                                if reopened is not None and reopened < case["answered_at"]:
+                                    self._cover_followups(case, info.get("comments"))
+                        continue
                     if case and case["state"] == "closed":
                         self._look_again(case, now)
                     reason = self._advance(case, now) if case and case["state"] == "open" else None
@@ -166,7 +182,7 @@ class CaseLoop:
                 log_exc(logger, "case site row", exc)
 
     # -- one case -------------------------------------------------------------
-    def _view(self, case: dict) -> dict | None:
+    def _read_issue(self, case: dict) -> dict | None:
         result = self._gh.run(["issue", "view", str(case["issue"]), "-R", case["repo"], "--json",
                                "state,assignees,updatedAt,comments"])
         try:
@@ -174,6 +190,12 @@ class CaseLoop:
         except ValueError:
             return None
         if not isinstance(data, dict) or data.get("state") not in ("OPEN", "CLOSED"):
+            return None
+        return data
+
+    def _view(self, case: dict) -> dict | None:
+        data = self._read_issue(case)
+        if data is None:
             return None
         reply = newest_reply(data.get("comments"), self._authors)
         if _is_owed(reply, case):  # from the first sight: whatever fails next, taking it back does not hide it
@@ -218,6 +240,25 @@ class CaseLoop:
             self._record("case-reopened", case)
         else:  # only now: past the watched time this ends the watch
             self._set(case, seen_at=now)
+
+            self._cover_followups(case, info.get("comments"))
+
+    def _cover_followups(self, case: dict, comments: object) -> None:
+        """A coordinator can acknowledge one already answered clarification without posting again."""
+        if not isinstance(comments, list):
+            return
+        for comment in comments:
+            if not isinstance(comment, Mapping) or not isinstance(comment.get("author"), Mapping):
+                continue
+            match = re.fullmatch(r"hh-covered: ([0-9]{10}\.[0-9]{6})", str(comment.get("body")).strip())
+            if (not match or comment["author"].get("login") not in self._authors
+                    or comment.get("includesCreatedEdit") is not False or comment.get("isMinimized") is not False):
+                continue
+            if self._store.issue_of_another_thread(case["repo"], case["issue"], case["channel"], case["thread_ts"]):
+                return
+            if self._store.cover_site_followup(case["channel"], case["thread_ts"], match[1],
+                                               at=_epoch(comment.get("createdAt"))):
+                self._record("case-followup-covered", case, trigger_ts=match[1], comment=comment.get("id"))
 
     def _advance(self, case: dict, now: float) -> str | None:
         """Move one case; returns the reason when a person has to take it."""

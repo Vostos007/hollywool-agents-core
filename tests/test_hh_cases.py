@@ -173,6 +173,13 @@ def world(tmp_path):
     return World(tmp_path)
 
 
+def test_site_ack_names_only_the_confirmed_step():
+    assert sayd.site_handoff_ack("created") == "Задача зарегистрирована."
+    assert cases.ACK_LATE_TEXT == "Задача зарегистрирована."
+    assert sayd.site_handoff_ack("pending") == "Обращение записал. Пока не удалось подтвердить регистрацию задачи."
+    assert sayd.site_handoff_ack("off") == "Добавил обращение в очередь."
+
+
 def test_complaint_becomes_an_issue_a_worker_item_and_gets_its_answer(world):
     assert world.complain() == {"ok": True}
     assert world.slack.texts == [sayd.SITE_DIGEST_ACK]
@@ -2018,3 +2025,112 @@ def test_people_and_failures_in_any_order(tmp_path, part):
         except AssertionError as exc:
             raise AssertionError(f"seed {seed}: {exc}") from exc
         shutil.rmtree(folder)
+
+
+def test_closed_case_followup_is_raised_until_explicitly_accounted_for(world):
+    world.complain()
+    world.close("hh-reply: Готово.")
+    world.tick()
+    world.complain(LATER, turn="T2")
+    world.store.watch_mark_sent([(SITE, LATER)], kind="summary", now=time.time())
+    world.tick()
+    assert not world.raised()
+    world.tick(cases.AFTER_ANSWER_S + cases.TAKEN_S)
+    assert len(world.raised()) == 1
+    assert sayd.message_link(SITE, LATER) in world.raised()[0]["body"]
+    world.tick()
+    assert len(world.raised()) == 1
+    world.tick(cases.RAISE_EVERY_S)
+    assert len(world.raised()) == 2
+    assert [r["ts"] for r in world.rows()] == [LATER]
+    assert len(world.slack.posts) == 3
+
+
+def test_closed_case_without_a_followup_does_not_raise(world):
+    world.complain()
+    world.close("hh-reply: -")
+    world.tick()
+    world.tick(cases.TAKEN_S + 1)
+    assert not world.raised()
+
+
+@pytest.mark.parametrize("kind", ["valid", "edited", "hidden", "stranger", "wrong", "old", "open", "ambiguous"])
+def test_followup_receipt_is_exact_and_requires_an_answered_case(world, kind):
+    world.complain()
+    world.complain(LATER, turn="T2")
+    other = "1797000300.000003"
+    world.complain(other, turn="T3")
+    world.store.watch_mark_sent([(SITE, LATER), (SITE, other)], kind="summary", now=time.time())
+    world.close("hh-reply: -")
+    world.tick()
+    before = len(world.slack.posts)
+    stamp = ROOT if kind == "wrong" else LATER
+    world.gh.say(world.issue, f"hh-covered: {stamp}", at=-60 if kind == "old" else 30,
+                 login="nobody" if kind == "stranger" else "Vostos007")
+    comment = world.issue["comments"][-1]
+    comment["isMinimized"] = False
+    if kind == "edited":
+        comment["includesCreatedEdit"] = True
+    if kind == "hidden":
+        comment["isMinimized"] = True
+    if kind == "open":
+        world.gh.reopen(world.issue, at=10)
+    if kind == "ambiguous":
+        world.store.claim_site_owner_handoff((SITE, other, LATER))
+    for _ in range(2):
+        world.loop._look_again(world.store.case(SITE, ROOT), world.clock)
+    assert {row["ts"] for row in world.rows()} == ({other} if kind == "valid" else {LATER, other})
+    assert len(world.slack.posts) == before
+
+
+@pytest.mark.parametrize("failure", ["ack", "digest", "lead"])
+def test_followup_receipt_after_delivery_failure_and_watch_expiry(world, failure):
+    world.complain()
+    world.close("hh-reply: -")
+    world.tick()
+    before = len(world.slack.posts)
+
+    def add(ts):
+        world.store.watch_enqueue_item({"channel": SITE, "ts": ts, "who": "U1", "summary": "s",
+                                        "permalink": "p", "route": "owner", "urgency": "later"},
+                                       now=time.time(), claim=(SITE, ROOT, ts))
+
+    if failure == "lead":
+        add(ROOT + "-lead")
+    add(LATER)
+    if failure != "ack":
+        world.store.record_site_owner_handoff((SITE, ROOT, LATER))
+    if failure != "digest":
+        world.store.watch_mark_sent([(SITE, LATER)], kind="summary", now=time.time())
+    world.tick(cases.AFTER_ANSWER_S + cases.TAKEN_S)
+    assert sayd.message_link(SITE, LATER) in world.raised()[0]["body"]
+    world.gh.say(world.issue, f"hh-covered: {LATER}", at=60)
+    world.issue["comments"][-1]["isMinimized"] = False
+    world.issue["updatedAt"] = _iso(60)
+    world.tick(cases.AFTER_ANSWER_EVERY_S + 1)
+    assert {row["ts"] for row in world.rows()} == ({ROOT + "-lead"} if failure == "lead" else set())
+    world.gh.calls.clear()
+    world.tick(cases.RAISE_EVERY_S)
+    assert not world.gh.calls
+    assert len(world.raised()) == 1 and len(world.slack.posts) == before
+
+
+def test_lead_ownership_allows_only_verified_followup_receipts(world, monkeypatch):
+    world.complain()
+    world.complain(LATER, turn="T2")
+    world.close("hh-reply: -")
+    world.tick()
+    before = len(world.slack.posts)
+    monkeypatch.setattr(cases, "lead_owns", lambda *_: True)
+    world.tick(cases.AFTER_ANSWER_S + cases.TAKEN_S)
+    assert len(world.raised()) == 1
+    world.gh.say(world.issue, "hh-reply: Do not send while the lead owns this thread.", at=30)
+    world.gh.say(world.issue, f"hh-covered: {LATER}", at=60)
+    world.issue["comments"][-1]["isMinimized"] = False
+    world.issue["updatedAt"] = _iso(60)
+    world.tick(cases.AFTER_ANSWER_EVERY_S + 1)
+    assert not world.rows()
+    world.tick(cases.RAISE_EVERY_S)
+    case = world.store.case(SITE, ROOT)
+    assert case["state"] == "closed" and not case["sending"]
+    assert len(world.raised()) == 1 and len(world.slack.posts) == before

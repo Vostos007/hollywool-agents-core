@@ -1452,12 +1452,32 @@ class Store:
                 " ORDER BY COALESCE(tried_at, 0), created_at, thread_ts"
             ).fetchall()
 
+    # ACK and digest delivery are independent of whether staff received a verified answer.
+    # Share eligibility across polling, reminders and explicit follow-up receipts.
+    _SITE_FOLLOWUP = """
+        q.state = 'open' AND q.route = 'owner'
+        AND q.ts GLOB '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].[0-9][0-9][0-9][0-9][0-9][0-9]'
+        AND NOT EXISTS (SELECT 1 FROM watch_route r WHERE r.channel = q.channel
+                        AND r.ts = q.ts AND r.status = 'waiting_owner')
+    """
+
+    def has_site_followup(self, channel: str, thread: str) -> bool:
+        with self._lock:
+            return self._db.execute(
+                "SELECT 1 FROM site_complaint_handoffs h JOIN watch_queue q"
+                " ON q.channel = h.channel AND q.ts = h.trigger_ts"
+                f" WHERE h.channel = ? AND h.thread_ts = ? AND {self._SITE_FOLLOWUP} LIMIT 1",
+                (channel, thread)).fetchone() is not None
+
     def answered_case_keys(self, *, watch_s: float, tried_before: float) -> list[tuple[str, str]]:
         """Cases to look at once more: a person may have reopened the issue. A case leaves only after
         an issue was read past its last watched moment, so no reopening before it is missed."""
         with self._lock:
             return self._db.execute(
-                "SELECT channel, thread_ts FROM cases WHERE state = 'closed' AND COALESCE(seen_at, 0) <= closed_at + ?"
+                "SELECT channel, thread_ts FROM cases WHERE state = 'closed' AND (COALESCE(seen_at, 0) <= closed_at + ?"
+                " OR EXISTS (SELECT 1 FROM site_complaint_handoffs h JOIN watch_queue q"
+                " ON q.channel = h.channel AND q.ts = h.trigger_ts WHERE h.channel = cases.channel"
+                f" AND h.thread_ts = cases.thread_ts AND {self._SITE_FOLLOWUP}))"
                 " AND COALESCE(tried_at, 0) <= ? ORDER BY COALESCE(tried_at, 0), thread_ts",
                 (watch_s, tried_before)).fetchall()
 
@@ -1504,6 +1524,34 @@ class Store:
                      WHERE h.channel = watch_queue.channel AND h.trigger_ts = watch_queue.ts
                        AND (c.trigger_ts IS NULL OR c.trigger_ts = watch_queue.ts)))""",
                 (untaken_before, untaken_before))
+
+    def cover_site_followup(self, channel: str, thread: str, trigger: str, *, at: float) -> bool:
+        """Settle only the explicitly confirmed staff message in this answered thread."""
+        with self._lock, self._db:
+            return self._db.execute(
+                f"""UPDATE watch_queue AS q SET state = 'closed'
+                    WHERE q.channel = ? AND q.ts = ? AND q.created_at < ? AND {self._SITE_FOLLOWUP}
+                      AND NOT EXISTS (SELECT 1 FROM site_complaint_handoffs h WHERE h.channel = q.channel
+                                      AND h.trigger_ts = q.ts AND h.thread_ts != ?)
+                      AND EXISTS (SELECT 1 FROM site_complaint_handoffs h JOIN cases c
+                                  ON c.channel = h.channel AND c.thread_ts = h.thread_ts
+                                  WHERE h.channel = q.channel AND h.trigger_ts = q.ts
+                                  AND h.thread_ts = ? AND c.state = 'closed'
+                                  AND c.answered_at < ? AND c.sending IS NULL)""",
+                (channel, trigger, at, thread, thread, at)).rowcount == 1
+
+    def stale_site_followups(self, *, before: float) -> list[tuple[str, str, str]]:
+        """Oldest unresolved staff message per answered thread, even after GitHub polling ends."""
+        with self._lock:
+            return self._db.execute(
+                f"""SELECT c.channel, c.thread_ts, MIN(q.ts)
+                   FROM cases c JOIN site_complaint_handoffs h
+                     ON h.channel = c.channel AND h.thread_ts = c.thread_ts
+                   JOIN watch_queue q ON q.channel = h.channel AND q.ts = h.trigger_ts
+                   WHERE c.state = 'closed' AND c.issue IS NOT NULL AND c.closed_at <= ?
+                     AND q.created_at <= ? AND {self._SITE_FOLLOWUP}
+                   GROUP BY c.channel, c.thread_ts ORDER BY MIN(q.created_at), c.channel, c.thread_ts""",
+                (before, before)).fetchall()
 
     def close_settled_watch_rows(self) -> None:
         """A closed case ends the rows of its thread that came before its issue (one the watch routes itself:
