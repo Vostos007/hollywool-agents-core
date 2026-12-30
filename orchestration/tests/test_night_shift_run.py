@@ -780,9 +780,16 @@ def test_missing_recipe_env_fails_before_the_run(tmp_path):
     assert r.returncode == 0, r.stderr
 
 
+def test_shopware_night_install_uses_private_refs():
+    text = (SYSTEMD / "ci-night-shift-install.sh").read_text()
+    assert "git clone --single-branch --no-tags --branch main --no-checkout https://github.com/Vostos007/shopware.git ~/Dev/shopware-night" in text
+    assert "git -C ~/Dev/shopware-night checkout --detach origin/main" in text
+    assert "git worktree add --detach <эта копия> origin/main" not in text.split("cd ~/Dev/shopware-night")[0]
+
+
 def test_install_script_bootstraps_venv_inside_the_night_copy():
     """Шаг создания окружения печатается с переходом в копию и абсолютными путями:
-    после git worktree add текущий каталог остаётся исходным чекаутом."""
+    после git clone текущий каталог остаётся исходным чекаутом."""
     text = (SYSTEMD / "ci-night-shift-install.sh").read_text(encoding="utf-8")
     assert "cd ~/Dev/shopware-night\"" in text
     assert "-m venv ~/Dev/shopware-night/.venv\"" in text
