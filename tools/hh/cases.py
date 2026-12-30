@@ -24,7 +24,7 @@ from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 
 from tools.hh import inbox as inbox_mod
-from tools.hh import sayd
+from tools.hh import roles, sayd
 from tools.hh.routing import lead_owns
 from tools.hh.safelog import log_exc
 from tools.hh.slack_ops import SlackPostRejected
@@ -352,13 +352,41 @@ class CaseLoop:
         self._set(case, sending=None, ack_due=0, answered_at=sent["at"],
                   spent=json.dumps(sorted({*json.loads(case["spent"]), *sent["seen"]})), **values)
 
+    def _author_prefix(self, case: dict, selected: str | None) -> str:
+        """A selector names a claimed message in this thread, never a Slack account."""
+        channel, thread = case["channel"], case["thread_ts"]
+        if selected is None and case["later"]:
+            return ""
+        trigger = selected or case["trigger_ts"] or thread
+        if selected is not None or trigger != thread:
+            if channel != sayd.SITE_INTAKE_CHANNEL or not self._store.site_owner_handoff_claimed(
+                    (channel, thread, trigger)):
+                return ""
+        source = self._store.admission_provenance(channel, trigger)
+        if (not source or not roles.is_content_message(source)
+                or source["has_bot_id"] or source["has_app_id"] or source["has_bot_profile"]):
+            return ""
+        return sayd.staff_reply_prefix(channel, source["user"], self._routes, getattr(self._poster, "bot_user", ""))
+
     def _answer(self, case: dict, reply: dict, now: float) -> str | None:
         """Send the newest answer."""
         text = reply["text"]
         sent = {name: reply[name] for name in ("id", "at", "seen")}
         if text != "-":
+            selected = None
+            if text.startswith("["):
+                match = re.fullmatch(r"\[([0-9]{10}\.[0-9]{6})\]\s+(.+)", text, re.DOTALL)
+                if not match or match[2] == "-" or match[2].startswith("["):
+                    return "неверный адресат ответа, нужен hh-reply: [время сообщения] текст"
+                selected, text = match.groups()
+            prefix = self._author_prefix(case, selected)
+            if selected and not prefix:
+                return "автор указанного сообщения в этой ветке не подтверждён"
             said = sayd.case_reply_text(text, case["channel"], self._routes)
-            if said is None:
+            if said is not None:
+                # The trusted comment author controls the words, never the Slack notification targets.
+                said = prefix + re.sub(r"<(?=[@!])", "&lt;", said)
+            if said is None or len(said) > sayd.CASE_REPLY_LIMIT:
                 return f"ответ длиннее {sayd.CASE_REPLY_LIMIT} знаков, нужен короче"
             if case["later"]:
                 said = f"{said}\n\n{LATER_TEXT}"

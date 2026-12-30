@@ -1210,6 +1210,15 @@ def case_settings(routes: dict | None) -> dict:
     }
 
 
+def staff_reply_prefix(channel: str, user: str, routes: dict, bot_user: str) -> str:
+    """Only for an author already verified by admission or the lead, never a user from reply text."""
+    if (not roles.is_intake_toplevel(channel, routes) or not isinstance(user, str)
+            or not roles.USER_ID_RE.fullmatch(user) or user in roles.self_ids(routes)
+            or user in (bot_user, _owner_id_for_staff_posts(routes), roles.DEFAULT_OWNER_ID)):
+        return ""
+    return f"<@{user}> "
+
+
 def case_reply_text(text: str, channel: str, routes: dict | None) -> str | None:
     """None: too long for one post, as written or as masked. A cut answer must not count as said."""
     # Below REPLY_LIMIT: a Slack section holds 3000 characters, the guard may add a few.

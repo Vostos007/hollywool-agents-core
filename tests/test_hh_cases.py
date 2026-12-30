@@ -2134,3 +2134,93 @@ def test_lead_ownership_allows_only_verified_followup_receipts(world, monkeypatc
     case = world.store.case(SITE, ROOT)
     assert case["state"] == "closed" and not case["sending"]
     assert len(world.raised()) == 1 and len(world.slack.posts) == before
+
+
+def _employee_case(world, monkeypatch, *, user="U00000001", ts=ROOT):
+    monkeypatch.setattr(world.loop, "_routes", {**INTAKE_ROUTES, **ROUTES})
+    world.complain(ts, turn=ts)
+    with world.store._db:
+        world.store._db.execute("UPDATE admission_provenance SET user=? WHERE channel=? AND ts=?", (user, SITE, ts))
+
+
+def test_case_mention_uses_only_admitted_employee_and_reconciles_unknown_send(world, monkeypatch):
+    _employee_case(world, monkeypatch)
+    assert world.slack.texts == [sayd.SITE_DIGEST_ACK]
+    world.close("hh-reply: Проверили <@U00000009|Кто-то> <!here> <https://example.org|товар>.")
+    world.slack.lose = True
+    world.tick()
+    assert world.store.case(SITE, ROOT)["state"] == "open"
+    world.slack.lose = False
+    world.tick()
+    ack, text = world.slack.texts
+    assert text.startswith("<@U00000001> Проверили ") and text.count("<@") == 1
+    assert "<!here>" not in text and "<https://example.org|товар>" in text
+    assert world.store.case(SITE, ROOT)["state"] == "closed"
+
+
+@pytest.mark.parametrize("kind", ["owner", "self", "unknown", "bot", "app", "profile", "subtype", "missing", "later"])
+def test_case_mention_skips_unproven_or_ambiguous_author(world, monkeypatch, kind):
+    _employee_case(world, monkeypatch)
+    if kind == "later":
+        world.complain(LATER, turn="T2")
+    elif kind == "self":
+        monkeypatch.setattr(world.slack, "bot_user", "U00000001")
+    else:
+        changes = {"owner": ("user", INTAKE_ROUTES["roles"]["owner"]), "unknown": ("user", "bad"),
+                   "bot": ("has_bot_id", 1), "app": ("has_app_id", 1), "profile": ("has_bot_profile", 1),
+                   "subtype": ("subtype", "message_changed"), "missing": ("ts", LATER)}
+        column, value = changes[kind]
+        with world.store._db:
+            world.store._db.execute(f"UPDATE admission_provenance SET {column}=? WHERE ts=?", (value, ROOT))
+    world.close("hh-reply: Готово.")
+    world.tick()
+    assert world.slack.texts[-1] == "Готово." + ("\n\n" + cases.LATER_TEXT if kind == "later" else "")
+
+
+def test_case_mention_explicit_same_thread_only(world, monkeypatch):
+    _employee_case(world, monkeypatch)
+    _employee_case(world, monkeypatch, user="U00000002", ts=LATER)
+    world.close(f"hh-reply: [{LATER}] Готово.")
+    world.tick()
+    assert world.slack.texts[-1] == f"<@U00000002> Готово.\n\n{cases.LATER_TEXT}"
+    assert world.store.case(SITE, ROOT)["state"] == "closed"
+
+
+@pytest.mark.parametrize("selector", ["[oops]", "[1797000200.000002", "[1797000200.000002]", "foreign",
+                                      "missing", "owner", "empty", "overlong"])
+def test_case_mention_bad_selector_never_falls_back_to_first_author(world, monkeypatch, selector):
+    _employee_case(world, monkeypatch)
+    if selector in ("missing", "foreign", "owner"):
+        thread = LATER if selector == "foreign" else ROOT
+        world.store.claim_site_owner_handoff((SITE, thread, LATER))
+        if selector != "missing":
+            user = INTAKE_ROUTES["roles"]["owner"] if selector == "owner" else "U00000002"
+            with world.store._db:
+                world.store._db.execute(
+                    "INSERT INTO admission_provenance VALUES (?, ?, ?, 'limited', NULL, 'safe', 0, 0, 0, ?, 1)",
+                    (SITE, LATER, user, f"E{LATER}"))
+        selector = f"[{LATER}]"
+    body = {"empty": f"[{ROOT}]", "overlong": "Я" * sayd.CASE_REPLY_LIMIT}.get(selector, selector + " Готово.")
+    world.close("hh-reply: " + body)
+    world.tick()
+    assert world.slack.texts == [sayd.SITE_DIGEST_ACK]
+    assert world.store.case(SITE, ROOT)["state"] == "open" and world.raised()
+
+
+def test_case_mention_does_not_change_silent_close(world, monkeypatch):
+    _employee_case(world, monkeypatch)
+    world.close("hh-reply: -")
+    world.tick()
+    assert world.slack.texts == [sayd.SITE_DIGEST_ACK]
+    assert world.store.case(SITE, ROOT)["state"] == "closed"
+
+
+def test_case_mention_accepts_exact_limit_and_defends_against_dms(world, monkeypatch):
+    _employee_case(world, monkeypatch)
+    prefix = "<@U00000001> "
+    body = "Я" * (sayd.CASE_REPLY_LIMIT - len(prefix))
+    world.close("hh-reply: " + body)
+    world.tick()
+    assert world.slack.texts[-1] == prefix + body
+    for channel in ("D00000001", "C00000001"):
+        assert not sayd.staff_reply_prefix(channel, "U00000001", INTAKE_ROUTES, "U00000002")
