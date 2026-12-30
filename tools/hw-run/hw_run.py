@@ -2183,11 +2183,90 @@ os.execvp(sys.argv[2], sys.argv[2:])
 """
 
 
+PASTA_NNP_SCRIPT = r'''
+"""Private network setup under NoNewPrivileges, invoked by hw_run via python -I -c.
+
+The packaged pasta AppArmor profile uses Ux for commands, which NoNewPrivileges
+forbids. Use pasta's existing-namespace mode. The launching PID stays the same
+through unshare, the route guard and bwrap; the attach helper receives no job FDs.
+"""
+import os, sys
+
+# Running inside unshare. Only signal readiness after verifying both namespaces.
+# pasta's initial process returns success after configuring the interface. Its
+# daemon watches this PID's namespace and exits when that namespace goes away.
+INSIDE = """
+import os, select, signal, sys
+helper, ready, user, net = sys.argv[1:5]
+if os.readlink('/proc/self/ns/user') == user or os.readlink('/proc/self/ns/net') == net:
+    sys.exit(97)
+pidfd = os.pidfd_open(int(helper))
+os.write(int(ready), b'1')
+os.close(int(ready))
+events = select.poll()
+events.register(pidfd, select.POLLIN)
+if not events.poll(15000):
+    signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+    os.waitpid(int(helper), 0)
+    sys.exit(97)
+_, status = os.waitpid(int(helper), 0)
+os.close(pidfd)
+if status:
+    sys.exit(os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else 97)
+os.execv(sys.argv[5], sys.argv[5:])
+"""
+
+
+def main():
+    split = sys.argv.index("--")
+    pasta, guarded = sys.argv[1:split], sys.argv[split + 1:]
+    user, net = (os.readlink("/proc/self/ns/" + ns) for ns in ("user", "net"))
+    target = os.getpid()
+    read, ready = os.pipe()
+    helper = os.fork()
+    if not helper:
+        import ctypes, signal
+        os.close(ready)
+        # Bind the short-lived attach process to the launching thread, including
+        # cancellation before pasta starts. The daemon monitors the namespace.
+        if ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0) or os.getppid() != target:
+            os._exit(97)
+        if os.read(read, 1) != b"1":
+            os._exit(97)
+        os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
+        os.closerange(3, os.sysconf("SC_OPEN_MAX"))
+        os.execvpe(pasta[0], [*pasta, str(target)], {})
+    os.close(read)
+    os.set_inheritable(ready, True)
+    os.execve("/usr/bin/unshare", [
+        "/usr/bin/unshare", "-Urn", "/usr/bin/python3", "-I", "-c", INSIDE,
+        str(helper), str(ready), user, net, *guarded,
+    ], {})
+
+
+main()
+'''
+PASTA_NNP_PREFIX = ("/usr/bin/python3", "-I", "-c", PASTA_NNP_SCRIPT)
+
+
+def _no_new_privs() -> bool:
+    try:
+        for line in Path("/proc/self/status").read_text(encoding="ascii", errors="replace").splitlines():
+            if line.startswith("NoNewPrivs:"):
+                value = line.partition(":")[2].strip()
+                if value in ("0", "1"):
+                    return value == "1"
+    except OSError:
+        pass
+    raise HwRunError("review refused (confinement: refused): cannot read NoNewPrivs")
+
+
 def _net_wrap(pasta: str, inner: list[str]) -> list[str]:
     """pasta, then (inside its network) the removal of copied host routes into private ranges and the
     route blackholes, then `inner` (bwrap ...)."""
     spec = json.dumps([list(BLOCKED_V4), list(BLOCKED_V6), _host_addresses()])
-    return [pasta, *PASTA_ARGS, "--", "/usr/bin/python3", "-I", "-c", NET_SCRIPT, spec, *inner]
+    prefix = PASTA_NNP_PREFIX if _no_new_privs() else ()
+    return [*prefix, pasta, *PASTA_ARGS, "--", "/usr/bin/python3", "-I", "-c", NET_SCRIPT, spec, *inner]
 
 
 def _system_mounts() -> list[str]:

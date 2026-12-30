@@ -3218,3 +3218,29 @@ def test_every_reviewer_is_told_that_author_claims_are_not_evidence():
     """Сессия ревьюера всегда новая; предвзятость приходит только с брифом автора."""
     line = "слова автора, а не\nдоказательство: проверяй код сам, как будто видишь его впервые."
     assert line in hw_review.VERDICT_DEMAND and line in hw_review.CLAUDE_DEMAND
+
+
+def test_nnp_receipt_requires_exact_launcher_and_confinement(monkeypatch):
+    monkeypatch.syspath_prepend(str(TOOLS / "hw-run"))
+    import hw_run
+
+    monkeypatch.setattr(hw_run, "_no_new_privs", lambda: True)
+    monkeypatch.setattr(hw_run, "_host_addresses", lambda: [])
+    cwd = "/checkout"
+    inner = ["/usr/bin/bwrap", "--unshare-user", "--unshare-pid", "--clearenv",
+             "--cap-drop", "ALL", "--ro-bind", cwd, cwd]
+    sandbox = hw_run._net_wrap("/usr/bin/pasta", inner)
+
+    def verify(args):
+        command = {"cwd": cwd, "argv": ["pi"], "sandbox": args}
+        return hw_review._confined_command(command, "pi", cwd, cwd)
+
+    assert verify(sandbox) == ["pi", "pasta", "bwrap", "--ro-bind", cwd, cwd]
+    for index, replacement in ((0, "/tmp/python3"), (1, "-E"), (3, "pass"),
+                               (4, "/usr/bin/true"), (sandbox.index("--no-map-gw"), "--quiet"),
+                               (sandbox.index("--") + 4, "pass"),
+                               (sandbox.index("--ro-bind"), "--bind")):
+        changed = sandbox.copy()
+        changed[index] = replacement
+        with pytest.raises(ValueError):
+            verify(changed)

@@ -2715,6 +2715,19 @@ def _confined_command(command: dict, cli: str, cwd: str, common: str) -> list[st
         raise ValueError("hw-run: reviewer command changed native approvals")
     if cli == "opencode2" and argv[1:3] != ["run", "--standalone"]:
         raise ValueError("hw-run: OpenCode reviewer was not standalone")
+    # Only the exact installed namespace launcher may precede pasta. A generic
+    # Python prefix could describe an unrelated command in a review receipt.
+    if sandbox[:3] == ["/usr/bin/python3", "-I", "-c"]:
+        flags = ["--config-net", "--no-map-gw", "-t", "none", "-u", "none", "-T", "none",
+                 "-U", "none", "--quiet", "--", "/usr/bin/python3", "-I", "-c"]
+        guard = 5 + len(flags)  # Python prefix, launcher source, pasta executable, flags.
+        launcher_sha = "546769270e37af371e99c5c9ddb3303c860ff89bcd7f96f76d09c0ad8e03c3c9"
+        guard_sha = "fea6d9b507609c80ec39610aaa35f64453a431466acd8d42c76d2049b7a7b2fd"
+        if (len(sandbox) <= guard or sandbox[5:guard] != flags
+                or hashlib.sha256(sandbox[3].encode()).hexdigest() != launcher_sha
+                or hashlib.sha256(sandbox[guard].encode()).hexdigest() != guard_sha):
+            raise ValueError("hw-run: invalid network namespace launcher")
+        sandbox = sandbox[4:]
     if not sandbox or Path(sandbox[0]).name != "pasta" or "--" not in sandbox:
         raise ValueError("hw-run: no network or filesystem confinement evidence")
     inner = sandbox[sandbox.index("--") + 6:]
