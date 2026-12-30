@@ -30,8 +30,8 @@ echo "    тест импорта только из src падает; копия
 echo "    браузер Playwright ставит сама смена перед набором (ExecStartPre)."
 echo "  - %h/Dev/hollywool-agents-night — копия кода ночи; создать один раз:"
 echo "    из чекаута hollywool-agents: git worktree add --detach <эта копия> origin/main"
-echo "  - %h/.local/state/hw-backup/receipt.json — квитанция резервной копии"
-echo "    (появится с механизмом копии; без неё шаг копии отказывает)."
+echo "  - %h/hollywool-state/shopware-db-backup/receipts/offhost_complete.json"
+echo "    Read-only receipt from hollywool-shopware-db-pull. A missing or stale receipt fails the backup step."
 echo
 echo "Дальше вручную:"
 echo "  systemctl --user daemon-reload"

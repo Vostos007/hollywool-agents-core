@@ -14,10 +14,9 @@
 исполняются. Флаг --apply пока не реализован и отказывает с текстом:
 включение записи — отдельное решение владельца.
 
-Исполнитель копии только читает: ищет по --backup-receipt квитанцию свежей
-резервной копии БД, JSON с полем timestamp (эпоха, секунды); нет файла,
-не JSON, без поля или не конечное число, старше 24 часов или из далёкого будущего (допуск хода
-часов 5 минут) — отказ шага. Дампов, ssh и БД исполнитель не трогает.
+Read only the existing Shopware offhost completion receipt. Its dump timestamp
+must be within 24 hours with at most five minutes of clock skew. Explicit legacy
+receipt paths still use timestamp. Never read a dump or contact the database.
 
 Исполнитель полного набора вызывает ОДНУ существующую точку входа
 репозитория и не inventирует своих строк pytest. Для shopware это рецепт
@@ -36,7 +35,9 @@ import argparse
 import json
 import math
 import os
+import re
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -151,12 +152,80 @@ def _origin_matches(url, repo):
     return norm == repo or norm.endswith("/" + repo)
 
 
+def _read_offhost(path):
+    """Pin each directory before descending. Never follow a link or block on a FIFO."""
+    path = path.absolute()
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = os.open(path.anchor, flags)
+    try:
+        for part in path.parts[1:-1]:
+            if part == "..":
+                raise ValueError
+            child = os.open(part, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        parent = os.fstat(directory)
+        if parent.st_uid != os.getuid() or parent.st_mode & 0o077:
+            raise ValueError
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o077 or info.st_nlink != 1 or info.st_size > 65536):
+                raise ValueError
+            payload = os.read(fd, 65537)
+            if len(payload) != info.st_size:
+                raise ValueError
+        finally:
+            os.close(fd)
+    finally:
+        os.close(directory)
+
+    def unique_fields(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError
+        return obj
+
+    return json.loads(payload.decode("utf-8"), object_pairs_hook=unique_fields)
+
+
+def _offhost_timestamp(path, repo):
+    if repo != "shopware":
+        raise ValueError
+    raw = _read_offhost(path)
+    if not isinstance(raw, dict) or raw.get("status") != "offhost_complete":
+        raise ValueError
+    ts = raw.get("snapshot_epoch")
+    tables = raw.get("tables")
+    run_id = raw.get("run_id")
+    if (type(ts) is not int or ts <= 0 or type(tables) is not int or tables <= 0
+            or not isinstance(run_id, str) or not run_id.strip()
+            or raw.get("snapshot_utc") != datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")):
+        raise ValueError
+    for key in ("source_snapshot_id", "snapshot_id", "dump_snapshot_id", "dump_sha256"):
+        if key == "dump_snapshot_id" and key not in raw:
+            continue
+        value = raw.get(key)
+        sizes = (64,) if key == "dump_sha256" else (8, 64)
+        if not isinstance(value, str) or len(value) not in sizes or not re.fullmatch("[0-9a-fA-F]+", value):
+            raise ValueError
+    return ts
+
+
 def build_backup_executor(receipt_path, repo, sha, now):
     """Исполнитель копии: чтение одной квитанции, ничего не пишет."""
     def backup():
         try:
-            raw = json.loads(
-                Path(receipt_path).read_text(encoding="utf-8"))
+            path = Path(receipt_path)
+            if path.name == "offhost_complete.json":
+                try:
+                    ts = _offhost_timestamp(path, repo)
+                except (OSError, ValueError, OverflowError, RecursionError):
+                    return _receipt(STEP_BACKUP, repo, sha, "Invalid or unavailable Shopware offhost receipt")
+            else:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                ts = raw.get("timestamp") if isinstance(raw, dict) else None
         except OSError:
             return _receipt(STEP_BACKUP, repo, sha,
                             f"квитанции копии нет: {receipt_path}")
@@ -164,7 +233,6 @@ def build_backup_executor(receipt_path, repo, sha, now):
             return _receipt(STEP_BACKUP, repo, sha,
                             f"квитанция копии непонятная: не JSON "
                             f"({receipt_path})")
-        ts = raw.get("timestamp") if isinstance(raw, dict) else None
         if (isinstance(ts, bool) or not isinstance(ts, (int, float))
                 or not math.isfinite(ts)):
             return _receipt(STEP_BACKUP, repo, sha,
@@ -306,8 +374,7 @@ def main(argv=None) -> int:
     parser.add_argument("--out", required=True,
                         help="файл JSON под итог (утренний отчёт --night)")
     parser.add_argument("--backup-receipt", required=True,
-                        help="путь квитанции резервной копии БД (JSON, "
-                             "поле timestamp, не старше 24 ч)")
+                        help="Shopware offhost_complete.json or a legacy timestamp receipt, at most 24 h old")
     parser.add_argument("--mail-live", action="store_true",
                         help="Pass the private mail fixture config path to the HWwork suite")
     parser.add_argument("--apply", action="store_true",

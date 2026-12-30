@@ -152,6 +152,99 @@ def test_backup_receipt_freshness_and_format(tmp_path):
         assert weird["result"] is not True and "timestamp" in weird["result"]
 
 
+def _offhost_fixture(tmp_path, age=60, **fields):
+    folder = tmp_path / "receipts"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    path = folder / "offhost_complete.json"
+    epoch = int(MORNING_NOW) - age
+    raw = dict(status="offhost_complete", run_id="synthetic", tables=400,
+               source_snapshot_id="1234abcd", snapshot_id="f" * 64, dump_sha256="b" * 64,
+               snapshot_epoch=epoch, snapshot_utc=datetime.fromtimestamp(
+                   epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+    path.write_text(json.dumps({**raw, **fields}))
+    path.chmod(0o600)
+    return path
+
+
+def _offhost_result(path, repo="shopware"):
+    return night_shift_run.build_backup_executor(path, repo, SHA, MORNING_NOW)()["result"]
+
+
+def test_offhost_service_and_installer_use_existing_shopware_receipt():
+    path = "%h/hollywool-state/shopware-db-backup/receipts/offhost_complete.json"
+    assert "--backup-receipt " + path + " " in (SYSTEMD / "ci-night-shift.service").read_text()
+    assert path in (SYSTEMD / "ci-night-shift-install.sh").read_text()
+
+
+@pytest.mark.parametrize("age, valid", [(86400, True), (86401, False), (-300, True), (-301, False)])
+def test_offhost_freshness_uses_snapshot_time(tmp_path, age, valid):
+    path = _offhost_fixture(tmp_path, age, dump_snapshot_id="fedcba98")
+    original = path.read_bytes()
+    assert (_offhost_result(path) is True) == valid
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("fields", [
+    {"status": "in_progress"}, {"snapshot_epoch": True}, {"snapshot_epoch": 0},
+    {"snapshot_epoch": 10**80}, {"snapshot_utc": "2026-01-01T00:00:00Z"},
+    {"run_id": " "}, {"source_snapshot_id": "a" * 9}, {"snapshot_id": "zzzzzzzz"},
+    {"dump_snapshot_id": None}, {"dump_sha256": "b" * 63}, {"tables": True}, {"tables": 0},
+])
+def test_offhost_invalid_receipt_never_falls_back_to_timestamp(tmp_path, fields):
+    path = _offhost_fixture(tmp_path, timestamp=MORNING_NOW, **fields)
+    result = _offhost_result(path)
+    assert result is not True and "synthetic" not in result
+
+
+def test_offhost_rejects_duplicate_fields_and_malformed_data(tmp_path):
+    path = _offhost_fixture(tmp_path)
+    for payload in (b'{"status":"failed",' + path.read_bytes()[1:], b'\xff', b"[" * 2000, b"{}" * 32769):
+        path.write_bytes(payload)
+        assert _offhost_result(path) is not True
+
+
+def test_offhost_rejects_other_repo_before_read(tmp_path, monkeypatch):
+    def forbidden(path):
+        pytest.fail("another repository must not read the Shopware receipt")
+
+    monkeypatch.setattr(night_shift_run, "_read_offhost", forbidden)
+    assert _offhost_result(tmp_path / "offhost_complete.json", "another") is not True
+
+
+def test_offhost_valid_json_size_boundary(tmp_path):
+    path = _offhost_fixture(tmp_path)
+    path.write_bytes(path.read_bytes().ljust(65536, b" "))
+    assert _offhost_result(path) is True
+    path.write_bytes(path.read_bytes() + b" ")
+    assert _offhost_result(path) is not True
+
+
+def test_offhost_no_legacy_or_cross_repo_fallback(tmp_path):
+    path = _offhost_fixture(tmp_path)
+    assert _offhost_result(path) is True
+    assert _offhost_result(path, "another") is not True
+    path.write_text(json.dumps({"timestamp": MORNING_NOW}))
+    assert _offhost_result(path) is not True
+
+
+@pytest.mark.parametrize("case", ["file", "dir", "link", "ancestor", "hardlink", "owner"])
+def test_offhost_requires_private_regular_file(tmp_path, monkeypatch, case):
+    path = _offhost_fixture(tmp_path, timestamp=MORNING_NOW)
+    if case == "file":
+        path.chmod(0o644)
+    elif case == "dir":
+        path.parent.chmod(0o755)
+    elif case == "link":
+        path.symlink_to(path.rename(tmp_path / "other"))
+    elif case == "ancestor":
+        path.parent.symlink_to(path.parent.rename(tmp_path / "other"))
+    elif case == "hardlink":
+        os.link(path, tmp_path / "other")
+    else:
+        monkeypatch.setattr(os, "getuid", lambda: -1)
+    assert _offhost_result(path) is not True
+
+
 # Рефозиторий без описанной точки входа: отказ шага набора с текстом.
 
 
