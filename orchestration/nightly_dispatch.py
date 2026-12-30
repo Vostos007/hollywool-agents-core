@@ -488,6 +488,42 @@ def reuse_previous_night(directory, night, repo_api, expected, now, repo, jobs_r
     return {**previous, "night": night, "state": "reused", "verified_at": _to_paris(now).isoformat()}
 
 
+def _idle_pool_hint(repo, repo_api, sha):
+    """Offer a short-lived main-specific hint, never a permission or a test result."""
+    if repo != DEFAULT_REPO or not sha or not re.fullmatch(r"[a-f0-9]{40}", sha):
+        return []
+    started = int(time.time())
+    rc, body, _ = _run(["gh", "api", f"{repo_api}/actions/runners?per_page=100"], timeout=10)
+    if rc:
+        return []
+    try:
+        data = json.loads(body)
+        rows = data["runners"]
+        if not isinstance(rows, list) or len(rows) != data["total_count"]:
+            return []
+        pool = {f"hw-ci-agents-{i}" for i in (1, 2, 3)}
+        ids = set()
+        seen = set()
+        for row in rows:
+            if row["name"] in seen:
+                return []
+            seen.add(row["name"])
+            if row["name"] not in pool:
+                continue
+            labels = {item["name"] for item in row["labels"]}
+            if (row["status"] != "online" or row["busy"] is not False
+                    or not {"self-hosted", "hw-ci", "hw-ci-agents"} <= labels
+                    or type(row["id"]) is not int or row["id"] <= 0):
+                return []
+            pool.remove(row["name"])
+            ids.add(row["id"])
+    except (ValueError, KeyError, TypeError):
+        return []
+    if pool or len(ids) != 3:
+        return []
+    return ["--raw-field", f"inputs[idle_pool]={sha}:{started}"]
+
+
 def dispatch(now: datetime, repo: str = DEFAULT_REPO, *,
              poll_budget_s: float = POLL_BUDGET_S,
              poll_interval_s: float = POLL_INTERVAL_S,
@@ -586,6 +622,7 @@ def dispatch(now: datetime, repo: str = DEFAULT_REPO, *,
                 _write_json_private(receipt_path, reused)
                 print(f"Unchanged main {expected}, verified nightly run {reused['run_id']}")
                 return 0
+        hint = _idle_pool_hint(repo, repo_api, expected)
         # Окно — по часам непосредственно перед отправкой: ожидание flock и сети могло
         # увести за 07:00 (ревью #805).
         fresh = (clock or (lambda: now))()
@@ -614,7 +651,7 @@ def dispatch(now: datetime, repo: str = DEFAULT_REPO, *,
         # делает gh workflow run: иначе ответ после 07:00 увёл бы отправку в день (ревью #805).
         rc, _out, err = _run(["gh", "api", "--method", "POST",
                               f"{repo_api}/actions/workflows/{WORKFLOW}/dispatches",
-                              "--raw-field", "ref=main"], timeout=GH_TIMEOUT_S)
+                              "--raw-field", "ref=main", *hint], timeout=GH_TIMEOUT_S)
         if rc != 0:
             reason = " ".join((err or "POST dispatches не выполнен").split()[:20]) or "неизвестно"
             failed = _unconfirmed_receipt(night, repo, expected, sent_at, f"POST dispatches: {reason}")

@@ -77,6 +77,12 @@ the queue lock to update, test, push and obtain fresh review. Use a trusted
 local command only. The queue, preparation and CI budget defaults to 90
 minutes (`--timeout-min`, 1–240). A stale base or missing proof stops the merge.
 
-Nightly capacity measurements are advisory. A second simultaneous shard
-requires spare runner capacity after preserving PR availability. A capacity
-sample never authorizes skipping tests or relaxing the host marker.
+The nightly dispatcher offers parallel execution only when GitHub reports
+three distinct idle online heavy runners (hw-ci-agents-1 through -3) with the
+required labels. Only the first owner dispatch on main can use the hint.
+It expires after 90 seconds and must match the checkout SHA. The fast
+runner checks all three listeners, slot availability, pressure and at least
+26 GiB of headroom on both slices before scheduling both shards together.
+Missing, stale or unreadable evidence keeps the two shards sequential.
+The slot hook still arbitrates every job at admission. No capacity sample
+authorizes skipping a test or relaxing host controls.

@@ -55,10 +55,11 @@ def _dedicated_hw_ci_allowed(marker: pathlib.Path | None = None) -> bool:
         return False
 
 
-def capacity_shadow(root: pathlib.Path = pathlib.Path("/")) -> dict:
-    """Forecast after the runner hook has claimed this job's slot. Never grant a
-    permit or change the matrix here: a populated cgroup cannot prove a runner
-    is online, and another project can claim the next slot between samples.
+def capacity_shadow(root: pathlib.Path = pathlib.Path("/"), *, before_matrix=False) -> dict:
+    """Forecast after admission or check capacity before matrix scheduling.
+
+    A fresh runner observation is also required before scheduling. Only
+    the host hook can grant a slot as other projects compete for capacity.
     """
     top = root / "sys/fs/cgroup/hwci.slice"
     heavy = top / "hwci-heavy.slice"
@@ -83,9 +84,10 @@ def capacity_shadow(root: pathlib.Path = pathlib.Path("/")) -> dict:
             raise ValueError
         # Treat even a stale claim as occupied. Do not open files shared across projects.
         claims = {p.name for p in (root / "run/hw-ci-slots").iterdir() if p.name.endswith(".claim")}
-        if not claims or not claims <= {f"slot-{n}.claim" for n in range(1, 5)}:
+        if (not claims and not before_matrix) or not claims <= {f"slot-{n}.claim" for n in range(1, 5)}:
             raise ValueError
         active = 0
+        idle_pool = {f"hw-ci-agents-{i}.service" for i in (1, 2, 3)}
         for service in heavy.iterdir():
             if re.fullmatch(r"hw-ci-agents-[0-9]+[.]service", service.name):
                 events = (service / "cgroup.events").read_text().splitlines()
@@ -93,6 +95,18 @@ def capacity_shadow(root: pathlib.Path = pathlib.Path("/")) -> dict:
                 if state not in ("populated 0", "populated 1"):
                     raise ValueError
                 active += state == "populated 1"
+                if before_matrix and service.name in idle_pool:
+                    if state != "populated 1" or "frozen 0" not in events:
+                        raise ValueError
+                    pids = (service / "cgroup.procs").read_text().splitlines()
+                    if not pids or any(not re.fullmatch("[1-9][0-9]*", pid) for pid in pids):
+                        raise ValueError
+                    names = [(root / "proc" / pid / "comm").read_text().strip() for pid in pids]
+                    if names.count("Runner.Listener") != 1 or "Runner.Worker" in names:
+                        raise ValueError
+                    idle_pool.remove(service.name)
+        if before_matrix and idle_pool:
+            raise ValueError
         cpu, mem, io = pressure("cpu", "some"), pressure("memory", "full"), pressure("io", "full")
         room = min(headroom(top), headroom(heavy))
     except (OSError, ValueError):
@@ -101,13 +115,32 @@ def capacity_shadow(root: pathlib.Path = pathlib.Path("/")) -> dict:
     # Initial shadow thresholds. Keep one heavy slot and one runner for PRs,
     # and room for the largest current job (10 GiB) below both soft limits.
     free = 4 - len(claims)
+    # Before admission neither shard holds a slot. Budget two 8 GiB shards
+    # and the largest PR (10 GiB). Only the hook can grant actual slots.
+    required = 26 * 1024 if before_matrix else 10240
+    free_needed = 3 if before_matrix else 2
     blockers = [name for name, blocked in (
-        ("runner_reserve", active < 3), ("slot_reserve", free < 2), ("headroom", room < 10240),
+        ("runner_reserve", active < 3), ("slot_reserve", free < free_needed), ("headroom", room < required),
         ("cpu", cpu >= 40), ("memory", mem >= 1), ("io", io >= 5),
     ) if blocked]
     return {"candidate": 1 if blockers else 2, "blockers": blockers, "active_runners": active,
             "free_slots": free, "headroom_mib": room, "cpu_some_60": cpu,
             "memory_full_60": mem, "io_full_60": io}
+
+
+def matrix_parallelism(env, root=pathlib.Path("/")):
+    """Only fresh first attempts dispatched by the repository owner on main."""
+    proof = env.get("IDLE_POOL", "")
+    if (env.get("GITHUB_WORKFLOW_REF") != "Vostos007/hollywool-agents/.github/workflows/nightly.yml@refs/heads/main"
+            or env.get("GITHUB_RUN_ATTEMPT") != "1" or env.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
+            or env.get("GITHUB_ACTOR") != "Vostos007" or env.get("GITHUB_TRIGGERING_ACTOR") != "Vostos007"
+            or env.get("HW_RUNNER_KIND") != "self-hosted" or env.get("RUNNER_NAME") != "hw-ci-agents-fast-1"
+            or not re.fullmatch(r"[0-9a-f]{40}:[0-9]{10}", proof)):
+        return 1
+    sha, stamp = proof.split(":")
+    if sha != env.get("GITHUB_SHA") or not 0 <= time.time() - int(stamp) <= 90:
+        return 1
+    return capacity_shadow(root, before_matrix=True)["candidate"]
 
 
 def window_enforced() -> bool:
@@ -343,4 +376,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    if sys.argv[1:] == ["--capacity"]:
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+            print(f"parallel={matrix_parallelism(os.environ)}", file=handle)
+    else:
+        raise SystemExit(main())

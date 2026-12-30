@@ -823,3 +823,42 @@ def test_daytime_full_dispatch_only_reused_with_exact_coverage(monkeypatch, case
     assert (receipt["state"], receipt["run_id"]) == (
         ("reused", 12000) if case == "green" else ("dispatched", 12345))
     assert state.counters["workflow_run"] == int(case != "green")
+
+
+def _heavy_pool():
+    return [{"id": n, "name": f"hw-ci-agents-{n}", "busy": False, "status": "online",
+             "labels": [{"name": label} for label in ("self-hosted", "hw-ci", "hw-ci-agents")]}
+            for n in (1, 2, 3)]
+
+
+def test_dispatch_with_complete_spare_pool(monkeypatch):
+    runner = make_runner(monkeypatch, runs=[], on_workflow_run=lambda runs: runs.append(dict(RUN_IN_WINDOW)))
+    original = nd._run
+
+    def serve(args, timeout):
+        if "/actions/runners?" in args[-1]:
+            return 0, json.dumps({"total_count": 3, "runners": _heavy_pool()}), ""
+        return original(args, timeout=timeout)
+
+    monkeypatch.setattr(nd, "_run", serve)
+    monkeypatch.setattr(nd.time, "time", lambda: 1700000000)
+    assert nd.dispatch(NIGHT_0100, poll_budget_s=0.05, poll_interval_s=0.01) == 0
+    post, = [c for c in runner.calls if "POST" in c]
+    assert post[-4:] == ("--raw-field", "ref=main", "--raw-field", f"inputs[idle_pool]={SHA_A}:1700000000")
+
+
+@pytest.mark.parametrize("change", [{"busy": True}, {"busy": 0}, {"status": "offline"},
+                                     {"name": "hw-ci-agents-fast-1"}, {"labels": []}, {"id": 1}])
+def test_no_idle_hint_on_missing_capacity(monkeypatch, change):
+    rows = _heavy_pool()
+    rows[-1].update(change)
+    monkeypatch.setattr(nd, "_run", lambda *a, **k: (0, json.dumps({"total_count": 3, "runners": rows}), ""))
+    assert not nd._idle_pool_hint(nd.DEFAULT_REPO, "repositories/123", SHA_A)
+
+
+def test_no_hint_on_partial_listing_or_api_failure(monkeypatch):
+    for response in [(0, "null", ""), (1, "", ""),
+                     (0, json.dumps({"total_count": 4, "runners": _heavy_pool()}), ""),
+                     (0, json.dumps({"total_count": 4, "runners": _heavy_pool() + _heavy_pool()[:1]}), "")]:
+        monkeypatch.setattr(nd, "_run", lambda *a, **k: response)
+        assert not nd._idle_pool_hint(nd.DEFAULT_REPO, "repositories/123", SHA_A)
