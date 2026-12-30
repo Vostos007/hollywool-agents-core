@@ -13,6 +13,14 @@
 ветку, дождаться CI, hw-merge --apply). Чужой --apply в это время отказывает; --apply того же PR
 изнутри КОМАНДЫ проходит. Допуск к слиянию замок не меняет.
 
+  hw_merge.py --repo DIR --pr N --finalize [--timeout-min 90] [--prepare COMMAND...]
+
+Take the existing merge turn before optional caller-supplied preparation. The
+command runs in DIR and must leave the intended PR revision checked out and
+published. No implicit branch edits, pushes or overrides. Wait via hw-ci for
+that SHA, require full CI, recheck current main and review, then apply once.
+A stale base returns control to the caller. Use the installed trusted tool.
+
 Exception to the default CI rules below: after approval, background_tests=true on
 unchanged main policy makes BACKGROUND_JOBS advisory, including failures and missing runs.
 For the supported Python matrices with mandatory security, defer only its
@@ -77,6 +85,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import uuid
 from contextlib import contextmanager
@@ -95,6 +104,7 @@ parse_entries = _io.parse_entries
 parse_manifest_pair = _io.parse_manifest_pair
 ManifestRuleError = _io.ManifestRuleError
 
+CI_WAITER = Path(__file__).resolve().with_name("hw_ci.py")
 GATE_CONFIG = ".github/merge-gate.toml"
 PR_VIEW_FIELDS = "headRefOid,baseRefName,statusCheckRollup,mergeStateStatus"
 # Замки очереди: папка одна на пользователя хоста и не зависит от --state и HOME, иначе замков было бы два
@@ -728,7 +738,8 @@ def blocking_ci(rows: list, required: list[str], background: bool) -> Part:
 
 
 def decide(repo: Path, pr: int, *, state_dir: Path, rollup: list, head: str, merge_state: str,
-           override: str | None = None, expected: dict | None = None, apply: bool = False) -> Decision:
+           override: str | None = None, expected: dict | None = None, apply: bool = False,
+           full_ci: bool = False) -> Decision:
     """Решение по данным gh pr view (rollup сырой либо уже пропущенный через check_state) и квитанциям; git — чтение."""
     if not isinstance(head, str) or not hw_review.FULL_SHA_RE.fullmatch(head):
         raise MergeError("PR head не полный SHA")
@@ -737,7 +748,7 @@ def decide(repo: Path, pr: int, *, state_dir: Path, rollup: list, head: str, mer
     receipts, notes = list_receipts(state_dir, repo, head, expected=expected)
     review = evaluate_review(repo, head, receipts)
     local_base = _main_sha(repo)
-    background = review.ok and background_tests(repo, local_base, head)
+    background = not full_ci and review.ok and background_tests(repo, local_base, head)
     required = []
     rows = [row if isinstance(row, tuple) else check_state(row) for row in rollup]
     try:
@@ -778,6 +789,8 @@ def decide(repo: Path, pr: int, *, state_dir: Path, rollup: list, head: str, mer
                 m_reasons.append("локальный origin/main не совпадает с сервером: git fetch origin")
     else:
         _ok, m_reasons, m_notes, checked_base = check_private_manifest(repo, head)
+    if merge_state == "BEHIND":
+        reasons.append("BEHIND: refresh the PR against main inside the merge queue")
     reasons += m_reasons  # после override-блока: обход не прячет отказ доверенной проверки
     if background and apply and not checked_base:
         if _remote_main_sha(repo) != local_base:
@@ -823,12 +836,31 @@ def _open_lock(path: Path):
     return open(os.open(path, os.O_RDWR | os.O_CREAT, 0o600), "r+", encoding="utf-8", errors="replace")
 
 
+def _remaining(deadline: float) -> float:
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise MergeError("finalization timed out")
+    return left
+
+
+def _wait_lock(lock, deadline: float | None):
+    if deadline is None:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            time.sleep(min(1, _remaining(deadline)))
+
+
 @contextmanager
-def applying(repo: Path):
+def applying(repo: Path, *, deadline: float | None = None):
     """Второй замок — само слияние. Берётся всегда после места; его наследует gh pr merge, поэтому
     он занят, пока слияние идёт, даже если hw-merge убит. Новый держатель места его дожидается."""
     with _open_lock(queue_lock_path(repo).with_suffix(".apply")) as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        _wait_lock(lock, deadline)
         yield lock.fileno()
 
 
@@ -849,7 +881,7 @@ def still_ours(repo: Path, turn: str) -> bool:
 
 
 @contextmanager
-def merge_turn(repo: Path, pr: int, *, wait: bool):
+def merge_turn(repo: Path, pr: int, *, wait: bool, deadline: float | None = None):
     """Место в очереди: flock, который ядро снимает со смертью процесса; дочерние его не наследуют.
     Отдаёт метку места; None — занято другим (только при wait=False)."""
     with _open_lock(queue_lock_path(repo)) as lock:
@@ -866,7 +898,7 @@ def merge_turn(repo: Path, pr: int, *, wait: bool):
                 yield None
                 return
             print(f"жду очередь на слияние: держит {who}", flush=True)
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            _wait_lock(lock, deadline)
         turn = uuid.uuid4().hex
         lock.seek(0)
         lock.truncate()
@@ -882,6 +914,54 @@ def hold(repo: Path, pr: int, command: list[str]) -> int:
         print(f"очередь на слияние: место занял PR {pr}", flush=True)
         code = subprocess.run(command, env={**os.environ, TURN_ENV: turn}).returncode
     return code if code >= 0 else 128 - code  # убита сигналом — код как у shell
+
+
+def _final_candidate(repo: Path) -> tuple[str, str]:
+    head = _git(repo, "rev-parse", "--verify", "HEAD")
+    base = _main_sha(repo)
+    if not base or base != _remote_main_sha(repo) or not _is_ancestor(repo, base, head):
+        raise MergeError("refresh the checkout and PR against the latest origin/main")
+    # Never accept a local edit to the list of required checks.
+    policy = _blob(repo, f"{base}:{GATE_CONFIG}")
+    path = repo / GATE_CONFIG
+    if (path.resolve() != path or not path.is_file() or policy != _blob(repo, f"{head}:{GATE_CONFIG}")
+            or policy != path.read_bytes()):
+        raise MergeError("finalization requires the unchanged trusted merge policy")
+    return head, base
+
+
+def finalize(args) -> int:
+    deadline = time.monotonic() + 60 * (args.timeout_min or 90)
+    env = os.environ.copy()
+    env.pop("GH_REPO", None)
+    env.pop(TURN_ENV, None)
+    with merge_turn(args.repo, args.pr, wait=True, deadline=deadline) as turn:
+        with applying(args.repo, deadline=deadline) as merging:
+            print(f"Finalizing PR {args.pr} inside the repository queue", flush=True)
+            initial_head, target, _, state = gh_pr_view(args.repo, args.pr)
+            if target != TARGET_BRANCH:
+                raise MergeError("PR must target main")
+            if args.prepare:
+                prep = subprocess.run(args.prepare, cwd=args.repo, env=env, timeout=_remaining(deadline))
+                if prep.returncode:
+                    raise MergeError(f"PR preparation failed (exit {prep.returncode})")
+            candidate = _final_candidate(args.repo)
+            # After an explicit refresh, GitHub may still show the previous head.
+            # Pin the local commit and verify it against the PR twice after CI.
+            head = candidate[0]
+            if not args.prepare and (initial_head != head or state == "BEHIND"):
+                raise MergeError("PR head or base does not match the prepared checkout")
+            # Use the installed, budget-aware CI client. Its exit status alone is
+            # never merge evidence. Require the complete rollup on both final reads.
+            left = _remaining(deadline)
+            waiter = subprocess.run([sys.executable, "-I", "-B", str(CI_WAITER), "wait", "--sha", head,
+                                     "--timeout-min", str(left / 60)], cwd=args.repo, env=env, timeout=left)
+            if waiter.returncode:
+                raise MergeError(f"CI wait failed for {head} (exit {waiter.returncode})")
+            if not still_ours(args.repo, turn):
+                raise MergeError("lost merge turn")
+            _remaining(deadline)
+            return decide_and_merge(args, merging, candidate=candidate, deadline=deadline)
 
 
 def format_decision(decision: Decision) -> str:
@@ -920,6 +1000,10 @@ def main(argv: list[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--observe", action="store_true", help="только решение (по умолчанию)")
     mode.add_argument("--apply", action="store_true", help="выполнить gh pr merge --squash при положительном решении")
+    mode.add_argument("--finalize", action="store_true",
+                      help="queue, prepare, wait for full CI and apply only the exact reviewed PR head")
+    parser.add_argument("--timeout-min", type=int, help="queue, preparation and CI time budget (default 90)")
+    parser.add_argument("--prepare", nargs=argparse.REMAINDER, help="explicit finalization command, must be last")
     mode.add_argument("--hold", action="store_true",
                       help="дождаться места в очереди и держать его, пока работает КОМАНДА — всё после --hold")
     parser.add_argument("--override", default=None, metavar="ПРИЧИНА", help="решение координатора после второго возврата")
@@ -927,11 +1011,26 @@ def main(argv: list[str] | None = None) -> int:
     hw_review.add_author_args(parser)
     argv = sys.argv[1:] if argv is None else list(argv)
     command: list[str] = []
-    if "--hold" in argv:  # команда — дословно: argparse забрал бы её «--» и ключи
+    if "--hold" in argv and ("--prepare" not in argv or argv.index("--hold") < argv.index("--prepare")):  # команда — дословно: argparse забрал бы её «--» и ключи
         cut = argv.index("--hold") + 1
         argv, command = argv[:cut], argv[cut:]
     args = parser.parse_args(argv)
     args.repo = args.repo.resolve()
+    if args.finalize:
+        if args.override is not None or args.prepare == [] or args.pr <= 0:
+            parser.error("--finalize requires a positive PR, no override and a nonempty preparation command if given")
+        if args.timeout_min is not None and not 1 <= args.timeout_min <= 240:
+            parser.error("--timeout-min must be between 1 and 240")
+        try:
+            return finalize(args)
+        except subprocess.TimeoutExpired:
+            print("Finalization timed out")
+            return 1
+        except (MergeError, OSError, hw_review.ReviewError) as exc:
+            print(f"Finalization refused: {exc}")
+            return 1
+    if args.prepare is not None or args.timeout_min is not None:
+        parser.error("--prepare and --timeout-min require --finalize")
     if args.hold:
         if not command:
             parser.error("--hold: нужна команда")
@@ -956,28 +1055,35 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
 
-def decide_and_merge(args, merging: int | None = None) -> int:
+def decide_and_merge(args, merging: int | None = None, *, candidate: tuple[str, str] | None = None,
+                     deadline: float | None = None) -> int:
     state = args.state or hw_review.default_state_dir()
     try:
         head, target, rollup, merge_state = gh_pr_view(args.repo, args.pr)
         if target != TARGET_BRANCH:
             raise MergeError(f"PR направлен в {target!r}, ворота поддерживают только {TARGET_BRANCH!r}")
+        if candidate and (head != candidate[0] or merge_state != "CLEAN"):
+            raise MergeError("PR changed or not CLEAN after CI")
         authorship = hw_review.context_args(args)
         expected = hw_review.review_context(args.repo, head, **authorship) if any(authorship.values()) else None
         decision = decide(args.repo, args.pr, state_dir=state, rollup=rollup, head=head,
                           merge_state=merge_state, override=args.override, expected=expected,
-                          apply=args.apply)
+                          apply=args.apply or candidate is not None, full_ci=candidate is not None)
     except (OSError, hw_review.ReviewError, MergeError) as exc:
         print(f"нельзя: {exc}")
         return 1
     print(format_decision(decision))
     if not decision.allowed:
         return 1
-    if not args.apply:
+    if not args.apply and not candidate:
         return 0
     # повторный взгляд прямо перед слиянием: сужает окно, в котором CI того же SHA успел покраснеть
     try:
-        head2, target2, rollup2, _ = gh_pr_view(args.repo, args.pr)
+        head2, target2, rollup2, state2 = gh_pr_view(args.repo, args.pr)
+        if state2 == "BEHIND":
+            raise MergeError("BEHIND: base changed before merge")
+        if candidate and (state2 != "CLEAN" or candidate != _final_candidate(args.repo)):
+            raise MergeError("PR or checkout changed before merge")
         ci2 = blocking_ci([check_state(row) for row in rollup2], load_required(args.repo), decision.background)
     except MergeError as exc:
         print(f"нельзя: повторная проверка перед слиянием: {exc}")
@@ -993,6 +1099,8 @@ def decide_and_merge(args, merging: int | None = None) -> int:
         return 1
     if decision.override_reason:  # решение окончательно: квитанция обхода пишется перед слиянием
         write_override(state, args.repo, decision.head, args.pr, decision.override_reason)
+    if deadline is not None:
+        _remaining(deadline)
     proc = _gh(args.repo, "pr", "merge", str(args.pr), "--squash", "--match-head-commit", decision.head,
                pass_fds=() if merging is None else (merging,))
     return proc.returncode

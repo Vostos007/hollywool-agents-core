@@ -67,3 +67,16 @@ artificially, strip safeguards or disclose restricted data to meet the ratio.
    integration tests on trusted machines. Preserve the 24/7 profile on both sides.
 5. On mismatch stop export and restore the last verified pin. Keep the original
    private build usable throughout. Publication cannot be undone by a rollback.
+
+### Finalizing a queued PR
+
+Run `hw-merge --repo "$PWD" --pr NUMBER --finalize` from the exact reviewed
+checkout. Use the usual review risk and author options. The optional last
+argument `--prepare COMMAND ARG...` runs an operator-supplied command under
+the queue lock to update, test, push and obtain fresh review. Use a trusted
+local command only. The queue, preparation and CI budget defaults to 90
+minutes (`--timeout-min`, 1–240). A stale base or missing proof stops the merge.
+
+Nightly capacity measurements are advisory. A second simultaneous shard
+requires spare runner capacity after preserving PR availability. A capacity
+sample never authorizes skipping tests or relaxing the host marker.

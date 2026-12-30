@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import pathlib
 import re
@@ -32,19 +33,81 @@ def in_night_window(now: datetime | None = None) -> bool:
 HOST_CLASS_MARKER = pathlib.Path("/etc/hw-ci/host-class")
 
 
+def _trusted_control(path: pathlib.Path) -> str:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as fh:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != 0
+                or st.st_mode & 0o022 or st.st_size > 4096):
+            raise ValueError("untrusted CI control")
+        data = fh.read(4097)
+        if len(data) > 4096:
+            raise ValueError("oversized CI control")
+        return data.decode("utf-8")
+
+
 def _dedicated_hw_ci_allowed(marker: pathlib.Path | None = None) -> bool:
     if os.environ.get("GITHUB_ACTIONS") != "true":
         return False
-    target = HOST_CLASS_MARKER if marker is None else marker
     try:
-        fd = os.open(target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-        with os.fdopen(fd, "r", encoding="utf-8") as fh:
-            st = os.fstat(fh.fileno())
-            if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or (st.st_mode & 0o022) != 0:
-                return False
-            return "HW_CI_DAYTIME_FULL_ALLOWED=1" in fh.read().splitlines()
-    except (OSError, UnicodeDecodeError):
+        return "HW_CI_DAYTIME_FULL_ALLOWED=1" in _trusted_control(marker or HOST_CLASS_MARKER).splitlines()
+    except (OSError, ValueError):
         return False
+
+
+def capacity_shadow(root: pathlib.Path = pathlib.Path("/")) -> dict:
+    """Forecast after the runner hook has claimed this job's slot. Never grant a
+    permit or change the matrix here: a populated cgroup cannot prove a runner
+    is online, and another project can claim the next slot between samples.
+    """
+    top = root / "sys/fs/cgroup/hwci.slice"
+    heavy = top / "hwci-heavy.slice"
+
+    def pressure(kind, scope):
+        lines = (heavy / f"{kind}.pressure").read_text().splitlines()
+        row, = (line for line in lines if line.startswith(scope + " "))
+        avg, = (float(f[6:]) for f in row.split() if f.startswith("avg60="))
+        if not 0 <= avg <= 100:
+            raise ValueError
+        return avg
+
+    def headroom(group):
+        high = int((group / "memory.high").read_text())
+        current = int((group / "memory.current").read_text())
+        if high <= 0 or current < 0:
+            raise ValueError
+        return (high - current) // 2**20
+
+    try:
+        if _trusted_control(root / "etc/hw-ci/max-heavy-slots").strip() != "4":
+            raise ValueError
+        # Treat even a stale claim as occupied. Do not open files shared across projects.
+        claims = {p.name for p in (root / "run/hw-ci-slots").iterdir() if p.name.endswith(".claim")}
+        if not claims or not claims <= {f"slot-{n}.claim" for n in range(1, 5)}:
+            raise ValueError
+        active = 0
+        for service in heavy.iterdir():
+            if re.fullmatch(r"hw-ci-agents-[0-9]+[.]service", service.name):
+                events = (service / "cgroup.events").read_text().splitlines()
+                state, = (line for line in events if line.startswith("populated "))
+                if state not in ("populated 0", "populated 1"):
+                    raise ValueError
+                active += state == "populated 1"
+        cpu, mem, io = pressure("cpu", "some"), pressure("memory", "full"), pressure("io", "full")
+        room = min(headroom(top), headroom(heavy))
+    except (OSError, ValueError):
+        return {"candidate": 1, "blockers": ["unknown"]}
+
+    # Initial shadow thresholds. Keep one heavy slot and one runner for PRs,
+    # and room for the largest current job (10 GiB) below both soft limits.
+    free = 4 - len(claims)
+    blockers = [name for name, blocked in (
+        ("runner_reserve", active < 3), ("slot_reserve", free < 2), ("headroom", room < 10240),
+        ("cpu", cpu >= 40), ("memory", mem >= 1), ("io", io >= 5),
+    ) if blocked]
+    return {"candidate": 1 if blockers else 2, "blockers": blockers, "active_runners": active,
+            "free_slots": free, "headroom_mib": room, "cpu_some_60": cpu,
+            "memory_full_60": mem, "io_full_60": io}
 
 
 def window_enforced() -> bool:
@@ -129,6 +192,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if os.environ.get("GITHUB_WORKFLOW_REF") == "Vostos007/hollywool-agents/.github/workflows/nightly.yml@refs/heads/main":
+        if os.environ.get("HW_RUNNER_KIND") == "self-hosted" and _dedicated_hw_ci_allowed():
+            print("Nightly capacity shadow: " + json.dumps(capacity_shadow(), sort_keys=True), flush=True)
         import public_memory
         targets = public_memory.remaining(ROOT, targets)
 
@@ -146,10 +211,11 @@ def main(argv: list[str] | None = None) -> int:
         "exec('''if not ok and os.environ.get('GITHUB_ACTIONS') == 'true':\n"
         " try:\n"
         "  fd = os.open('/etc/hw-ci/host-class', os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))\n"
-        "  with os.fdopen(fd, 'r', encoding='utf-8') as f:\n"
+        "  with os.fdopen(fd, 'rb') as f:\n"
         "   st = os.fstat(f.fileno())\n"
-        "   if stat.S_ISREG(st.st_mode) and st.st_uid == 0 and (st.st_mode & 0o022) == 0:\n"
-        "    ok = 'HW_CI_DAYTIME_FULL_ALLOWED=1' in f.read().splitlines()\n"
+        "   if stat.S_ISREG(st.st_mode) and st.st_uid == 0 and (st.st_mode & 0o022) == 0 and st.st_size <= 4096:\n"
+        "    data = f.read(4097)\n"
+        "    ok = len(data) <= 4096 and 'HW_CI_DAYTIME_FULL_ALLOWED=1' in data.decode('utf-8').splitlines()\n"
         " except (OSError, UnicodeDecodeError):\n"
         "  pass\n'''); "
         "sys.stderr.write('Остановлено после ожидания слота: вне ночного окна Europe/Paris\\n') if not ok else None; "

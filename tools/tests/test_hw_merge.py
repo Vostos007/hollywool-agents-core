@@ -1960,3 +1960,154 @@ def test_hwci_pr_matrix_requires_the_supported_set(repo, required, expected):
     for status in ("SKIPPED", "FAILURE"):
         repo.rollup = [check("security", conclusion=status)]
         assert not repo.decide().allowed
+
+
+def _merge_calls(repo):
+    calls = json.loads((repo.bindir / "gh_state.json").read_text()).get("calls", [])
+    return [c for c in calls if c[:2] == ["pr", "merge"]]
+
+
+@pytest.mark.parametrize("when", ["observe", "apply", "reread"])
+def test_behind_never_offers_or_attempts_a_merge(repo, when, monkeypatch, capsys):
+    repo.commit("candidate")
+    repo.receipt(repo.head)
+    states = iter(["CLEAN", "BEHIND"] if when == "reread" else ["BEHIND"])
+    monkeypatch.setattr(hw_merge, "gh_pr_view", lambda *_: (repo.head, "main", repo.rollup, next(states)))
+    mode = "--observe" if when == "observe" else "--apply"
+    assert hw_merge.main(["--repo", str(repo.path), "--pr", "625", mode]) == 1
+    assert "BEHIND" in capsys.readouterr().out
+    assert not _merge_calls(repo)
+
+
+@pytest.fixture
+def final_pr(repo, tmp_path, monkeypatch):
+    repo.commit("candidate")
+    repo.receipt(repo.head)
+    # The waiter receives only the frozen SHA, never a floating PR number.
+    waiter = tmp_path / "fake-ci.py"
+    waiter.write_text(
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "assert 'GH_REPO' not in os.environ\n"
+        "Path('ci-call').write_text(json.dumps(sys.argv[1:]))\n"
+    )
+    monkeypatch.setattr(hw_merge, "CI_WAITER", waiter)
+    monkeypatch.setenv("GH_REPO", "other/repo")
+    repo.final_args = ["--repo", str(repo.path), "--pr", "625", "--finalize"]
+    return repo
+
+
+def test_finalize_owns_turn_before_prepare_and_applies_pinned_head(final_pr, tmp_path):
+    repo = final_pr
+    prepare = tmp_path / "prepare.py"
+    prepare.write_text(
+        "import fcntl, sys\n"
+        "from pathlib import Path\n"
+        "assert not Path('ci-call').exists()\n"
+        "with open(sys.argv[1]) as f:\n"
+        "    try: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        "    except BlockingIOError: pass\n"
+        "    else: raise SystemExit(5)\n"
+    )
+    assert hw_merge.main([*repo.final_args, "--prepare", sys.executable, str(prepare),
+                          str(hw_merge.queue_lock_path(repo.path))]) == 0
+    call = json.loads((repo.path / "ci-call").read_text())
+    assert call[:3] == ["wait", "--sha", repo.head]
+    assert 0 < float(call[call.index("--timeout-min") + 1]) <= 90
+    assert _merge_calls(repo) == [["pr", "merge", "625", "--squash", "--match-head-commit", repo.head]]
+
+
+@pytest.mark.parametrize("problem", ["prepare", "waiter", "head", "base", "policy", "ci", "target", "receipt"])
+def test_finalize_failure_releases_turn_without_merging(final_pr, problem, monkeypatch):
+    repo = final_pr
+    args = list(repo.final_args)
+    if problem == "prepare":
+        args += ["--prepare", sys.executable, "-c", "raise SystemExit(42)"]
+    elif problem == "waiter":
+        hw_merge.CI_WAITER.write_text("raise SystemExit(1)")
+    elif problem == "head":
+        repo.head_later = repo.main
+    elif problem == "base":
+        repo.bump_server = repo.head
+    elif problem == "policy":
+        (repo.path / hw_merge.GATE_CONFIG).write_text('required = ["guards"]\n')
+    elif problem == "ci":
+        repo.rollup_later = [check("guards"), check("tests", conclusion="SKIPPED")]
+    elif problem == "target":
+        repo.base = "release"
+    elif problem == "receipt":
+        repo.receipt(repo.head, verdict="return", verdict_text="ВОЗВРАТ")
+    repo.sync()
+    assert hw_merge.main(args) != 0
+    assert not _merge_calls(repo)
+    with hw_merge.merge_turn(repo.path, 626, wait=False) as turn:
+        assert turn
+
+
+def test_finalize_stale_base_even_when_github_says_clean(final_pr):
+    repo = final_pr
+    repo.main_change()
+    repo.head_json = repo.head
+    repo.sync()
+    assert hw_merge.main(repo.final_args) == 1
+    assert not (repo.path / "ci-call").exists()
+    assert not _merge_calls(repo)
+
+
+def test_finalize_wait_timeout_releases_turn(final_pr, monkeypatch):
+    repo = final_pr
+    monkeypatch.setattr(hw_merge.time, "monotonic", lambda: 10.0)
+    with hw_merge.merge_turn(repo.path, 888, wait=True):
+        monkeypatch.setattr(hw_merge.time, "sleep", lambda _: monkeypatch.setattr(hw_merge.time, "monotonic", lambda: 71.0))
+        assert hw_merge.main([*repo.final_args, "--timeout-min", "1"]) == 1
+    assert not (repo.path / "ci-call").exists()
+    assert not _merge_calls(repo)
+
+
+@pytest.mark.parametrize("extra", [
+    ["--finalize", "--override", "no"], ["--finalize", "--apply"], ["--finalize", "--prepare"],
+    ["--finalize", "--timeout-min", "0"], ["--prepare", "true"], ["--timeout-min", "1"],
+])
+def test_bad_finalize_arguments_are_refused(repo, extra):
+    with pytest.raises(SystemExit) as exc:
+        hw_merge.main(["--repo", str(repo.path), "--pr", "625", *extra])
+    assert exc.value.code == 2
+
+
+def test_finalize_refresh_pins_new_checkout_instead_of_stale_pr(final_pr, monkeypatch):
+    repo = final_pr
+    views = iter([(repo.main, "BEHIND"), (repo.head, "CLEAN"), (repo.head, "CLEAN")])
+
+    def view(*_):
+        head, state = next(views)
+        return head, "main", repo.rollup, state
+
+    monkeypatch.setattr(hw_merge, "gh_pr_view", view)
+    assert hw_merge.main([*repo.final_args, "--prepare", sys.executable, "-c", "pass"]) == 0
+    assert json.loads((repo.path / "ci-call").read_text())[2] == repo.head
+    assert _merge_calls(repo)[0][-1] == repo.head
+
+
+def test_finalize_wrong_target_never_starts_preparation(final_pr):
+    repo = final_pr
+    repo.base = "release"
+    repo.sync()
+    assert hw_merge.main([*repo.final_args, "--prepare", sys.executable, "-c",
+                          "from pathlib import Path; Path('prepared').touch()"]) == 1
+    assert not (repo.path / "prepared").exists()
+    assert not _merge_calls(repo)
+
+
+def test_finalize_requires_full_ci_even_with_advisory_policy(final_pr):
+    repo = final_pr
+    repo.commit('required = ["tests", "guards"]\nbackground_tests = true\n', ".github/merge-gate.toml")
+    repo.git("update-ref", "refs/remotes/origin/main", repo.head)
+    repo.git("branch", "-f", "main", repo.head)
+    repo.commit("after activation")
+    repo.receipt(repo.head)
+    repo.rollup = [check("guards"), check("tests", conclusion="FAILURE")]
+    repo.sync()
+    assert repo.decide().allowed
+    assert hw_merge.main(repo.final_args) == 1
+    assert (repo.path / "ci-call").exists()
+    assert not _merge_calls(repo)
