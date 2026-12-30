@@ -72,6 +72,7 @@ import copy
 import errno
 import fcntl
 import hashlib
+import ipaddress
 import itertools
 import json
 import math
@@ -2269,6 +2270,67 @@ def _net_wrap(pasta: str, inner: list[str]) -> list[str]:
     return [*prefix, pasta, *PASTA_ARGS, "--", "/usr/bin/python3", "-I", "-c", NET_SCRIPT, spec, *inner]
 
 
+_CI_HOST_CLASS = Path("/etc/hw-ci/host-class")
+_RESOLV_CONF = Path("/etc/resolv.conf")
+_RESOLVED_STUB = Path("/run/systemd/resolve/stub-resolv.conf")
+_RESOLVED_UPSTREAM = Path("/run/systemd/resolve/resolv.conf")
+
+
+def _dedicated_ci() -> bool:
+    try:
+        fd = os.open(_CI_HOST_CLASS, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as f:
+            info = os.fstat(fd)
+            return (stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022
+                    and info.st_size <= 4096 and b"HW_CI_HOST_CLASS=dedicated-hw-ci" in f.read(4097).splitlines())
+    except OSError:
+        return False
+
+
+def _ci_dns_bind(job: Path) -> list[str]:
+    """The host stub is unreachable across netns. Keep /run private and expose
+    only resolved's public upstream addresses, never its sockets or search list.
+    If no safe upstream is available, retain the isolated, offline configuration.
+    """
+    if not _dedicated_ci() or not _no_new_privs():
+        return []
+    try:
+        if not _RESOLV_CONF.is_symlink() or _RESOLV_CONF.resolve(strict=True) != _RESOLVED_STUB:
+            return []
+        directory = _RESOLVED_UPSTREAM.parent.lstat()
+        if not stat.S_ISDIR(directory.st_mode) or directory.st_mode & 0o022:
+            return []
+        fd = os.open(_RESOLVED_UPSTREAM, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as f:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, directory.st_uid)
+                    or info.st_mode & 0o022 or info.st_size > 65536):
+                return []
+            data = f.read(65537)
+        if len(data) > 65536:
+            return []
+        servers = []
+        for line in data.decode("ascii").splitlines():
+            fields = line.partition("#")[0].split()
+            if fields[:1] != ["nameserver"]:
+                continue
+            if len(fields) != 2 or "%" in fields[1]:
+                return []
+            ip = ipaddress.ip_address(fields[1])
+            if (not ip.is_global or ip.is_multicast or ip.is_reserved or ip.is_unspecified
+                    or (ip.version == 6 and ip.is_site_local)):
+                return []
+            servers.append(f"nameserver {ip}\n")
+        if not servers:
+            return []
+        with tempfile.NamedTemporaryFile(mode="w", encoding="ascii", dir=job,
+                                         prefix="resolv-", delete=False) as out:
+            out.writelines(servers)
+        return ["--ro-bind", out.name, str(_RESOLVED_STUB)]
+    except (OSError, ValueError, RuntimeError):
+        return []
+
+
 def _system_mounts() -> list[str]:
     args: list[str] = []
     for path in map(Path, SYSTEM_RO):
@@ -2900,6 +2962,7 @@ def bwrap_prefix(tools: tuple[str, str], exe: str, cwd: Path, job: Path, extra_e
             "--uid", str(os.getuid()), "--gid", str(os.getgid()), "--cap-drop", "ALL", "--clearenv"]
     args += _system_mounts()
     args += ["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run", "--tmpfs", "/var"]
+    args += _ci_dns_bind(job)
     home_ro = HOME_RO
     services = SERVICE_DIRS[exe]
     hidden_dirs = tuple(home / rel for rel in REVIEW_HIDDEN.get(exe, ()))
