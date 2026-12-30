@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shlex
 import shutil
 import signal
 import sqlite3
@@ -484,8 +483,8 @@ if sys.argv[1:3] == ['agent', 'list']:
     if log:
         with open(log, 'a') as handle:
             handle.write(json.dumps(sys.argv[1:]) + '\\n')
-    print(os.environ.get('FAKE_ORCA_AGENTS') or '{"result": {"agents": [], "truncated": false}}', flush=True)
-    sys.exit(0)
+    print(os.environ.get('FAKE_ORCA_AGENTS') or '{"ok": true, "result": {"agents": [], "truncated": false}}', flush=True)
+    sys.exit(int(os.environ.get('FAKE_ORCA_LIST_EXIT', '0')))
 if sys.argv[1:3] == ['worktree', 'show']:
     selector = sys.argv[sys.argv.index('--worktree') + 1]
     paths = json.loads(os.environ.get('FAKE_ORCA_WORKTREES') or '{}')
@@ -537,6 +536,7 @@ def test_chat_plan_is_read_only(relay, tmp_path, monkeypatch, target, orca_agent
     assert result.returncode == 0, result.stderr
     plan = json.loads(result.stdout)
     assert plan['target'] == target and plan['orca_agent'] == orca_agent
+    assert plan['fresh_chat'] is True and 'cap' not in plan
     assert plan['from_owner'] == 'agy:old'
     shell, prefix, suffix = plan['to_owner'].partition(':handoff-')
     assert shell == target and prefix and len(suffix) == 8 and int(suffix, 16) >= 0
@@ -655,366 +655,159 @@ def test_chat_dry_run_shows_caller_worktree_selector(relay, monkeypatch):
     assert plan['worktree'] is None and '--worktree' not in plan['orca_argv']
 
 
-# --- потолок оркестраторов перед запуском нового чата (круг 3, круг 5) ---------
-
-def _git_repo(path):
-    path.mkdir(parents=True)
-    subprocess.run(['git', '-C', str(path), 'init', '-q'], check=True, capture_output=True)
-    subprocess.run(['git', '-C', str(path), '-c', 'user.name=t', '-c', 'user.email=t@t',
-                    'commit', '-q', '--allow-empty', '-m', 'x'], check=True, capture_output=True)
-    return path
+# Fresh chat lifecycle. Exercise the real CLI against a disposable Orca double.
+# Source closure is always a spy here, never a service or an actual Orca call.
 
 
-def _busy_agent(session_id, agent_id, worktree, state='working', kind='chat'):
-    return {'hostId': 'local', 'kind': kind, 'orcaSessionId': session_id, 'agent': agent_id,
-            'state': state, 'worktreeId': f'{session_id}::{worktree}',
-            'updatedAt': time.time() * 1000.0}
-
-
-def _set_busy(monkeypatch, agents):
-    monkeypatch.setenv('FAKE_ORCA_AGENTS',
-                       json.dumps({'result': {'agents': agents, 'truncated': False}}))
-
-
-def test_chat_cap_busy_blocks_launch_and_ownership(relay, owned_task, tmp_path, monkeypatch):
-    """Занято другим: код 3, launch не вызван, владение не передано; адресат
-    прошёл send_preflight (те же проверки, что hw-peers send до отправки:
-    свой id + своя запись + тот же репо) — квитанция даёт готовую команду
-    hw-peers send. (Круг 5: потолок применяется только в horcachat.)"""
-    job, _, _ = owned_task
-    repo = _git_repo(tmp_path / 'repo')
-    monkeypatch.setenv('ORCA_AGENT_SESSION_ID', 'selfsess')
-    _set_busy(monkeypatch, [_busy_agent('selfsess', 'pi', str(repo)),
-                            _busy_agent('orcasess1', 'codex', str(repo))])
-    result = relay('codex', '--task-id', 'demo', '--board-id', 'record', '--json', cwd=repo)
-    assert result.returncode == 3, result.stdout + result.stderr
-    receipt = json.loads(result.stdout)
-    assert receipt['ok'] is False and receipt['error'] == 'orchestrator_cap_busy'
-    assert receipt['hint'].startswith('Потолок оркестраторов')
-    assert 'orcasess1' in receipt['hint']
-    assert 'hw-peers send --kind handoff orcasess1 ' in receipt['hint']
-    assert receipt['recipients'] == [{'orca_id': 'orcasess1', 'state': 'working', 'kind': 'chat'}]
-    assert receipt['relay_file_error'] is None
-    assert not (tmp_path / 'orca-argv.json').exists()  # launch не вызван
-    assert json.loads((job / 'request.json').read_text())['owner'] == 'claude:old'
-    with sqlite3.connect(tmp_path / 'board.db') as conn:
-        assert conn.execute('SELECT owner FROM entries WHERE id=?',
-                            ('record',)).fetchone() == ('claude:old',)
-
-
-def test_chat_cap_recipient_failing_preflight_goes_to_queue(relay, tmp_path, monkeypatch):
-    """Адресат не проходит preflight (свой orca id отсутствует — hw-peers send
-    откажет) — команд нет, текст очереди: «поставь задачу в очередь
-    репозитория (GitHub issue) или продолжи сам»."""
-    repo = _git_repo(tmp_path / 'repo')
-    _set_busy(monkeypatch, [_busy_agent('orcasess1', 'codex', str(repo))])
-    result = relay('codex', '--json', cwd=repo)
-    assert result.returncode == 3, result.stdout + result.stderr
-    receipt = json.loads(result.stdout)
-    assert receipt['commands'] == []
-    assert 'hw-peers send' not in receipt['hint']
-    assert 'продолжи в этой сессии или поставь задачу в очередь репозитория' in receipt['hint']
-    assert not (tmp_path / 'orca-argv.json').exists()
-
-
-def test_chat_cap_recipient_in_worker_goes_to_queue(relay, tmp_path, monkeypatch):
-    """horcachat в hw-run воркере: send_preflight честно повторяет запрет
-    hw-peers send (forbidden_in_worker_or_sandbox) — команда не предлагается,
-    текст очереди. (Запуск при этом не блокируется скрыванием занятости —
-    проверка потолка от env воркера не зависит.)"""
-    repo = _git_repo(tmp_path / 'repo')
-    monkeypatch.setenv('ORCA_AGENT_SESSION_ID', 'selfsess')
-    monkeypatch.setenv('HW_RUN_JOB_ID', 'job-1')
-    _set_busy(monkeypatch, [_busy_agent('selfsess', 'pi', str(repo)),
-                            _busy_agent('orcasess1', 'codex', str(repo))])
-    result = relay('codex', '--json', cwd=repo)
-    assert result.returncode == 3, result.stdout + result.stderr
-    receipt = json.loads(result.stdout)
-    assert receipt['commands'] == []
-    assert 'поставь задачу в очередь' in receipt['hint']
-
-
-def test_chat_cap_self_only_says_continue_here(relay, tmp_path, monkeypatch):
-    """Занято только мной: единственная занятая — своя сессия, код 3 с
-    «оркестратор этого семейства здесь ты сам — продолжай в этой сессии»,
-    без команд и файла эстафеты."""
-    repo = _git_repo(tmp_path / 'repo')
-    monkeypatch.setenv('ORCA_AGENT_SESSION_ID', 'selfsess')
-    _set_busy(monkeypatch, [_busy_agent('selfsess', 'codex', str(repo))])
-    result = relay('codex', 'проверить PR', '--json', cwd=repo)
-    assert result.returncode == 3, result.stdout + result.stderr
-    receipt = json.loads(result.stdout)
-    assert receipt['error'] == 'orchestrator_cap_busy'
-    assert receipt['commands'] == [] and receipt['relay_file'] is None
-    assert 'эта же сессия (selfsess)' in receipt['hint']
-    assert 'ты сам' in receipt['hint'] and 'продолжай задачу в этой сессии' in receipt['hint']
-    assert 'hw-peers send' not in receipt['hint']
-    assert not (tmp_path / 'orca-argv.json').exists()
-
-
-def test_chat_cap_unknown_warns_on_stderr_and_launches(relay, tmp_path, monkeypatch):
-    """Неизвестно (репо вызывающего дерева не определён — cwd не в репозитории):
-    одна строка предупреждения в stderr и прежнее поведение — запуск."""
-    result = relay('codex', 'продолжить', '--json', cwd=tmp_path)  # cwd не в репозитории
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert json.loads(result.stdout)['ok'] is True
-    assert (tmp_path / 'orca-argv.json').exists()  # launch был
-    warnings = [line for line in result.stderr.splitlines() if 'потолок' in line]
-    assert len(warnings) == 1 and 'no_common_dir' in warnings[0]
-
-
-def test_chat_cap_busy_in_other_repo_still_launches(relay, tmp_path, monkeypatch):
-    """Свободно (занято в другом репо — у этого репо свой потолок): прежнее
-    поведение — запуск."""
-    repo = _git_repo(tmp_path / 'repo')
-    other = _git_repo(tmp_path / 'other')
-    _set_busy(monkeypatch, [_busy_agent('orcasessX', 'codex', str(other))])
-    result = relay('codex', '--json', cwd=repo)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert (tmp_path / 'orca-argv.json').exists()  # launch был
-    assert not [line for line in result.stderr.splitlines() if 'потолок' in line]
-
-
-def test_chat_dry_run_reports_cap(relay, tmp_path, monkeypatch):
-    """--dry-run показывает решение потолка (поле cap), ничего не запуская."""
-    repo = _git_repo(tmp_path / 'repo')
-    plan = json.loads(relay('codex', '--dry-run', '--json', cwd=repo).stdout)
-    assert plan['cap'] == 'free'
-    _set_busy(monkeypatch, [_busy_agent('orcasess1', 'codex', str(repo))])
-    plan = json.loads(relay('codex', '--dry-run', '--json', cwd=repo).stdout)
-    assert plan['cap'] == 'busy'
-    # cwd не в репозитории: потолок не проверяем (unknown), запуск не блокируется
-    plan = json.loads(relay('codex', '--dry-run', '--json').stdout)
-    assert plan['cap'] == 'unavailable'
-
-
-def test_chat_cap_relay_text_over_1500_bytes_goes_to_file(relay, tmp_path, monkeypatch):
-    """Текст эстафеты длиннее 1500 байт — файл под $XDG_STATE_HOME и ссылка в сообщении."""
-    repo = _git_repo(tmp_path / 'repo')
-    monkeypatch.setenv('ORCA_AGENT_SESSION_ID', 'selfsess')
-    _set_busy(monkeypatch, [_busy_agent('selfsess', 'pi', str(repo)),
-                            _busy_agent('orcasess1', 'codex', str(repo))])
-    focus = 'фокус работы ' * 300  # ~7 КБ
-    result = relay('codex', focus, '--json', cwd=repo)
-    assert result.returncode == 3, result.stdout + result.stderr
-    receipt = json.loads(result.stdout)
-    saved = list((tmp_path / 'state/hw-run/horcachat').glob('handoff-*.md'))
-    assert len(saved) == 1
-    assert focus in saved[0].read_text(encoding='utf-8')
-    assert receipt['relay_file'] == str(saved[0])
-    assert receipt['relay_file_error'] is None
-    assert saved[0].stat().st_mode & 0o777 == 0o600
-    command = receipt['commands'][0]
-    assert command.startswith(f'env ORCA_CLI_COMMAND={shlex.quote(str(tmp_path / "orca"))} '
-                              f'{shlex.quote(str(ROOT / "bin/hw-peers"))} send --kind handoff orcasess1 ')
-    assert str(saved[0]) in command and focus not in command  # в сообщении — ссылка
-    assert f'--cwd {shlex.quote(str(repo))}' in command
-    assert 'длиннее 1500 байт' in receipt['hint']
-
-
-def test_chat_cap_relay_file_write_error_keeps_code_3_without_file(relay, tmp_path, monkeypatch):
-    """Круг 6: ошибка записи файла эстафеты и длинный текст — итоговое
-    сообщение длиннее 2000 байт не проходит send_preflight: команды нет,
-    текст «продолжи в этой сессии или поставь задачу в очередь
-    репозитория»; причина — в квитанции (код 3, без файла)."""
-    repo = _git_repo(tmp_path / 'repo')
-    monkeypatch.setenv('ORCA_AGENT_SESSION_ID', 'selfsess')
-    blocker = tmp_path / 'blocked'  # файл на месте каталога состояний: mkdir упадёт
-    blocker.write_text('x')
-    monkeypatch.setenv('XDG_STATE_HOME', str(blocker / 'state'))
-    _set_busy(monkeypatch, [_busy_agent('selfsess', 'pi', str(repo)),
-                            _busy_agent('orcasess1', 'codex', str(repo))])
-    focus = 'фокус работы ' * 300
-    result = relay('codex', focus, '--json', cwd=repo)
-    assert result.returncode == 3, result.stdout + result.stderr
-    receipt = json.loads(result.stdout)
-    assert receipt['relay_file'] is None
-    assert receipt['relay_file_error'] and 'Error' in receipt['relay_file_error']
-    assert receipt['commands'] == []  # сообщение > 2000 байт: preflight не прошёл
-    assert 'продолжи в этой сессии или поставь задачу в очередь репозитория' in receipt['hint']
-    assert 'не удалось' in receipt['hint'] and receipt['relay_file_error'] in receipt['hint']
-    assert not (tmp_path / 'orca-argv.json').exists()
-
-
-def test_chat_cap_short_relay_text_stays_in_command(relay, tmp_path, monkeypatch):
-    repo = _git_repo(tmp_path / 'repo')
-    monkeypatch.setenv('ORCA_AGENT_SESSION_ID', 'selfsess')
-    _set_busy(monkeypatch, [_busy_agent('selfsess', 'pi', str(repo)),
-                            _busy_agent('orcasess1', 'codex', str(repo))])
-    result = relay('codex', 'проверить PR', '--json', cwd=repo)
-    assert result.returncode == 3, result.stdout + result.stderr
-    receipt = json.loads(result.stdout)
-    assert receipt['relay_file'] is None and receipt['relay_file_error'] is None
-    assert not list((tmp_path / 'state/hw-run/horcachat').glob('*'))
-    command = receipt['commands'][0]
-    assert command.startswith(f'env ORCA_CLI_COMMAND={shlex.quote(str(tmp_path / "orca"))} '
-                              f'{shlex.quote(str(ROOT / "bin/hw-peers"))} send --kind handoff orcasess1 ')
-    assert f'--cwd {shlex.quote(str(repo))}' in command
-    assert 'проверить PR' in command
-
-
-# --- потолок оркестраторов: круг 6 (селектор без пути, один CLI, один снимок, команда) ---
-
-def test_chat_cap_selector_unresolved_is_unknown_not_cwd(relay, tmp_path, monkeypatch):
-    """Круг 6: селектор места сессии вернулся, но путь не разрешлся — потолок
-    unknown с одним предупреждением (запуск не блокируется), а НЕ по cwd:
-    занятость в репозитории cwd не блокирует запуск. cwd — только когда
-    запуск идёт без селектора."""
-    repo = _git_repo(tmp_path / 'repo')
-    monkeypatch.setenv('ORCA_AGENT_SESSION_ID', 'session-1')
-    monkeypatch.setenv('FAKE_ORCA_SHOW_REPLY',
-                       '{"ok": true, "result": {"places": [{"worktreeId": "folder:f1"}]}}')
-    # folder:f1 не разрешается (FAKE_ORCA_WORKTREES не задан): селектор есть, пути нет
-    _set_busy(monkeypatch, [_busy_agent('orcasess1', 'codex', str(repo))])
-    result = relay('codex', '--json', cwd=repo)  # cwd — репозиторий с занятым местом
-    assert result.returncode == 0, result.stdout + result.stderr
-    argv = json.loads((tmp_path / 'orca-argv.json').read_text())
-    assert argv[argv.index('--worktree') + 1] == 'id:folder:f1'
-    warnings = [line for line in result.stderr.splitlines() if 'потолок' in line]
-    assert len(warnings) == 1 and 'caller_place_unresolved' in warnings[0]
-
-
-@pytest.mark.skipif(sys.platform != 'linux', reason='orca_cli_command на linux выбирает orca-ide из PATH')
-def test_chat_cap_uses_the_one_cli_chosen_by_horcachat(relay, tmp_path, monkeypatch):
-    """Круг 6: один CLI — orca_cli_command() выбирается один раз и передаётся
-    в потолок и preflight; собственный поиск find_orca_cli (свои пути) не
-    подменяет выбор horcachat."""
-    repo = _git_repo(tmp_path / 'repo')
-    monkeypatch.delenv('ORCA_CLI_COMMAND')
-    monkeypatch.setenv('ORCA_AGENT_SESSION_ID', 'selfsess')
-    # «свой» поиск find_orca_cli нашёл бы домашний CLI — он молчит и пишет след
-    home_cli = tmp_path / '.config/orca/cli/bin/orca'
-    home_cli.parent.mkdir(parents=True)
-    home_cli.write_text('#!/bin/sh\necho "$@" >> "$HOME/find-cli-calls"\nexit 0\n')
-    home_cli.chmod(0o755)
-    # выбранный horcachat CLI (orca-ide из PATH) видит занятое место семейства
-    busy = json.dumps({'result': {'agents': [_busy_agent('selfsess', 'pi', str(repo)),
-                                             _busy_agent('orcasess1', 'codex', str(repo))],
-                                  'truncated': False}})
-    chosen = tmp_path / 'orca-ide'
-    chosen.write_text(f'''#!/usr/bin/env python3
-import json, sys
-if sys.argv[1:3] == ['agent', 'list']:
-    print({busy!r}, flush=True)
-    sys.exit(0)
-print(json.dumps({{'ok': True, 'result': {{'launch': {{'outcome': {{'kind': 'structured', 'handle': 'chat_1'}}, 'prompt': {{'outcome': 'delivered'}}}}}}}}), flush=True)
-sys.exit(0)
-''')
-    chosen.chmod(0o755)
-    result = relay('codex', '--json', cwd=repo)
-    assert result.returncode == 3, result.stdout + result.stderr
-    receipt = json.loads(result.stdout)
-    assert 'orcasess1' in receipt['hint']
-    assert not (tmp_path / 'find-cli-calls').exists()  # свой поиск не вызывался
-
-
-def test_chat_cap_receipt_builds_on_one_agent_list_read(relay, tmp_path, monkeypatch):
-    """Круг 6: квитанция кода 3 строится по одному чтению списка Orca — снимок
-    передаётся в preflight адресатов, agent list не вызывается на каждого."""
-    repo = _git_repo(tmp_path / 'repo')
-    monkeypatch.setenv('ORCA_AGENT_SESSION_ID', 'selfsess')
-    _set_busy(monkeypatch, [_busy_agent('selfsess', 'pi', str(repo)),
-                            _busy_agent('orcasess1', 'codex', str(repo)),
-                            _busy_agent('orcasess2', 'codex', str(repo))])
-    list_log = tmp_path / 'agent-list-calls.jsonl'
-    monkeypatch.setenv('FAKE_ORCA_LIST_LOG', str(list_log))
-    result = relay('codex', '--json', cwd=repo)
-    assert result.returncode == 3, result.stdout + result.stderr
-    receipt = json.loads(result.stdout)
-    assert len(receipt['commands']) == 2
-    assert len(list_log.read_text().splitlines()) == 1  # одно чтение на всю квитанцию
-
-
-def test_chat_cap_command_is_absolute_hw_peers_with_cwd(relay, tmp_path, monkeypatch):
-    """Круг 6: готовая команда — абсолютный путь bin/hw-peers того же чекаута
-    и --cwd <репозиторий, по которому прошёл preflight>; итоговое сообщение
-    прошло send_preflight (kind handoff)."""
-    repo = _git_repo(tmp_path / 'repo')
-    monkeypatch.setenv('ORCA_AGENT_SESSION_ID', 'selfsess')
-    _set_busy(monkeypatch, [_busy_agent('selfsess', 'pi', str(repo)),
-                            _busy_agent('orcasess1', 'codex', str(repo))])
-    result = relay('codex', 'проверить PR', '--json', cwd=repo)
-    assert result.returncode == 3, result.stdout + result.stderr
-    receipt = json.loads(result.stdout)
-    (command,) = receipt['commands']
-    parts = shlex.split(command)
-    assert parts[:7] == ['env', f'ORCA_CLI_COMMAND={tmp_path / "orca"}', str(ROOT / 'bin/hw-peers'),
-                         'send', '--kind', 'handoff', 'orcasess1']
-    assert parts[-2:] == ['--cwd', str(repo)]
-    assert 'проверить PR' in parts[7]
-
-
-def test_chat_cap_command_pins_the_cli_that_passed_preflight(relay, tmp_path, monkeypatch):
-    """Круг 7: horcachat выбрал orca-dev (ORCA_DEV_REPO_ROOT), а свой поиск
-    hw_peers нашёл бы домашний orca: команда закрепляет выбранный CLI через
-    ORCA_CLI_COMMAND, и hw_peers с этим окружением выбирает тот же файл."""
-    repo = _git_repo(tmp_path / 'repo')
-    monkeypatch.delenv('ORCA_CLI_COMMAND')
-    monkeypatch.setenv('ORCA_DEV_REPO_ROOT', str(tmp_path))
-    monkeypatch.setenv('ORCA_AGENT_SESSION_ID', 'selfsess')
-    home_cli = tmp_path / '.config/orca/cli/bin/orca'
-    home_cli.parent.mkdir(parents=True)
-    home_cli.write_text('#!/bin/sh\nexit 0\n')
-    home_cli.chmod(0o755)
-    dev = tmp_path / 'orca-dev'
-    dev.write_text((tmp_path / 'orca').read_text())
-    dev.chmod(0o755)
-    _set_busy(monkeypatch, [_busy_agent('selfsess', 'pi', str(repo)),
-                            _busy_agent('orcasess1', 'codex', str(repo))])
-    result = relay('codex', '--json', cwd=repo)
-    assert result.returncode == 3, result.stdout + result.stderr
-    (command,) = json.loads(result.stdout)['commands']
-    parts = shlex.split(command)
-    assert parts[:2] == ['env', f'ORCA_CLI_COMMAND={dev}']
-    sys.path.insert(0, str(ROOT / 'tools/hw-peers'))
-    import hw_peers
-    monkeypatch.setenv('ORCA_CLI_COMMAND', str(dev))
-    assert hw_peers._find_orca_cli() == str(dev)
-
-
-def test_chat_cap_no_command_when_cli_is_not_a_file(tmp_path):
-    """Круг 7: выбранный CLI не находится как файл: команда передачи не
-    предлагается (текст очереди), адресаты в квитанции остаются."""
+@pytest.fixture
+def local_handoff(relay, tmp_path, monkeypatch, capsys):
     from importlib.machinery import SourceFileLoader
     from importlib.util import module_from_spec, spec_from_loader
-    loader = SourceFileLoader('horcachat_r7', str(ROOT / 'bin/horcachat'))
-    module = module_from_spec(spec_from_loader('horcachat_r7', loader))
-    loader.exec_module(module)
-    repo = _git_repo(tmp_path / 'repo')
-    cap = {'decision': 'busy', 'family': 'codex', 'repo': 'repo', 'only_me': False,
-           'recipients': [{'orca_id': 'orcasess1', 'state': 'working', 'kind': 'chat'}],
-           'snapshot': {'result': {'agents': [], 'truncated': False}}}
-    receipt = module.cap_block_receipt(cap, 'текст', str(repo), 'нет-такого-cli-r7')
-    assert receipt['commands'] == []
-    assert receipt['recipients'] and 'очередь' in receipt['hint']
+
+    monkeypatch.setattr(sys, 'path', list(sys.path))
+    monkeypatch.setattr(sys, 'dont_write_bytecode', True)
+    loader = SourceFileLoader('horcachat_test', str(ROOT / 'bin/horcachat'))
+    app = module_from_spec(spec_from_loader(loader.name, loader))
+    loader.exec_module(app)
+    monkeypatch.chdir(tmp_path)
+    scheduled = []
+
+    def schedule(cli, source, destination, worktree):
+        scheduled.append((cli, source, destination, worktree))
+        return {'status': 'scheduled'}
+
+    monkeypatch.setattr(app, 'schedule_source_close', schedule, raising=False)
+
+    def invoke(*args):
+        monkeypatch.setattr(sys, 'argv', [str(ROOT / 'bin/horcachat'), *args, '--json'])
+        code = app.main()
+        output = capsys.readouterr()
+        assert not (tmp_path / 'orca-unexpected-argv.json').exists()
+        return code, json.loads(output.out)
+
+    return invoke, scheduled
 
 
-def test_chat_cap_message_to_recipient_marks_untransferred_ownership(relay, tmp_path, monkeypatch):
-    """Круг 6: сообщение адресату при коде 3 — task_id и board_id (если заданы)
-    и строка «владение не передано...»; без указания работать от имени
-    принимающей сессии (владение остаётся за отправителем)."""
-    repo = _git_repo(tmp_path / 'repo')
-    monkeypatch.setenv('ORCA_AGENT_SESSION_ID', 'selfsess')
-    _set_busy(monkeypatch, [_busy_agent('selfsess', 'pi', str(repo)),
-                            _busy_agent('orcasess1', 'codex', str(repo))])
-    result = relay('codex', 'проверить PR', '--task-id', 'demo', '--board-id', 'record', '--json', cwd=repo)
-    assert result.returncode == 3, result.stdout + result.stderr
-    receipt = json.loads(result.stdout)
-    message = shlex.split(receipt['commands'][0])[7]
-    assert 'Задача: demo.' in message and 'Запись доски: record.' in message
-    assert ('Владение не передано: задача остаётся за отправителем '
-            'до явной передачи владения.') in message
-    assert 'владельца текущей сессии' not in message  # работать от имени принимающей — нельзя
-    assert 'Метка передачи' not in message
+def _source(monkeypatch, provider='codex', *, state='working', neighbors=0):
+    source = {'hostId': 'local', 'kind': 'chat', 'orcaSessionId': 'source-1',
+              'agent': provider, 'state': state, 'worktreeId': 'repo::workspace',
+              'updatedAt': time.time() * 1000}
+    monkeypatch.setenv('ORCA_AGENT_SESSION_ID', source['orcaSessionId'])
+    monkeypatch.setenv('FAKE_ORCA_SHOW_REPLY', json.dumps({'ok': True, 'result': {
+        'orcaSessionId': source['orcaSessionId'], 'kind': 'chat', 'places': [source]}}))
+    agents = [source, {'kind': 'terminal'}, *(dict(source, orcaSessionId=f'neighbor-{n}',
+                             state='working' if n % 2 else 'done') for n in range(neighbors))]
+    monkeypatch.setenv('FAKE_ORCA_AGENTS', json.dumps({'ok': True, 'result': {
+        'agents': agents, 'truncated': False}}))
 
 
-def test_shared_horcachat_skill_describes_code3_sender_not_stopping():
-    """Круг 6: при коде 3 отправитель не останавливается, пока адресат не
-    подтвердил приём; передача владения — отдельно."""
+@pytest.mark.parametrize(('target', 'provider'), [('codex', 'codex'), ('agy', 'antigravity'),
+                                                  ('claude', 'claude')])
+@pytest.mark.parametrize('neighbors', [0, 1, 24])
+def test_new_chat_even_when_same_family_is_full(local_handoff, native_chat, owned_task,
+                                              tmp_path, monkeypatch, target, provider, neighbors):
+    invoke, scheduled = local_handoff
+    job, _, _ = owned_task
+    owner = native_chat(target, installed=True)
+    _source(monkeypatch, provider, neighbors=neighbors)
+    code, receipt = invoke(target, 'finish the PR', '--task-id', 'demo', '--board-id', 'record')
+    assert code == 0, receipt
+    argv = json.loads((tmp_path / 'orca-argv.json').read_text())
+    assert argv[:6] == ['agent', 'launch', '--agent', provider, '--surface', 'chat']
+    assert argv[argv.index('--worktree') + 1] == 'id:repo::workspace'
+    assert 'finish the PR' in argv[argv.index('--prompt') + 1]
+    assert not {'--resume', '--session', '--session-id'} & set(argv)
+    assert 'commands' not in receipt and receipt['source_close']['status'] == 'scheduled'
+    assert scheduled == [(str(tmp_path / 'orca'), 'source-1', 'orca-id', 'repo::workspace')]
+    assert json.loads((job / 'owner.json').read_text())['owner'] == owner
+    with sqlite3.connect(tmp_path / 'board.db') as db:
+        assert db.execute('SELECT owner FROM entries').fetchall() == [(owner,)]
+    rename = json.loads((tmp_path / 'orca-rename-argv.json').read_text())
+    assert rename[rename.index('--session') + 1] == 'orca-id'
+
+
+@pytest.mark.parametrize('sid', ['source-1', 'neighbor-0', 'neighbor-1', '', None, 'has spaces'])
+def test_nonfresh_or_unknown_destination_never_renames_or_closes(local_handoff, monkeypatch,
+                                                               tmp_path, sid):
+    invoke, scheduled = local_handoff
+    _source(monkeypatch, neighbors=2)
+    launch = json.loads(json.dumps(NATIVE_LAUNCH))
+    launch['result']['launch']['worktreeId'] = 'repo::workspace'
+    launch['result']['launch']['outcome']['sessionId'] = sid
+    monkeypatch.setenv('FAKE_ORCA_REPLY', json.dumps(launch))
+    code, receipt = invoke('codex', 'handoff')
+    assert code != 0 and receipt['ok'] is False
+    assert not scheduled and not (tmp_path / 'orca-rename-argv.json').exists()
+
+
+@pytest.mark.parametrize(('snapshot', 'exit_code'), [
+    ('not JSON', '0'), ('{}', '0'), ('{"ok":false}', '0'),
+    ('{"ok":true,"result":{"agents":[],"truncated":true}}', '0'),
+    ('{"ok":true,"result":{"agents":[],"truncated":false}}', '1'),
+])
+def test_incomplete_snapshot_stops_before_transfers(local_handoff, owned_task, tmp_path,
+                                                   monkeypatch, snapshot, exit_code):
+    invoke, scheduled = local_handoff
+    job, journal, board = owned_task
+    monkeypatch.setenv('FAKE_ORCA_AGENTS', snapshot)
+    monkeypatch.setenv('FAKE_ORCA_LIST_EXIT', exit_code)
+    code, receipt = invoke('claude', '--task-id', 'demo', '--board-id', 'record')
+    assert code != 0 and receipt['ok'] is False
+    assert not scheduled and not (tmp_path / 'orca-argv.json').exists()
+    assert not (job / 'owner.json').exists() and not journal.exists()
+    assert 'claude:old' in board('ls')
+
+
+@pytest.mark.parametrize('fault', ['delivery', 'reused', 'board-conflict'])
+def test_failed_handoff_keeps_source_open(local_handoff, owned_task, native_chat,
+                                         tmp_path, monkeypatch, fault):
+    invoke, scheduled = local_handoff
+    job, _, board = owned_task
+    owner = native_chat('codex', installed=True)
+    _source(monkeypatch, 'claude', neighbors=1)
+    if fault == 'board-conflict':
+        board('register', '--kind', 'codex-session', '--id', owner, '--owner', 'claude:other')
+    elif fault == 'delivery':
+        reply = json.loads(os.environ['FAKE_ORCA_REPLY'])
+        reply['result']['prompt']['outcome'] = 'not-delivered'
+        monkeypatch.setenv('FAKE_ORCA_REPLY', json.dumps(reply))
+    else:
+        snapshot = json.loads(os.environ['FAKE_ORCA_AGENTS'])
+        snapshot['result']['agents'][1]['orcaSessionId'] = 'orca-id'
+        monkeypatch.setenv('FAKE_ORCA_AGENTS', json.dumps(snapshot))
+    code, receipt = invoke('codex', 'handoff', '--task-id', 'demo', '--board-id', 'record')
+    assert code != 0 and receipt['ok'] is False
+    assert not scheduled and not (tmp_path / 'orca-rename-argv.json').exists()
+    assert all(receipt['rollback'][key]['ok'] for key in ('hw-run', 'hw-board'))
+    assert json.loads((job / 'owner.json').read_text())['owner'] == 'claude:old'
+    with sqlite3.connect(tmp_path / 'board.db') as db:
+        assert db.execute("SELECT owner FROM entries WHERE id='record'").fetchone() == ('claude:old',)
+
+
+def test_dry_run_does_not_close_or_contact_neighbors(local_handoff, tmp_path, monkeypatch):
+    invoke, scheduled = local_handoff
+    _source(monkeypatch, neighbors=24)
+    code, plan = invoke('codex', '--dry-run')
+    assert code == 0 and plan['fresh_chat'] is True and 'cap' not in plan
+    assert not scheduled and not (tmp_path / 'orca-argv.json').exists()
+
+
+@pytest.mark.parametrize('case', ['no-source', 'legacy-receipt'])
+def test_close_requires_both_chat_identities(local_handoff, monkeypatch, case):
+    invoke, scheduled = local_handoff
+    if case == 'no-source':
+        monkeypatch.setenv('FAKE_ORCA_REPLY', json.dumps(NATIVE_LAUNCH))
+    else:
+        _source(monkeypatch, neighbors=1)
+    code, receipt = invoke('codex', 'handoff')
+    assert code == 0 and receipt['source_close']['status'] == 'skipped'
+    assert not scheduled
+
+
+def test_shared_horcachat_skill_describes_fresh_chat_and_sender_close():
     skill = (ROOT / 'skills/own/horcachat/SKILL.md').read_text(encoding='utf-8')
-    assert 'не останавливается, пока адресат не подтвердил приём' in skill
-    assert 'передача владения — отдельно' in skill
-
+    assert 'fresh' in skill and 'source_close' in skill
+    assert 'hw-peers send' not in skill
 
 
 NATIVE_LAUNCH = {'ok': True, 'result': {'launch': {
@@ -1621,3 +1414,107 @@ def test_shared_horcachat_skill_describes_handoff():
     skill = (ROOT / 'skills/own/horcachat/SKILL.md').read_text(encoding='utf-8')
     assert len(skill.splitlines()) <= 120
     assert 'name: horcachat' in skill and '~/.agents/skills/handoff/SKILL.md' in skill
+
+
+def test_close_watcher_waits_for_stable_idle_and_preserves_neighbors():
+    """Exercise the actual one-shot logic with a fake clock and no Orca client."""
+    import ast
+    tree = ast.parse((ROOT / 'bin/horcachat').read_text())
+    script = next(ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
+                  and any(getattr(t, 'id', '') == 'CLOSE_WATCHER' for t in n.targets))
+    body = script[script.index('async function retire('):script.index('async function main(')]
+    program = 'const delay = async () => {};\n' + body + r"""
+import assert from "node:assert/strict"
+async function check(scenario, expected) {
+  let polls = 0
+  const closed = []
+  const source = {orcaSessionId:"src", hostId:"local", kind:"chat", state:"done", worktreeId:"w", updatedAt:7}
+  const sibling = {...source, orcaSessionId:"neighbor"}
+  const target = {...source, orcaSessionId:"dst", state:"working"}
+  const api = {async call(method, params) {
+    if (method === "agentSession.close") {
+      assert.equal(polls, 3)
+      closed.push(params.sessionId)
+      return {result:{ok:true}}
+    }
+    assert.equal(method, "agent.list")
+    polls++
+    const caller = {...source}
+    if (polls === 1 || scenario === "timeout") caller.state = "working"
+    if (polls === 3 && scenario === "changed") caller.updatedAt++
+    if (polls === 3 && scenario === "resumed") caller.state = "working"
+    if (scenario === "approval") caller.state = "waiting"
+    if (scenario === "foreign") caller.hostId = "remote"
+    const agents = [sibling]
+    if (scenario !== "lost") agents.push(polls < 3 && scenario === "slow" ? {...target, state:"starting"} : target)
+    if (!closed.length || scenario === "not_closed") agents.push(caller)
+    return {result:{agents, truncated:false}}
+  }}
+  assert.equal(await retire(api,"src","dst","w"), expected)
+  assert.deepEqual(closed, ["closed","still_open"].includes(expected) ? ["src"] : [])
+}
+await check("normal", "closed")
+await check("slow", "closed")
+await check("changed", "source_changed")
+await check("resumed", "source_not_idle")
+await check("approval", "source_not_idle")
+await check("foreign", "identity_changed")
+await check("lost", "identity_changed")
+await check("timeout", "timeout")
+await check("not_closed", "still_open")
+"""
+    subprocess.run(['node', '--input-type=module'], input=program, text=True, check=True, timeout=15)
+
+
+@pytest.mark.parametrize('case', ['local', 'worker', 'nested', 'ambiguous', 'remote', 'failure', 'untrusted'])
+def test_sender_lease_and_one_shot_start(case, tmp_path, monkeypatch):
+    import runpy
+    monkeypatch.setattr(sys, 'path', list(sys.path))
+    monkeypatch.setattr(sys, 'dont_write_bytecode', True)
+    schedule = runpy.run_path(str(ROOT / 'bin/horcachat'))['schedule_source_close']
+    import hw_run_adoption as adoption
+    from hw_run_view import SHELL_SESSION_VARS
+    for key in ['TMPDIR', 'HW_RUN_JOB_ID', 'HW_RUN_CONFINEMENT', 'ORCA_REMOTE_PAIRING',
+                'ORCA_PAIRING_CODE', *(name for name, _ in SHELL_SESSION_VARS)]:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv('ORCA_ENVIRONMENT', 'remote' if case == 'remote' else 'local')
+    monkeypatch.setenv('ORCA_AGENT_SESSION_ID', 'src')
+    monkeypatch.setenv('CODEX_THREAD_ID', 'nested' if case == 'nested' else 'native')
+    monkeypatch.setenv('HOME', str(tmp_path))
+    if case == 'worker':
+        monkeypatch.setenv('HW_RUN_JOB_ID', 'worker')
+    sdk = tmp_path / '.local/share/orca/sdk'
+    for f in ('node_modules/esbuild/bin/esbuild', 'src/cli/runtime/client.ts'):
+        (sdk / f).parent.mkdir(parents=True)
+        (sdk / f).write_text('fixture')
+    if case == 'untrusted':
+        sdk.chmod(0o777)
+    monkeypatch.setattr(adoption, 'profile_path', lambda: tmp_path)
+    monkeypatch.setattr(adoption, '_ancestors', lambda: {11: 42})
+    leases = [adoption.Identity('src', 'w', 'codex:native', 11, 42)]
+    if case == 'ambiguous':
+        leases.append(adoption.Identity('other', 'w', 'agy:other', 11, 42))
+    monkeypatch.setattr(adoption, 'identities', lambda profile, for_delivery: leases)
+    calls = []
+
+    def fake_run(args, **kw):
+        calls.append(args[0])
+        if len(calls) == 1:
+            Path(args[-1].split('=', 1)[1]).write_text('bundle')
+            return
+        assert args[0] == '/usr/bin/systemd-run'
+        assert args[-3:] == ['src', 'dst', 'w']
+        if case == 'failure':
+            raise OSError()
+        script = Path(args[-5])
+        script.unlink()
+        script.parent.rmdir()
+
+    monkeypatch.setattr(subprocess, 'run', fake_run)
+    import shutil
+    monkeypatch.setattr(shutil, 'which', lambda name: '/fake/node')
+    result = schedule('orca', 'src', 'dst', 'w')
+    assert result['status'] == {'local': 'scheduled', 'failure': 'failed',
+                                'untrusted': 'failed'}.get(case, 'skipped')
+    assert len(calls) == (2 if case in ('local', 'failure') else 0)
+    assert not list((tmp_path / '.cache/tmp').glob('horcachat-*'))

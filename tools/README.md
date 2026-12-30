@@ -571,31 +571,18 @@ hw-merge пишет заметку о первом введении. Перед 
 правила GitHub при этом не меняются, границей доверия остаётся только
 запуск `hw-merge --apply` на хосте.
 
-## horcachat: потолок оркестраторов (правило владельца 11.12)
+## Fresh chat handoffs
 
-В одном репозитории (один git common dir, все его worktree вместе) открыто
-не больше одного оркестратора каждого семейства (claude, codex,
-antigravity). Правило применяется ТОЛЬКО в эстафете `bin/horcachat`
-(круг 5: новые сессии-оркестраторы в репозитории порождает она — реплей
-транскриптов 04.12 показал 30 сессий Codex в shopware, все запущены
-шаблоном «Продолжи работу по эстафете»); прямые запуски через интерфейс
-Orca и команды оболочки не ограничиваются — разбор команд в хуке вёл в
-бесконечные круги ревью и убран.
+Use `horcachat codex|agy|claude "focus" --handoff-doc <file>`. Each handoff
+requests a new Orca Chat even when the family already has open sessions.
+The former per-repository cap is historical. No existing chat receives
+the handoff. If Orca refuses a launch, report the failure and rollback.
 
-Перед запуском нового чата horcachat спрашивает
-`tools/hw-run/wrap/orchestrator_cap.py` (`cap_decision`): место занято —
-код 3, чат не запускается и владение не передаётся; квитанция называет
-адресатов и готовую команду `hw-peers send --kind handoff [--include-idle]
-<id>` — только для адресатов, прошедших `hw_peers.send_preflight` (ровно
-те проверки, что hw-peers send до фактической отправки); без прошедших —
-«поставь задачу в очередь репозитория (GitHub issue) или продолжи сам»;
-единственная занятая — сама сессия — «оркестратор этого семейства здесь ты
-сам, продолжай в этой сессии»; долгий текст эстафеты (больше 1500 байт) —
-файл под `$XDG_STATE_HOME/hw-run/horcachat/`. Проверка не удалась — одна
-строка предупреждения в stderr и прежнее поведение (запуск); `--dry-run`
-показывает поле cap. Правило про нагрузку, не про безопасность: проверка
-идёт по снимку сессий Orca (working всегда, done — пока не старше 7200 с),
-не замок, и fail-open.
+After confirmed delivery, finish the sending turn promptly. A scheduled
+`source_close` waits for the verified sending chat to be idle and the new
+chat to be working or done. It preserves history. If the sender cannot be
+verified, leave it open. Never repeat a delivered handoff to retry closure.
+Use the unit in the receipt to check the final result in the user journal.
 
 ### Review-first rollout
 

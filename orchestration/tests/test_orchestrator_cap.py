@@ -1,4 +1,7 @@
-"""Потолок оркестраторов на репозиторий (решение владельца 11.12.2026, круг 5).
+"""Historical capacity diagnostics only. Since 2026-12-30 horcachat always
+requests a fresh chat. The original contract below describes the former policy.
+
+Потолок оркестраторов на репозиторий (решение владельца 11.12.2026, круг 5).
 
 Правило: в одном git common dir (все его worktree вместе) открыто не больше
 одного оркестратора каждого семейства (claude, codex, antigravity). Круг 5:

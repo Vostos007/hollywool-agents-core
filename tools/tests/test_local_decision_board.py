@@ -178,6 +178,12 @@ def arg(flag):
 def out(result):
     print(json.dumps({'ok': True, 'result': result}))
 
+if args == ['agent', 'list', '--json']:
+    previous = root / 'target'
+    agents = [{'orcaSessionId': previous.read_text().removeprefix('orca_session_id:')}] if previous.exists() else []
+    out({'agents': agents, 'truncated': False})
+    sys.exit()
+
 if args[:2] == ['agent', 'launch']:
     assert arg('--surface') == 'chat'
     assert arg('--agent') in ('claude', 'antigravity', 'codex')
