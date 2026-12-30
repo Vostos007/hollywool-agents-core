@@ -239,6 +239,11 @@ def assistant(text, mdl, stop="stop", unsigned=False):
 
 if mode == "json":
     note(kind="oneshot", model=model)
+    # Keep the one-shot process alive until the test has attempted the switch.
+    gate = os.environ.get("FAKE_PI_GATE")
+    deadline = time.monotonic() + 15
+    while gate and not os.path.exists(gate) and time.monotonic() < deadline:
+        time.sleep(0.02)
     out(assistant("one-shot:" + model, model))
     out({"type": "agent_end"})
     sys.exit(0)
@@ -555,12 +560,13 @@ def test_second_switch_is_refused_with_no_exceptions(swenv, monkeypatch, capsys)
     assert [s["to"] for s in result["model_switches"]] == ["glm-5.3"]
 
 
-def test_kill_switch_env_restores_one_shot_mode(swenv, monkeypatch, capsys):
+def test_kill_switch_env_restores_one_shot_mode(swenv, monkeypatch, capsys, gated_live):
     monkeypatch.setenv("HW_RUN_PI_ONESHOT", "1")
-    live = Live(swenv)
+    live = gated_live
     job = live.start()
     assert switch(job, "glm-5.3") != 0
     assert "старом режиме" in capsys.readouterr().out
+    (swenv / "release-pi").touch()
     result = live.finish()
     assert result["status"] == "ok" and result["answer"] == "one-shot:glm-5.3-flash"
     assert {r["mode"] for r in log_rows(swenv)} == {"json"}
