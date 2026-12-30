@@ -74,7 +74,7 @@ def _patch_full(monkeypatch, result=True):
     """Подставной исполнитель набора: помнит вызовы, закрывается на SHA смены."""
     calls = []
 
-    def factory(workdir, repo, sha):
+    def factory(workdir, repo, sha, *, mail_live=False):
         def run_full():
             calls.append((repo, sha))
             return {"step": "full", "repo": repo, "sha": sha, "result": result}
@@ -267,7 +267,7 @@ def test_out_records_started_at_utc_before_shift(tmp_path, monkeypatch):
     wt = _repo(tmp_path)
     full_at = {}
 
-    def factory(workdir, repo, sha):
+    def factory(workdir, repo, sha, *, mail_live=False):
         def run_full():
             full_at["at"] = time.time()
             return {"step": "full", "repo": repo, "sha": sha, "result": True}
@@ -766,3 +766,58 @@ def test_shift_prepares_pinned_shopware_comparisons_and_missing_babel():
     assert "--python %h/Dev/shopware-night/.venv/bin/python3" in bootstrap
     assert "--no-deps --only-binary=:all: --require-hashes" in bootstrap
     assert "babel==2.18.0 --hash=sha256:e2b422b277c2b9a9630c1d7903c2a00d0830c409c59ac8cae9081c92f1aeba35" in bootstrap
+
+
+@pytest.mark.parametrize("case", ["trusted", "attached", "origin", "runner", "ci", "path", "stale", "dirty", "host"])
+def test_mail_live_only_for_private_detached_main(tmp_path, monkeypatch, case):
+    wt = _repo(tmp_path, "https://github.com/Vostos007/shopware.git")
+    _git(wt, "update-ref", "refs/remotes/origin/main", "HEAD")
+    if case != "attached":
+        _git(wt, "checkout", "--detach")
+    if case == "origin":
+        _git(wt, "remote", "set-url", "origin", "https://example.org/Vostos007/shopware.git")
+    if case == "stale":
+        _git(wt, "commit", "--allow-empty", "-m", "other")
+    if case == "dirty":
+        (wt / "README.md").write_text("dirty")
+    monkeypatch.setattr(night_shift_run, "MAIL_WORKDIR", tmp_path if case == "path" else wt)
+    monkeypatch.setattr(night_shift_run.socket, "gethostname", lambda: "other" if case == "host" else "hw-work")
+    for key in list(os.environ):
+        if key in ("CI", "GITHUB_ACTIONS") or key.startswith("RUNNER_"):
+            monkeypatch.delenv(key)
+    if case == "runner":
+        monkeypatch.setenv("RUNNER_NAME", "test")
+    if case == "ci":
+        monkeypatch.setenv("CI", "1")
+    assert night_shift_run._mail_source_allowed(wt, night_shift_run.head_sha(wt)) == (case == "trusted")
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_mail_live_passes_only_config_pointer(tmp_path, monkeypatch, enabled):
+    doc = tmp_path / "docs" / "engineering" / "TESTING.md"
+    doc.parent.mkdir(parents=True)
+    doc.write_text(DOC)
+    seen = {}
+    for key in ("HW_MAIL_LIVE_CONFIG", "HW_MAIL_LIVE_SHA256", "HW_MAIL_LIVE_DIR"):
+        monkeypatch.setenv(key, "stale")
+
+    def capture(argv, cwd, env):
+        seen.update(env)
+        return subprocess.CompletedProcess(argv, 0)
+    monkeypatch.setattr(subprocess, "run", capture)
+    monkeypatch.setattr(night_shift_run, "_mail_source_allowed", lambda *_: True)
+    run = night_shift_run.build_full_executor(tmp_path, "shopware", "a" * 40, mail_live=enabled)
+    assert run()["result"] is True
+    assert "HW_MAIL_LIVE_DIR" not in seen and "HW_MAIL_LIVE_SHA256" not in seen
+    config = str(Path.home() / ".config/hw-run/shopware-mail-live/night.env")
+    assert seen.get("HW_MAIL_LIVE_CONFIG") == (config if enabled else None)
+    assert "--mail-live" in (SYSTEMD / "ci-night-shift.service").read_text()
+
+
+def test_untrusted_mail_context_never_runs_recipe(tmp_path, monkeypatch):
+    doc = tmp_path / "docs" / "engineering" / "TESTING.md"
+    doc.parent.mkdir(parents=True)
+    doc.write_text(DOC)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("untrusted suite"))
+    run = night_shift_run.build_full_executor(tmp_path, "shopware", "a" * 40, mail_live=True)
+    assert run()["result"] == "Unverified local mail fixture context"

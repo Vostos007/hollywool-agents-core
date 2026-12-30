@@ -67,7 +67,7 @@
   включая UnicodeDecodeError и OSError, — unknown этого источника, строка
   всё равно доставляется; нет started_at (старый файл) — unknown «старый
   формат»; started_at вне окна — missing; непонятная структура — unknown.
-With HW_NIGHTLY_BATCH set, check six enabled and active timers before remote
+With HW_NIGHTLY_BATCH set, check all required enabled and active timers before remote
 queries. Prefer run-status.json v1 and fall back only when absent to REPORT.md under
 ~/.local/state/hw-run/night on this host. A missing boot history can be
 recovered from that report. A failed or running service keeps its status.
@@ -209,6 +209,8 @@ BATCH_TIMERS = (
     "hw-run-night.timer",
     "ci-night-shift.timer",
     "hw-night-verdict.timer",
+    "hw-run-duties-check.timer",
+    "hollywool-night-recovery.timer",
 )
 BATCH_TIMERS_NAME = "ночные таймеры"
 # Дневной отчёт ночного цикла (пишет tools/hw-run/hw_night.py); предел чтения.
@@ -890,7 +892,7 @@ def _batch_enabled() -> bool:
 
 
 def _batch_timers_component(runner: BudgetRunner) -> dict:
-    """Одна ограниченная проверка всех шести обязательных таймеров (до
+    """Одна ограниченная проверка всех обязательных таймеров (до
     удалённых вызовов): systemctl --user show с Id, UnitFileState и
     ActiveState. Юнита нет в ответе или без свойств — unknown; выключен
     (не enabled) или не активен — красное: зелёным не бывает ни то ни другое."""

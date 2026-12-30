@@ -36,6 +36,7 @@ import argparse
 import json
 import math
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -207,7 +208,28 @@ def extract_bash_recipe(doc_path, section):
     return None
 
 
-def build_full_executor(workdir, repo, sha):
+MAIL_WORKDIR = Path.home() / "Dev/shopware-night"
+
+
+def _mail_source_allowed(workdir, sha):
+    """Route a config path only to the local detached Shopware suite.
+
+    This is a routing check, not isolation from other processes of the same UID.
+    The private test owns validation of the config and fixture hashes.
+    """
+    if (socket.gethostname() != "hw-work" or Path(workdir) != MAIL_WORKDIR
+            or Path(workdir).resolve() != MAIL_WORKDIR
+            or any(k in ("CI", "GITHUB_ACTIONS") or k.startswith("RUNNER_") for k in os.environ)):
+        return False
+    detached = subprocess.run(["git", "-C", str(workdir), "symbolic-ref", "-q", "HEAD"],
+                              capture_output=True)
+    return (detached.returncode == 1 and bool(sha)
+            and origin_url(workdir) == "https://github.com/Vostos007/shopware.git"
+            and head_sha(workdir) == sha == resolve_ref(workdir, "refs/remotes/origin/main")
+            and worktree_changes(workdir) == [])
+
+
+def build_full_executor(workdir, repo, sha, *, mail_live=False):
     """Исполнитель полного набора: одна точка входа под hw-permit."""
     def run_full():
         recipe = None
@@ -226,6 +248,13 @@ def build_full_executor(workdir, repo, sha):
         try:
             with tempfile.TemporaryDirectory(prefix="night-pycache-") as cache:
                 env = dict(os.environ, PYTHONPYCACHEPREFIX=cache)
+                for key in ("HW_MAIL_LIVE_CONFIG", "HW_MAIL_LIVE_DIR", "HW_MAIL_LIVE_SHA256"):
+                    env.pop(key, None)
+                if mail_live:
+                    if repo != "shopware" or not _mail_source_allowed(workdir, sha):
+                        return _receipt(STEP_FULL, repo, sha, "Unverified local mail fixture context")
+                    env["HW_MAIL_LIVE_CONFIG"] = str(
+                        Path.home() / ".config/hw-run/shopware-mail-live/night.env")
                 proc = subprocess.run(argv, cwd=str(workdir), env=env)
         except OSError as e:
             return _receipt(STEP_FULL, repo, sha,
@@ -279,6 +308,8 @@ def main(argv=None) -> int:
     parser.add_argument("--backup-receipt", required=True,
                         help="путь квитанции резервной копии БД (JSON, "
                              "поле timestamp, не старше 24 ч)")
+    parser.add_argument("--mail-live", action="store_true",
+                        help="Pass the private mail fixture config path to the HWwork suite")
     parser.add_argument("--apply", action="store_true",
                         help="не реализован: режим записи отдельное решение")
     parser.add_argument("--fail-on-red", action="store_true",
@@ -333,7 +364,7 @@ def main(argv=None) -> int:
         result = run_shift(
             name, sha, _RISKY,
             backup=build_backup_executor(args.backup_receipt, name, sha, now),
-            run_full=build_full_executor(workdir, name, sha),
+            run_full=build_full_executor(workdir, name, sha, mail_live=args.mail_live),
             repair=_not_implemented(STEP_REPAIR, name, sha),
             rollback=_not_implemented(STEP_ROLLBACK, name, sha),
             record=_not_implemented(STEP_RECORD, name, sha),

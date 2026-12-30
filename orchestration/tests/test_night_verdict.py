@@ -1887,12 +1887,13 @@ def batch_env(monkeypatch, _batch_env_off):
 
 BATCH_TIMERS = ("hw-nightly-dispatch.timer", "hw-nightly-dispatch-ru.timer",
                 "hw-nightly-dispatch-shopware.timer", "hw-run-night.timer",
-                "ci-night-shift.timer", "hw-night-verdict.timer")
+                "ci-night-shift.timer", "hw-night-verdict.timer",
+                "hw-run-duties-check.timer", "hollywool-night-recovery.timer")
 BATCH_TIMERS_NAME = "ночные таймеры"
 
 
 def timers_show(*rows):
-    """Блоки `systemctl --user show <шесть таймеров> -p Id -p UnitFileState
+    """Блоки `systemctl --user show <таймеры> -p Id -p UnitFileState
     -p ActiveState`: строки (юнит, UnitFileState, ActiveState)."""
     blocks = [f"Id={unit}\nUnitFileState={file_state}\nActiveState={active}"
               for unit, file_state, active in rows]
@@ -1967,7 +1968,7 @@ def test_batch_off_keeps_legacy(monkeypatch, _tmp_home):
 
 
 def test_batch_timers_one_call_before_remote(monkeypatch, _tmp_home, batch_env):
-    """Одна ограниченная проверка всех шести таймеров до удалённых вызовов."""
+    """Одна ограниченная проверка всех таймеров до удалённых вызовов."""
     batch_green(monkeypatch, _tmp_home)
     runner = with_timers(monkeypatch, make_runner(monkeypatch))
     nv.verdict(NOW)
@@ -1997,7 +1998,7 @@ def test_batch_all_green(monkeypatch, _tmp_home, batch_env):
 @pytest.mark.parametrize("unit", list(BATCH_TIMERS))
 def test_batch_each_required_timer_is_checked(monkeypatch, _tmp_home,
                                               batch_env, unit):
-    """Каждый из шести таймеров обязателен: отключён хоть один — не зелёное
+    """Каждый из таймеров обязателен: отключён хоть один — не зелёное
     с именем юнита."""
     batch_green(monkeypatch, _tmp_home)
     rows = [(u, "enabled", "active") for u in BATCH_TIMERS]
