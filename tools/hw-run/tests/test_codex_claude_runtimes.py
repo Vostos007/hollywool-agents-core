@@ -606,6 +606,7 @@ def test_review_sandbox_mounts_worktree_read_only(monkeypatch, tmp_path, cli):
         versions.mkdir(parents=True)
         binary = versions / "1.0.0"
         binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        binary.chmod(0o700)  # Match a private executable even under the service umask.
         bin_dir = home / ".local" / "bin"
         bin_dir.mkdir(parents=True)
         (bin_dir / "claude").symlink_to(binary)

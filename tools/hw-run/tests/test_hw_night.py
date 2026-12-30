@@ -3061,11 +3061,14 @@ def test_native_hw_run_json_timeout_rc1_does_not_dlq(workroot, repo, monkeypatch
     night_setup(monkeypatch, repo)
     clock = fake_clock(monkeypatch)
     add_problem_events("trouble one")
+    make_executor(monkeypatch, repo)  # The fixture repo has no baseline suite.
+    attempts = []
     inner = hw_night._run
 
     def json_timeout(argv, cwd=None, timeout=None):
         argv = [str(a) for a in argv]
         if argv[0] == "hw-timeout":
+            attempts.append(cwd)
             return 1, json.dumps({"status": "failed", "reason": "timeout"}), ""
         return inner(argv, cwd=cwd, timeout=timeout)
 
@@ -3073,6 +3076,7 @@ def test_native_hw_run_json_timeout_rc1_does_not_dlq(workroot, repo, monkeypatch
     r1 = hw_night.run_night(deadline_in="6h", worker_cmd="hw-timeout", dry_run=False, repo=str(repo))
     clock["t"] += 24 * 3600
     r2 = hw_night.run_night(deadline_in="6h", worker_cmd="hw-timeout", dry_run=False, repo=str(repo))
+    assert len(attempts) == 2
     assert r1["dlq_added"] == 0 and r2["dlq_added"] == 0
     assert not (night_dir() / "dlq.jsonl").exists()
 
