@@ -760,8 +760,8 @@ class TestLaunch:
         diff = stdin[begin:stdin.index("----- END DIFF -----")]
         assert "+++ b/g" in diff and "+2" in diff and "-1" in diff and "+1" in diff
         assert "Read" in stdin and "Grep" in stdin and "Glob" in stdin
-        assert "spawn_agent" in stdin and "1. `путь/к/файлу.py:12` · **заметка** · " in stdin
-        assert f"SHA: {world.head}" in stdin and "ВЕРДИКТ: <слово>" in stdin
+        assert "spawn_agent" in stdin and '"findings"' in stdin and '"severity"' in stdin
+        assert f'"{world.head}"' in stdin and '"verdict"' in stdin
         assert "rev-parse" not in stdin  # no shell: the reviewer is not asked to run git
         assert stdin.rstrip().endswith("проверяй сам.")  # the demand is the last thing the reviewer reads
         assert hw_review.leading_flag_token(stdin[:begin]) is None
@@ -819,20 +819,19 @@ class TestLaunch:
         assert world.git("rev-parse", "HEAD").strip() == world.head and only_failed(world)
 
     def test_the_diff_shown_is_of_the_captured_head_even_if_the_checkout_moved_before_it(self, world, monkeypatch):
-        """review712: HEAD is captured by preconditions, then another process switches the clean
-        checkout to origin/main. The diff in the prompt and its hash are the ones of the captured
-        OIDs (the feature diff), not of the commit the checkout happens to show; the receipt is
-        refused anyway (the HEAD file witness)."""
+        """review712: HEAD is captured by preconditions and verified under lock, then another
+        process switches the clean checkout to origin/main right before branch_diff. The diff in
+        the prompt and its hash are the ones of the captured OIDs (the feature diff), not of the
+        commit the checkout happens to show; the receipt is refused anyway (the HEAD file witness)."""
         main = world.git("rev-parse", "origin/main").strip()
-        real_git, moved = hw_review._git, []
+        real_diff, moved = hw_review.branch_diff, []
 
-        def git_then_move(repo, *args):
-            out = real_git(repo, *args)
-            if args == ("rev-parse", "HEAD") and not moved:  # the HEAD of preconditions: the checkout moves right after
-                moved.append(args)
+        def move_then_diff(repo, head):
+            if not moved:
+                moved.append(head)
                 world.git("checkout", "-q", "--detach", main)
-            return out
-        monkeypatch.setattr(hw_review, "_git", git_then_move)
+            return real_diff(repo, head)
+        monkeypatch.setattr(hw_review, "branch_diff", move_then_diff)
         world.before = lambda: world.git("checkout", "-q", "feat")  # back before the postconditions
         receipt, reasons = world.run()
         stdin = world.calls[0][2]
@@ -991,7 +990,8 @@ class TestLaunch:
             return None
 
         assert {subcommand(argv) for argv in git_calls} == {"rev-parse", "rev-list", "status", "diff", "config",
-                                                           "ls-tree", "cat-file", "ls-files", "show-ref"}
+                                                           "ls-tree", "cat-file", "ls-files", "show-ref",
+                                                           "symbolic-ref"}
 
     def test_git_calls_pin_reads_against_replace_refs(self, world):
         """R2 detail: all reads in hw-review (branch_diff, head/base resolution, snapshot)
@@ -1026,7 +1026,7 @@ class TestCli:
             "#!/usr/bin/env python3\nimport json, os, re, sys\nfrom pathlib import Path\n"
             "argv = sys.argv[1:]\nsession = argv[argv.index('--session-id') + 1]\n"
             "stdin_content = sys.stdin.read()\n"
-            "m = re.search(r'SHA: ([0-9a-f]{40})', stdin_content)\n"
+            "m = re.search(r'(?:\"sha\":\\s*\"|SHA:\\s*)([0-9a-f]{40})', stdin_content)\n"
             "head = m.group(1) if m else '0'*40\n"
             f"fixture = Path({str(FIXTURE)!r}).read_text(encoding='utf-8')\n"
             "text = fixture.replace('<SESSION>', session).replace('<CWD>', os.getcwd()).replace('<HEAD>', head)\n"

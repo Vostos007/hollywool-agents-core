@@ -1,4 +1,5 @@
 """П9: квитанции Codex по журналу, машинному stdout и HEAD. Все запуски подставные."""
+import contextlib
 import hashlib
 import io
 import itertools
@@ -9,6 +10,7 @@ import os
 import subprocess
 import sys
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -194,7 +196,7 @@ class TestReceiptWritten:
         assert cwd == world.repo.resolve()
         assert argv[:8] == ["codex", "exec", "-s", "read-only", "-C", str(cwd), "-c", 'approval_policy="never"']
         assert argv[-4:-2] == ["--json", "-o"] and argv[-1] == "-"
-        assert "ВЕРДИКТ:" in world.prompt_text and "SHA: " + world.head in world.prompt_text
+        assert '"verdict"' in world.prompt_text and f'"{world.head}"' in world.prompt_text
         assert world.prompt_text.count(world.head) >= 1 and len(world.prompt_text.splitlines()) >= 3
         assert not Path(argv[-2]).exists()  # scratch не живёт дольше запуска
         assert receipt["schema"] == hw_review.SCHEMA
@@ -479,10 +481,20 @@ class TestBriefFormAnswer:
 
     def test_demand_names_the_brief_form(self, world):
         world.run()
-        demand = " ".join(world.prompt_text.split())  # переносы строк требования не важны
-        assert "ВЕРДИКТ: <слово>" in demand
-        assert "ПРИНЯТО | ПРИНЯТО с заметками | ВОЗВРАТ" in demand
-        assert "SHA: " + world.head in demand
+        demand = " ".join(world.prompt_text.split())
+        for key in ('"verdict"', '"sha"', '"reasons"', '"findings"', '"file"', '"line"',
+                    '"severity"', '"scenario"', '"class"', '"evidence"'):
+            assert key in demand
+        assert world.head in demand
+        assert "ПРИНЯТО с заметками" in demand and "ВОЗВРАТ" in demand
+        assert "без ограждений кода" in demand
+        assert "rev-parse HEAD" in demand
+        for template in (hw_review.VERDICT_DEMAND, hw_review.CLAUDE_DEMAND):
+            rendered = template.format(head=world.head)
+            examples = [line for line in rendered.splitlines() if line.startswith('{"verdict":')]
+            assert len(examples) == 2
+            assert hw_review.parse_answer(examples[0]) == ("accept", "ПРИНЯТО с заметками", world.head)
+            assert hw_review.parse_answer(examples[1]) == ("return", "ВОЗВРАТ", world.head)
 
 
 class TestJsonVerdictAndDuration:
@@ -507,18 +519,32 @@ class TestJsonVerdictAndDuration:
         assert receipt["sha"] == world.head
         assert isinstance(receipt["duration_s"], (int, float)) and receipt["duration_s"] >= 0
 
-    @pytest.mark.parametrize("severity", ["blocking", "NOTE"])
-    def test_json_accept_with_blocking_or_uppercase_note_becomes_return(self, world, severity):
+    def test_json_accept_with_blocking_becomes_return(self, world):
+        world.answer = json.dumps({
+            "verdict": "ПРИНЯТО",
+            "sha": world.head,
+            "reasons": ["проверил"],
+            "findings": [self._finding(severity="blocking")],
+        }, ensure_ascii=False)
+        receipt, reasons = world.run()
+        assert reasons == [] and receipt is not None
+        assert receipt["verdict"] == "return"
+        assert receipt["verdict_text"] == "ПРИНЯТО"
+
+    @pytest.mark.parametrize("severity", ["NOTE", "BLOCKING", "warning"])
+    def test_json_unknown_or_uppercase_severity_is_rejected_without_return_mark(self, world, severity):
         world.answer = json.dumps({
             "verdict": "ПРИНЯТО",
             "sha": world.head,
             "reasons": ["проверил"],
             "findings": [self._finding(severity=severity)],
         }, ensure_ascii=False)
+        assert hw_review.parse_answer(world.answer) == (None, None, None)
         receipt, reasons = world.run()
-        assert reasons == [] and receipt is not None
-        assert receipt["verdict"] == "return"
-        assert receipt["verdict_text"] == "ПРИНЯТО"
+        assert receipt is None and reasons
+        assert not hw_review.return_mark_path(world.repo, world.head).exists()
+        branch_ref = hw_review._current_branch_ref(world.repo)
+        assert branch_ref and not hw_review.branch_return_dir(world.repo, branch_ref).exists()
 
     def test_json_return_with_blocking_finding_is_return(self, world):
         world.answer = json.dumps({
@@ -676,7 +702,7 @@ class TestCli:
         checkout = world.calls[0][1]
         assert world.calls[0][0][:6] == ["codex", "exec", "-s", "read-only", "-C", str(checkout)]
         assert not checkout.exists() and str(checkout) not in world.git("worktree", "list")
-        assert "ВЕРДИКТ:" in world.prompt_text and "SHA: " + world.head in world.prompt_text
+        assert '"verdict"' in world.prompt_text and f'"{world.head}"' in world.prompt_text
         receipt = hw_review.load_receipt(hw_review.receipt_path(world.state, world.repo, world.head))
         assert not world.sessions.exists()  # no dependence on temporary Codex state
         assert Path(receipt["journal"]).is_file()
@@ -728,7 +754,7 @@ class TestHelperThreads:
         world.run()
         demand = world.prompt_text
         assert "spawn_agent" in demand
-        assert "1. `путь/к/файлу.py:12` · **заметка** · " in demand
+        assert '"findings"' in demand and '"file": "путь/к/файлу.py"' in demand
         assert hw_review.leading_flag_token(demand) is None
 
 
@@ -792,7 +818,8 @@ class TestRoundTwoFindings:
     def test_demand_warns_that_a_poison_word_turns_a_note_blocking(self, world):
         world.run()
         demand = " ".join(world.prompt_text.split())
-        assert "«блокирующ…»" in demand and "считается блокирующей находкой" in demand
+        assert 'severity (ровно "note" в нижнем регистре или "blocking")' in demand
+        assert "Любое другое значение severity, пустые поля, лишние или дублирующиеся ключи отклоняют ответ." in demand
         assert hw_review.leading_flag_token(world.prompt_text) is None
 
 
@@ -1445,7 +1472,7 @@ class TestReview712Findings:
         git_calls = [argv for argv in calls if argv[0] == "git"]
         assert git_calls and all(argv[1:4] == ["-c", "core.fsmonitor=false", "--no-replace-objects"] for argv in git_calls)
         subcommands = {argv[4] if argv[4] != "-c" else argv[6] for argv in git_calls}
-        assert subcommands == {"rev-parse", "rev-list", "status", "config", "ls-tree", "ls-files", "show-ref", "diff"}
+        assert subcommands == {"rev-parse", "rev-list", "status", "config", "ls-tree", "ls-files", "show-ref", "diff", "symbolic-ref"}
         status = next(argv for argv in git_calls if "status" in argv)
         assert status[4:6] == ["-c", "submodule.recurse=false"]
         assert "--ignore-submodules=all" in status
@@ -1861,17 +1888,367 @@ class TestNightRoundChoice:
                                  author_families=["glm"], round_choice="fix: одна ошибка")
         assert world.calls == [] and "origin/main" in str(caught.value)
 
-    def test_day_round_choice_does_not_lift_the_limit(self, world, monkeypatch):
+    def test_day_round_choice_runs_r3_and_records_the_field(self, world, monkeypatch):
         _branch_with_returns(world)
-        problem = hw_review.daytime_return_problem(world.repo, risks=[],
-                                                   round_choice="fix: одна ошибка", now=DAY)
-        assert problem is not None and "третий и следующие круги" in problem
-        monkeypatch.setattr(hw_review, "is_daytime", lambda now=None: True)
-        with pytest.raises(hw_review.DayGateRefusal):
+        for choice in ("fix: закрыл одну настоящую ошибку", "narrow: убрал вторую половину правки"):
+            problem = hw_review.daytime_return_problem(world.repo, risks=[],
+                                                       round_choice=choice, now=DAY)
+            assert problem is None
+            monkeypatch.setattr(hw_review, "is_daytime", lambda now=None: True)
+            receipt, reasons = hw_review.run_review(world.repo, world.brief, runner=world.runner,
+                                                    state_dir=world.state, sessions_dir=world.sessions,
+                                                    author_families=["glm"], round_choice=choice)
+            assert receipt is not None and reasons == []
+            assert receipt["round_choice"] == choice and "day_override" not in receipt
+            assert len(world.calls) == 1
+            world.calls.clear()
+
+    @pytest.mark.parametrize("is_day", [True, False], ids=["day", "night"])
+    def test_three_returns_hard_stop_24x7_even_with_round_choice_or_day_override(self, world, monkeypatch, is_day):
+        _branch_with_returns(world, returns=3)
+        monkeypatch.setattr(hw_review, "is_daytime", lambda now=None: is_day)
+        now = DAY if is_day else NIGHT
+        for kw in (
+            {},
+            {"round_choice": "fix: ещё попытка"},
+            {"round_choice": "narrow: сузил"},
+            {"risks": ["prod"], "day_override": "прод упал"},
+        ):
+            problem = hw_review.daytime_return_problem(world.repo, now=now, **kw)
+            assert problem is not None and "потолок трёх возвратов" in problem
+        with pytest.raises(hw_review.DayGateRefusal) as caught:
             hw_review.run_review(world.repo, world.brief, runner=world.runner,
                                  state_dir=world.state, sessions_dir=world.sessions,
-                                 author_families=["glm"], round_choice="fix: одна ошибка")
+                                 author_families=["glm"], review_risks=["prod"],
+                                 round_choice="fix: ещё попытка")
+        assert world.calls == [] and "R4+" in str(caught.value)
+
+    def test_three_returns_owner_request_lifts_hard_stop(self, world, monkeypatch):
+        _branch_with_returns(world, returns=3)
+        monkeypatch.setattr(hw_review, "is_daytime", lambda now=None: True)
+        receipt, reasons = hw_review.run_review(world.repo, world.brief, runner=world.runner,
+                                                state_dir=world.state, sessions_dir=world.sessions,
+                                                author_families=["glm"],
+                                                owner_request="доделай R4")
+        assert receipt is not None and reasons == [] and len(world.calls) == 1
+        assert receipt["day_override"] == "просьба владельца: доделай R4"
+
+    def test_rebase_keeps_branch_return_count_and_new_branch_starts_at_zero(self, world):
+        base0 = world.head
+        world.git("switch", "-qc", "feat/rebased")
+        _branch_with_returns(world, returns=2)
+        world.git("switch", "-qc", "main-next", base0)
+        (world.repo / "main_file").write_text("upstream\n")
+        world.git("add", "main_file")
+        world.git("commit", "-qm", "upstream")
+        new_base = world.git("rev-parse", "HEAD").strip()
+        world.git("update-ref", "refs/remotes/origin/main", new_base)
+        world.git("switch", "-q", "feat/rebased")
+        world.git("rebase", "-q", new_base)
+        assert hw_review.count_branch_returns(world.repo) == 2
+        problem = hw_review.daytime_return_problem(world.repo, risks=[], now=DAY)
+        assert problem is not None and "2 возврата" in problem
+        # Другая ветка от той же базы получает чистый счёт
+        world.git("switch", "-qc", "feat/other", new_base)
+        (world.repo / "other").write_text("x\n")
+        world.git("add", "other")
+        world.git("commit", "-qm", "other")
+        assert hw_review.count_branch_returns(world.repo) == 0
+
+    def test_isolated_review_records_branch_return_across_rebase(self, world):
+        base0 = world.head
+        world.git("switch", "-qc", "feat/iso")
+        world.git("update-ref", "refs/remotes/origin/main", base0)
+        for i in range(2):
+            (world.repo / "f").write_text(f"iso-{i}\n")
+            world.git("add", "f")
+            world.git("commit", "-qm", f"iso {i}")
+            world.head = world.git("rev-parse", "HEAD").strip()
+            world.answer = json.dumps({
+                "verdict": "ВОЗВРАТ",
+                "sha": world.head,
+                "reasons": ["поломка"],
+                "findings": [{"file": "f", "line": 1, "severity": "blocking",
+                              "scenario": "s", "class": "logic", "evidence": "e"}],
+            }, ensure_ascii=False)
+            def iso_runner(argv, cwd, stdin, job):
+                world.journal_cwd = str(cwd)
+                return world.runner(argv, cwd, stdin, job)
+            receipt, reasons = hw_review.run_isolated_review(
+                world.repo, world.brief, runner=iso_runner, state_dir=world.state,
+                sessions_dir=world.sessions, author_families=["glm"])
+            assert receipt is not None and receipt["verdict"] == "return" and reasons == []
+        world.git("switch", "-qc", "upstream-iso", base0)
+        (world.repo / "u").write_text("up\n")
+        world.git("add", "u")
+        world.git("commit", "-qm", "up")
+        new_base = world.git("rev-parse", "HEAD").strip()
+        world.git("update-ref", "refs/remotes/origin/main", new_base)
+        world.git("switch", "-q", "feat/iso")
+        world.git("rebase", "-q", new_base)
+        assert hw_review.count_branch_returns(world.repo) == 2
+
+    @pytest.mark.parametrize("bad_case", ["bad_json", "bad_schema", "wrong_branch", "extra_file", "symlink"])
+    def test_corrupt_branch_return_journal_refuses_fail_closed(self, world, bad_case):
+        world.git("switch", "-qc", "feat/corrupt")
+        _branch_with_returns(world, returns=1)
+        bdir = hw_review.branch_return_dir(world.repo, "refs/heads/feat/corrupt")
+        bdir.mkdir(parents=True, exist_ok=True)
+        if bad_case == "bad_json":
+            (bdir / (uuid.uuid4().hex + ".json")).write_text("{broken", encoding="utf-8")
+        elif bad_case == "bad_schema":
+            (bdir / (uuid.uuid4().hex + ".json")).write_text(json.dumps({
+                "schema": 99, "branch": "refs/heads/feat/corrupt",
+                "sha": world.head, "recorded_at": "2026-12-30T08:00:00+00:00"}), encoding="utf-8")
+        elif bad_case == "wrong_branch":
+            (bdir / (uuid.uuid4().hex + ".json")).write_text(json.dumps({
+                "schema": 1, "branch": "refs/heads/other",
+                "sha": world.head, "recorded_at": "2026-12-30T08:00:00+00:00"}), encoding="utf-8")
+        elif bad_case == "extra_file":
+            (bdir / "junk.txt").write_text("x", encoding="utf-8")
+        elif bad_case == "symlink":
+            target = world.repo.parent / "target.json"
+            target.write_text("{}", encoding="utf-8")
+            (bdir / (uuid.uuid4().hex + ".json")).symlink_to(target)
+        with pytest.raises(hw_review.DayGateRefusal):
+            hw_review.count_branch_returns(world.repo)
+
+    def test_detached_head_refuses_fail_closed(self, world, monkeypatch):
+        _branch_with_returns(world, returns=2)
+        world.git("checkout", "-q", "--detach", world.head)
+        created = []
+        real_checkout = hw_review.review_checkout
+
+        @contextlib.contextmanager
+        def spy_checkout(repo, head):
+            created.append(head)
+            with real_checkout(repo, head) as path:
+                yield path
+
+        monkeypatch.setattr(hw_review, "review_checkout", spy_checkout)
+        with pytest.raises(hw_review.DayGateRefusal, match="detached HEAD"):
+            hw_review.count_branch_returns(world.repo)
+        with pytest.raises(hw_review.DayGateRefusal, match="detached HEAD"):
+            hw_review.run_isolated_review(
+                world.repo, world.brief, runner=world.runner, state_dir=world.state,
+                sessions_dir=world.sessions, author_families=["glm"])
+        assert created == [] and world.calls == []
+
+    def test_explicit_none_author_branch_never_rereads_author_repo(self, world, monkeypatch):
+        world.git("switch", "-qc", "feat/clean-after-detach")
+
+        def fail_branch(repo):
+            raise AssertionError("_current_branch_ref must not be called when author_branch=None")
+
+        monkeypatch.setattr(hw_review, "_current_branch_ref", fail_branch)
+        with pytest.raises(hw_review.DayGateRefusal, match="detached HEAD"):
+            hw_review.run_review(
+                world.repo, world.brief, runner=world.runner, state_dir=world.state,
+                sessions_dir=world.sessions, author_repo=world.repo, author_branch=None,
+                author_families=["glm"])
         assert world.calls == []
+
+    @pytest.mark.parametrize("when", ["preconditions", "lock", "after_gate"])
+    def test_branch_switch_before_launch_refuses_direct_run_review(self, world, monkeypatch, when):
+        world.git("switch", "-qc", "feat/clean-direct")
+        base_head = world.head
+        world.git("branch", "feat/returned-direct", base_head)
+        world.git("switch", "-q", "feat/returned-direct")
+        _branch_with_returns(world, returns=3)
+        world.git("reset", "--hard", "-q", base_head)
+        world.git("switch", "-q", "feat/clean-direct")
+
+        if when == "preconditions":
+            real_fn = hw_review.preconditions
+
+            def switch_then_pre(repo, brief):
+                world.git("switch", "-q", "feat/returned-direct")
+                return real_fn(repo, brief)
+
+            monkeypatch.setattr(hw_review, "preconditions", switch_then_pre)
+        elif when == "after_gate":
+            real_fn = hw_review.daytime_return_problem
+
+            def switch_after_gate(*args, **kwargs):
+                problem = real_fn(*args, **kwargs)
+                assert problem is None
+                world.git("switch", "-q", "feat/returned-direct")
+                return problem
+
+            monkeypatch.setattr(hw_review, "daytime_return_problem", switch_after_gate)
+        else:
+            real_fn = hw_review.acquire_worktree_lock
+
+            def switch_then_lock(repo, head):
+                world.git("switch", "-q", "feat/returned-direct")
+                return real_fn(repo, head)
+
+            monkeypatch.setattr(hw_review, "acquire_worktree_lock", switch_then_lock)
+
+        receipt, reasons = hw_review.run_review(
+            world.repo, world.brief, runner=world.runner, state_dir=world.state,
+            sessions_dir=world.sessions, author_families=["glm"])
+        assert receipt is None and world.calls == []
+        assert any("ветка сменились" in r for r in reasons)
+
+    @pytest.mark.parametrize("symlink_level", ["root", "local_state"])
+    def test_broken_state_root_symlink_refuses_fail_closed(self, world, monkeypatch, tmp_path, symlink_level):
+        _branch_with_returns(world, returns=1)
+        if symlink_level == "root":
+            fake_root = tmp_path / "broken-root"
+            fake_root.symlink_to(tmp_path / "missing-target")
+        else:
+            local_dir = tmp_path / "home" / ".local"
+            local_dir.mkdir(parents=True)
+            (local_dir / "state").symlink_to(tmp_path / "missing-target")
+            fake_root = local_dir / "state" / "hw-review"
+        monkeypatch.setattr(hw_review, "canonical_state_dir", lambda: fake_root)
+        with pytest.raises(hw_review.DayGateRefusal):
+            hw_review.count_branch_returns(world.repo)
+
+    @pytest.mark.parametrize("bad_case", [
+        "schema_bool", "schema_float", "extra_key", "bad_recorded_at", "naive_recorded_at"
+    ])
+    def test_strict_branch_return_record_validation(self, world, bad_case):
+        world.git("switch", "-qc", "feat/strict-rec")
+        _branch_with_returns(world, returns=1)
+        bdir = hw_review.branch_return_dir(world.repo, "refs/heads/feat/strict-rec")
+        bdir.mkdir(parents=True, exist_ok=True)
+        rec = {
+            "schema": 1,
+            "branch": "refs/heads/feat/strict-rec",
+            "sha": world.head,
+            "recorded_at": "2026-12-30T08:00:00+00:00",
+        }
+        if bad_case == "schema_bool":
+            rec["schema"] = True
+        elif bad_case == "schema_float":
+            rec["schema"] = 1.0
+        elif bad_case == "extra_key":
+            rec["extra"] = "junk"
+        elif bad_case == "bad_recorded_at":
+            rec["recorded_at"] = "not-a-timestamp"
+        elif bad_case == "naive_recorded_at":
+            rec["recorded_at"] = "2026-12-30T08:00:00"
+        (bdir / (uuid.uuid4().hex + ".json")).write_text(json.dumps(rec), encoding="utf-8")
+        with pytest.raises(hw_review.DayGateRefusal):
+            hw_review.count_branch_returns(world.repo)
+
+    def test_branch_return_record_accepts_utc_z_timestamp(self, world):
+        world.git("switch", "-qc", "feat/z-ts")
+        base0 = world.head
+        _branch_with_returns(world, returns=1)
+        world.git("reset", "--hard", "-q", base0)
+        bdir = hw_review.branch_return_dir(world.repo, "refs/heads/feat/z-ts")
+        bdir.mkdir(parents=True, exist_ok=True)
+        rec = {
+            "schema": 1,
+            "branch": "refs/heads/feat/z-ts",
+            "sha": "a" * 40,
+            "recorded_at": "2026-12-30T08:00:00Z",
+        }
+        (bdir / (uuid.uuid4().hex + ".json")).write_text(json.dumps(rec), encoding="utf-8")
+        assert hw_review.count_branch_returns(world.repo) == 2
+
+    def test_branch_switch_before_lock_refuses_isolated_review(self, world, monkeypatch):
+        world.git("switch", "-qc", "feat/old")
+        _branch_with_returns(world, returns=3)
+        world.git("branch", "feat/clean", world.head)
+        real_acquire = hw_review.acquire_worktree_lock
+
+        def switch_then_lock(repo, head):
+            world.git("switch", "-q", "feat/clean")
+            return real_acquire(repo, head)
+
+        monkeypatch.setattr(hw_review, "acquire_worktree_lock", switch_then_lock)
+        receipt, reasons = hw_review.run_isolated_review(
+            world.repo, world.brief, runner=world.runner, state_dir=world.state,
+            sessions_dir=world.sessions, author_families=["glm"])
+        assert receipt is None and world.calls == []
+        assert any("ветка сменились" in r for r in reasons)
+
+    def test_empty_range_still_counts_unmerged_branch_returns(self, world):
+        base0 = world.head
+        world.git("switch", "-qc", "feat/dropped")
+        _branch_with_returns(world, returns=3)
+        world.git("reset", "--hard", "-q", base0)
+        assert hw_review.count_branch_returns(world.repo) == 3
+        problem = hw_review.daytime_return_problem(world.repo, risks=[], now=DAY)
+        assert problem is not None and "потолок трёх возвратов" in problem
+
+    @pytest.mark.parametrize("parent_name", ["returns", "branch-returns"])
+    def test_broken_parent_symlink_refuses_fail_closed(self, world, parent_name):
+        world.git("switch", "-qc", "feat/symparent")
+        _branch_with_returns(world, returns=1)
+        parent = hw_review._repo_state_dir(world.repo) / parent_name
+        shutil_bak = parent.with_name(parent.name + ".bak")
+        parent.rename(shutil_bak)
+        parent.symlink_to(world.repo.parent / "missing-target")
+        with pytest.raises(hw_review.DayGateRefusal):
+            hw_review.count_branch_returns(world.repo)
+
+    @pytest.mark.parametrize("bad_case", ["empty", "wrong_sha", "extra_file", "unreadable", "symlink"])
+    def test_corrupt_commit_return_mark_refuses_fail_closed(self, world, bad_case):
+        shas = _branch_with_returns(world, returns=1)
+        sha_dir = hw_review.return_mark_path(world.repo, shas[0])
+        target = None
+        if bad_case == "empty":
+            (sha_dir / uuid.uuid4().hex).write_text("", encoding="utf-8")
+        elif bad_case == "wrong_sha":
+            (sha_dir / uuid.uuid4().hex).write_text("b" * 40 + "\n", encoding="utf-8")
+        elif bad_case == "extra_file":
+            (sha_dir / "junk.txt").write_text(shas[0] + "\n", encoding="utf-8")
+        elif bad_case == "unreadable":
+            target = sha_dir / uuid.uuid4().hex
+            target.write_text(shas[0] + "\n", encoding="utf-8")
+            target.chmod(0o000)
+        elif bad_case == "symlink":
+            fake = world.repo.parent / "mark.txt"
+            fake.write_text(shas[0] + "\n", encoding="utf-8")
+            (sha_dir / uuid.uuid4().hex).symlink_to(fake)
+        try:
+            with pytest.raises(hw_review.DayGateRefusal):
+                hw_review.count_branch_returns(world.repo)
+        finally:
+            if target is not None:
+                target.chmod(0o600)
+
+    def test_count_branch_returns_ignores_git_dir_for_repo_name(self, world, monkeypatch, tmp_path):
+        _branch_with_returns(world, returns=2)
+        clone = tmp_path / "other-clone-name"
+        subprocess.run(["git", "clone", "-q", str(world.repo), str(clone)], check=True)
+        monkeypatch.setenv("GIT_DIR", str(clone / ".git"))
+        monkeypatch.setenv("GIT_WORK_TREE", str(world.repo))
+        assert hw_review.count_branch_returns(world.repo) == 2
+
+    def test_legacy_text_receipt_remains_valid_and_json_reason_is_not_poisoned(self, world):
+        legacy = {
+            "schema": hw_review.SCHEMA,
+            "sha": world.head,
+            "verdict": "accept",
+            "verdict_text": "ПРИНЯТО с заметками",
+            "answer": f"ВЕРДИКТ: ПРИНЯТО с заметками\nSHA: {world.head}\n1. `a.py:1` · **заметка** · старая квитанция\n",
+        }
+        assert hw_review.receipt_problem(legacy) is None
+        world.answer = json.dumps({
+            "verdict": "ПРИНЯТО с заметками",
+            "sha": world.head,
+            "reasons": ["свёртка вердиктов не удалась — цитата в заметке"],
+            "findings": [{"file": "a.py", "line": 1, "severity": "note",
+                          "scenario": "текст", "class": "text", "evidence": "факт"}],
+        }, ensure_ascii=False)
+        receipt, reasons = world.run()
+        assert receipt is not None and reasons == [] and receipt["verdict"] == "accept"
+        broken_return = json.dumps({
+            "verdict": "ВОЗВРАТ",
+            "sha": world.head,
+            "reasons": ["сломанный формат"],
+            "findings": [{}],
+        }, ensure_ascii=False)
+        world.answer = broken_return
+        receipt, reasons = world.run()
+        assert receipt is None and reasons
+        assert not hw_review.return_mark_path(world.repo, world.head).exists()
 
     def test_cli_night_round_choice_runs_and_writes_the_field(self, world, capsys, monkeypatch):
         _branch_with_returns(world)
@@ -1911,11 +2288,11 @@ class TestDaytimeReturnLimit:
         problem = hw_review.daytime_return_problem(world.repo, risks=[], now=DAY)
         assert problem is not None
         assert "2 возврата" in problem
-        assert "третий и следующие круги — ночью (23:00–07:00 Paris)" in problem
+        assert "нужен явный выбор на закрывающий 3-й круг" in problem
         monkeypatch.setattr(hw_review, "is_daytime", lambda now=None: True)
         with pytest.raises(hw_review.DayGateRefusal) as caught:
             world.run()
-        assert world.calls == [] and "третий и следующие круги" in str(caught.value)
+        assert world.calls == [] and "закрывающий 3-й круг" in str(caught.value)
 
     def test_night_after_two_returns_refuses_until_a_round_choice(self, world, monkeypatch):
         _branch_with_returns(world)
@@ -1981,10 +2358,9 @@ class TestDaytimeReturnLimit:
 
     @staticmethod
     def _check_gate(gate):
-        """Полный перебор входов решения: отказ ровно тогда, когда основание неверно, выбор
-        неверен, или возвратов два и больше без основания (днём --round-choice предела не
-        снимает, ночью — снимает). Не доказано: подлинность слов владельца, счёт отметок
-        (подставлен), разбор командной строки."""
+        """Полный перебор входов решения (24/7 R3 с выбором, жёсткий стоп R4+ без просьбы
+        владельца): отказ ровно тогда, когда основание неверно, выбор неверен, возвратов
+        ровно 2 без основания/выбора, либо возвратов 3+ без --owner-request."""
         risks_all = sorted(hw_review.DAY_OVERRIDE_RISKS + ("security", "canon", "large"))
         label = "просьба владельца:"
         texts = (None, "  ", "слова", label + " слова", "  " + label + "другое")
@@ -2000,8 +2376,8 @@ class TestDaytimeReturnLimit:
             parsed = (hw_review.parse_round_choice(choice)
                       if choice is not None else ("вид", "текст"))
             bad_choice = choice is not None and (parsed is None or not parsed[1])
-            limited = (returns >= 2 and day is None and owner is None
-                       and (now is DAY or choice is None))
+            limited = ((returns == 2 and day is None and owner is None and choice is None)
+                       or (returns >= 3 and owner is None))
             got = gate(returns, risks=risks, day_override=day, owner_request=owner,
                        round_choice=choice, now=now)
             assert (got is not None) == (bad_owner or bad_day or bad_choice or limited), (
@@ -2020,9 +2396,9 @@ class TestDaytimeReturnLimit:
             "метка сверяется с одним образцом": lambda n, **kw: real(n, **{
                 **kw, "day_override": "слова" if (kw["day_override"] or "").startswith("  просьба")
                 else kw["day_override"]}),
-            "ночь как день": lambda n, **kw: real(n, **{**kw, "now": DAY}),
-            "выбор не нужен ночью": lambda n, **kw: real(n, **{**kw, "round_choice": None}),
-            "выбор снимает день": lambda n, **kw: real(n, **{**kw, "now": NIGHT}),
+            "выбор не нужен на R3": lambda n, **kw: real(n, **{**kw, "round_choice": "fix: auto" if n == 2 and kw["round_choice"] is None else kw["round_choice"]}),
+            "выбор снимает стоп R4+": lambda n, **kw: real(2 if n >= 3 and kw["round_choice"] is not None else n, **kw),
+            "day_override снимает стоп R4+": lambda n, **kw: real(2 if n >= 3 and kw["day_override"] is not None else n, **kw),
             "неверный выбор принимается": lambda n, **kw: real(n, **{
                 **kw, "round_choice": "fix: подмена" if kw["round_choice"] is not None
                 and not (hw_review.parse_round_choice(kw["round_choice"]) or ("", ""))[1]
@@ -2059,7 +2435,7 @@ class TestDaytimeReturnLimit:
         code = hw_review.main(["--repo", str(world.repo), "--brief", str(world.brief),
                                "--author-family", "glm"])
         assert code == 2 and world.calls == []
-        assert "третий и следующие круги" in capsys.readouterr().out
+        assert "закрывающий 3-й круг" in capsys.readouterr().out
 
     def test_cli_exit_2_for_day_override_without_a_qualifying_risk(self, world, capsys, monkeypatch):
         _branch_with_returns(world)
@@ -2261,7 +2637,7 @@ class TestDaytimeReturnLimit:
         если отметку записать не удалось, публикация квитанции и не начинается."""
         world.answer = f"ВЕРДИКТ: ВОЗВРАТ\nSHA: {world.head}\n{RETURN_ANSWER}\n"
 
-        def fail(repo, sha):
+        def fail(repo, sha, *, branch):
             raise OSError("canonical state unavailable")
         monkeypatch.setattr(hw_review, "write_return_mark", fail)
         published = []
@@ -2279,12 +2655,23 @@ class TestDaytimeReturnLimit:
         before = path.read_bytes()
         world.answer = f"ВЕРДИКТ: ВОЗВРАТ\nSHA: {world.head}\n{RETURN_ANSWER}\n"
 
-        def fail(repo, sha):
+        def fail(repo, sha, *, branch):
             raise OSError("canonical state unavailable")
         monkeypatch.setattr(hw_review, "write_return_mark", fail)
         with pytest.raises(OSError):
             world.run()
         assert path.read_bytes() == before
+
+    def test_return_marks_only_the_branch_captured_at_the_gate(self, world):
+        captured = "refs/heads/feat/captured"
+        world.git("switch", "-qc", "feat/captured")
+        world.git("commit", "--allow-empty", "-qm", "candidate")
+        world.head = world.git("rev-parse", "HEAD").strip()
+        world.git("switch", "-qc", "feat/other")
+        receipt = {"sha": world.head, "verdict": "return"}
+        hw_review._publish_receipt(world.repo, world.state / "return.json", receipt, branch=captured)
+        assert len(list(hw_review.branch_return_dir(world.repo, captured).glob("*.json"))) == 1
+        assert not hw_review.branch_return_dir(world.repo, "refs/heads/feat/other").exists()
 
     def test_a_failed_receipt_withdraws_only_its_own_mark(self, world, monkeypatch):
         other = hw_review.write_return_mark(world.repo, world.head)

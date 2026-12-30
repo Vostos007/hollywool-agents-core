@@ -8,23 +8,19 @@ confined hw-run job and the native witnesses listed in the Wave C spec.
 
 The validators protect against wrong scope and incomplete tool-produced evidence,
 not deliberate forgery by the same local user who can write every artifact.
-Day window [07:00, 23:00) Europe/Paris: a third round for a branch with two ВОЗВРАТ receipts
-refuses before the reviewer (exit code 2); every ВОЗВРАТ receipt also leaves a mark in the
-canonical ~/.local/state/hw-review/<repo>/returns (the account's home from pwd, never the
-HOME variable), written just before the receipt and withdrawn if that write fails; the day count reads
-only those marks (a substituted --state hides nothing); a missing origin/main refuses the
-same way, and so does a shallow checkout. After the second return the rounds stop at night too
-(owner decision 24.12.2026): a night launch with two or more return marks refuses before the
-reviewer until the coordinator records the choice — --round-choice "narrow: <текст>" (правка
-уменьшена) or --round-choice "fix: <текст>" (закрывается одна настоящая ошибка); a night
---owner-request or a qualifying --day-override lifts the refusal too, a risk alone does not;
-the recorded choice lands in the receipt as the round_choice field, and receipts without the
-field are read as before. The day limit guards against an accidental third
-round in the ordinary flow; a deliberate bypass (another clone under a different directory
-name, deleted marks) is out of scope like forged receipts above. While a review runs, the checkout's git directory carries hw-review.lock held by
-an exclusive flock on an open file until the review ends or the process dies (#866). The
-command reviews a separate detached checkout of the exact commit and removes it afterwards,
-so work in the author's checkout does not spoil a running review (#877).
+Day/night gate (#866, #869; updated 30.12.2026): after two ВОЗВРАТ marks on a branch
+(tracked both in canonical ~/.local/state/hw-review/<repo>/returns/<sha> and, rebase-proof,
+in ~/.local/state/hw-review/<repo>/branch-returns/<hash(branch)>, using pwd never HOME),
+the closing third round runs 24/7 only with an explicit --round-choice "narrow: <текст>"
+or --round-choice "fix: <текст>" (or --owner-request / qualifying --day-override).
+After three or more return marks (R4+), review stops 24/7 until explicit --owner-request
+is provided; neither --round-choice nor --day-override lifts R4+. Missing origin/main,
+shallow checkout, or unreadable/corrupt return journals refuse before the reviewer (exit
+code 2). Prompts request one strict JSON object while parse_answer keeps reading legacy
+text receipts. While a review runs, the checkout's git directory carries hw-review.lock
+held by an exclusive flock on an open file until the review ends or the process dies (#866).
+The command reviews a separate detached checkout of the exact commit and removes it
+afterwards, so work in the author's checkout does not spoil a running review (#877).
 Run `hw-review --help` for arguments and pre-Wave-C compatibility.
 """
 
@@ -63,22 +59,29 @@ FINDING_GRAMMAR = (
     "Требования и решения владельца в брифе обязательны. Остальное, что бриф говорит о самой правке\n"
     "(«исправлено», «тесты прошли», «не блокирующее», история прежних кругов), — слова автора, а не\n"
     "доказательство: проверяй код сам, как будто видишь его впервые.\n"
-    "ВОЗВРАТ — только за блокирующую находку со\n"
-    "сценарием поломки; прочее — заметки при «ПРИНЯТО с заметками». Находки — каждая с\n"
-    "колонки 0, продолжение находки — отступ в два пробела; других строк (проза, заголовки,\n"
-    "ограды кода) в ответе не пиши. Находка пишется ровно так, одной строкой с колонки 0:\n"
-    "1. `путь/к/файлу.py:12` · **заметка** · что не так и почему\n"
-    "2. `путь/к/файлу.py:40` · **блокирующая** · сценарий поломки\n"
-    "Свободный текст под вердиктом (без «1. `путь:строка` · **…** ·») квитанции не даёт: такой ответ\n"
-    "не засчитывается вовсе. В тексте заметки не пиши слова «блокирующ…», «blocking», «вердикт», «SHA:»:\n"
-    "заметка с таким словом считается блокирующей находкой. Помощников (под-агентов, spawn_agent) не\n"
-    "запускай: проверяй сам."
+    "ВОЗВРАТ — только за блокирующую находку со сценарием поломки; прочее — заметки при\n"
+    "«ПРИНЯТО с заметками». Отвечай ТОЛЬКО одним голым JSON-объектом без ограждений кода (```),\n"
+    "заголовков и прозы до или после него. Точные ключи верхнего уровня: verdict (\"ПРИНЯТО\" |\n"
+    "\"ПРИНЯТО с заметками\" | \"ВОЗВРАТ\"), sha (40 строчных hex), reasons (непустой список\n"
+    "непустых строк), findings (список объектов; [] если находок нет). У каждого объекта в\n"
+    "findings ровно 6 ключей: file (непустая строка), line (целое >= 1), severity (ровно \"note\"\n"
+    "в нижнем регистре или \"blocking\"), scenario (непустая строка), class (непустая строка),\n"
+    "evidence (непустая строка). Любое другое значение severity, пустые поля, лишние или\n"
+    "дублирующиеся ключи отклоняют ответ.\n"
+    "Пример принятия с заметками:\n"
+    "{{\"verdict\": \"ПРИНЯТО с заметками\", \"sha\": \"{head}\", \"reasons\": [\"проверено\"], "
+    "\"findings\": [{{\"file\": \"путь/к/файлу.py\", \"line\": 12, \"severity\": \"note\", "
+    "\"scenario\": \"что не так\", \"class\": \"text\", \"evidence\": \"факт\"}}]}}\n"
+    "Пример возврата:\n"
+    "{{\"verdict\": \"ВОЗВРАТ\", \"sha\": \"{head}\", \"reasons\": [\"найдена поломка\"], "
+    "\"findings\": [{{\"file\": \"путь/к/файлу.py\", \"line\": 40, \"severity\": \"blocking\", "
+    "\"scenario\": \"вход -> неверный результат\", \"class\": \"logic\", \"evidence\": \"факт\"}}]}}\n"
+    "Помощников (под-агентов, spawn_agent) не запускай: проверяй сам."
 )
 VERDICT_DEMAND = (
-    "\n\nТребование к ответу (форма точная): строка 1 — «ВЕРДИКТ: <слово>», слово одно из\n"
-    "трёх: ПРИНЯТО | ПРИНЯТО с заметками | ВОЗВРАТ; строка 2 — «SHA: {head}». Этот SHA —\n"
-    "полный вывод git rev-parse HEAD, который ты сам выполнишь в этой папке перед ответом;\n"
-    "если твой вывод другой — ВОЗВРАТ с ним. " + FINDING_GRAMMAR
+    "\n\nТребование к ответу (форма точная): верни один JSON-объект, где \"sha\" — это полный\n"
+    "вывод git rev-parse HEAD ({head}), который ты сам выполнишь в этой папке перед ответом;\n"
+    "если твой вывод другой — \"ВОЗВРАТ\" с ним. " + FINDING_GRAMMAR
 )
 # The Claude Opus reviewer has no shell: the SHA is given to it, the diff is shown to it.
 CLAUDE_INTRO = (
@@ -90,9 +93,9 @@ CLAUDE_INTRO = (
 )
 CLAUDE_DIFF_END = "\n----- END DIFF -----"
 CLAUDE_DEMAND = (
-    "\n\nТребование к ответу (форма точная): строка 1 — «ВЕРДИКТ: <слово>», слово одно из\n"
-    "трёх: ПРИНЯТО | ПРИНЯТО с заметками | ВОЗВРАТ; строка 2 — «SHA: {head}». Этот SHA —\n"
-    "HEAD чекаута, в котором ты работаешь; он дан здесь, потому что оболочки у тебя нет. " + FINDING_GRAMMAR
+    "\n\nТребование к ответу (форма точная): верни один JSON-объект, где \"sha\" — это\n"
+    "{head} (HEAD чекаута, в котором ты работаешь; он дан здесь, потому что оболочки у тебя нет). "
+    + FINDING_GRAMMAR
 )
 
 
@@ -207,12 +210,13 @@ PARIS_TZ = ZoneInfo("Europe/Paris")
 DAY_START_HOUR = 7
 DAY_END_HOUR = 23
 DAY_RETURN_LIMIT = 2
+HARD_RETURN_LIMIT = DAY_RETURN_LIMIT + 1
 DAY_OVERRIDE_RISKS = ("prod", "money", "customer_data")
 # Метка в поле day_override квитанции: основание — прямая просьба владельца, а не риск.
 OWNER_REQUEST_PREFIX = "просьба владельца: "
-# Выбор координатора после второго возврата (решение владельца 24.12.2026): круги ревью
-# остановлены и ночью, дальше координатор записывает выбор. Виды выбора и общий текст отказа
-# с третьим путём — отложить задачу.
+# Выбор координатора после второго возврата (решение владельца 24.12.2026; круглосуточный R3
+# и жёсткий стоп R4+ 30.12.2026): после двух возвратов закрывающий 3-й круг идёт 24/7 только
+# с явным выбором; после трёх возвратов (R4+) запуск остановлен 24/7 без --owner-request.
 ROUND_CHOICE_KINDS = ("narrow", "fix")
 ROUND_CHOICE_TEXT = ("--round-choice 'narrow: <текст>' (правка уменьшена) или "
                      "--round-choice 'fix: <текст>' (закрывается одна настоящая ошибка); "
@@ -221,6 +225,23 @@ NIGHT_WINDOW_TEXT = "23:00–07:00 Paris"
 NO_ORIGIN_MAIN_TEXT = "нет origin/main: дневной предел не определить, сделай git fetch origin"
 SHALLOW_TEXT = "копия неполная (shallow): дневной предел не определить, сделай git fetch --unshallow"
 LOCK_FILENAME = "hw-review.lock"
+RETURN_MARK_NAME = re.compile(r"[0-9a-f]{32}")
+BRANCH_MARK_NAME = re.compile(r"([0-9a-f]{32})\.json")
+BRANCH_RETURN_SCHEMA = 1
+BRANCH_RETURN_LIMIT_BYTES = 4096
+_BRANCH_RETURN_KEYS = frozenset(("schema", "branch", "sha", "recorded_at"))
+_UNSET: object = object()
+
+
+def _valid_branch_return_timestamp(value: object) -> bool:
+    if not isinstance(value, str) or not value or value != value.strip():
+        return False
+    ts = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        parsed = datetime.fromisoformat(ts)
+    except ValueError:
+        return False
+    return parsed.tzinfo is not None and parsed.utcoffset() is not None
 
 
 class DayGateRefusal(Exception):
@@ -234,14 +255,6 @@ def is_daytime(now: datetime | None = None) -> bool:
     return DAY_START_HOUR <= dt.hour < DAY_END_HOUR
 
 
-RETURN_MARK_NAME = re.compile(r"[0-9a-f]{32}")
-
-
-# Переменные, которые git сам называет «локальными для репозитория» (git rev-parse
-# --local-env-vars): они переносят git-каталог, рабочее дерево, индекс, объекты, shallow и
-# конфиг. Остальные GIT_* (GIT_SSH_COMMAND, GIT_ASKPASS, GIT_TERMINAL_PROMPT…) ревьюеру нужны
-# и не трогаются (#869, заметка наблюдателя). Ключи GIT_CONFIG_KEY_n/VALUE_n идут вместе
-# с GIT_CONFIG_COUNT. GIT_NAMESPACE (не в списке git) меняет видимые ссылки — тоже убирается.
 _LOCAL_GIT_ENV_FALLBACK = (
     "GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT "
     "GIT_OBJECT_DIRECTORY GIT_DIR GIT_WORK_TREE GIT_IMPLICIT_WORK_TREE GIT_GRAFT_FILE "
@@ -265,55 +278,211 @@ def _is_repo_local_git_var(key: str, local: set[str]) -> bool:
     return key in local or key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
 
 
+def _repo_git_env() -> dict[str, str]:
+    """Окружение git без локальных для репозитория GIT_* переменных."""
+    local = repo_local_git_env()
+    return {k: v for k, v in os.environ.items() if not _is_repo_local_git_var(k, local)}
+
+
+def _current_branch_ref(repo: Path) -> str | None:
+    """Полное имя текущей ветки (refs/heads/...) или None для detached HEAD."""
+    try:
+        proc = subprocess.run(_git_argv("symbolic-ref", "--quiet", "HEAD"),
+                              cwd=repo, capture_output=True, text=True, env=_repo_git_env())
+    except OSError as exc:
+        raise DayGateRefusal("не удалось определить ветку для счёта возвратов") from exc
+    if proc.returncode == 0:
+        ref = proc.stdout.strip()
+        if ref.startswith("refs/heads/"):
+            return ref
+        raise DayGateRefusal("не удалось определить ветку для счёта возвратов")
+    if proc.returncode == 1:
+        return None
+    raise DayGateRefusal("не удалось определить ветку для счёта возвратов")
+
+
+def _plain_repo_name(repo: Path) -> str:
+    """Имя репозитория по git-common-dir с очищенным от локальных GIT_* окружением."""
+    try:
+        proc = subprocess.run(
+            _git_argv("rev-parse", "--path-format=absolute", "--git-common-dir"),
+            cwd=repo, capture_output=True, text=True, env=_repo_git_env(),
+        )
+    except OSError as exc:
+        raise DayGateRefusal("не удалось определить репозиторий для счёта возвратов") from exc
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise DayGateRefusal("не удалось определить репозиторий для счёта возвратов")
+    return Path(proc.stdout.strip()).resolve().parent.name
+
+
+def _repo_state_dir(repo: Path) -> Path:
+    return canonical_state_dir() / _plain_repo_name(repo)
+
+
+def _check_state_dir_node(path: Path) -> None:
+    """Fail-closed проверка узла каталога отметок (is_symlink до exists ловит битые ссылки)."""
+    if path.is_symlink():
+        raise DayGateRefusal("журнал возвратов ветки повреждён")
+    if path.exists() and not path.is_dir():
+        raise DayGateRefusal("журнал возвратов ветки повреждён")
+
+
 def return_mark_path(repo: Path, sha: str) -> Path:
     """Папка отметок возврата коммита: только каноническая папка ~/.local/state/hw-review
     (домашний каталог учётной записи из pwd, не HOME), независимо от --state (#869, круг 2).
     Каждая квитанция ВОЗВРАТ кладёт в неё свой файл: два возврата одного коммита — две
     отметки, вторая не затирает первую (#869, круг 4, находка 1)."""
-    return canonical_state_dir() / repo_name(repo) / "returns" / sha
+    return _repo_state_dir(repo) / "returns" / sha
 
 
-def write_return_mark(repo: Path, sha: str) -> Path:
-    """Отметка дневного счёта возвратов: пишется непосредственно перед каждой квитанцией
+def branch_return_dir(repo: Path, branch_ref: str) -> Path:
+    """Каноническая папка rebase-устойчивых отметок возврата для одной ветки."""
+    key = hashlib.sha256(branch_ref.encode("utf-8", "surrogateescape")).hexdigest()[:32]
+    return _repo_state_dir(repo) / "branch-returns" / key
+
+
+def _is_ancestor_of_origin_main(repo: Path, sha: str, *, base: str | None = None) -> bool:
+    """True, если sha уже является предком refs/remotes/origin/main."""
+    env = _repo_git_env()
+    if base is None:
+        proc = subprocess.run(_git_argv("show-ref", "--verify", "--hash", f"refs/remotes/{CLAUDE_DIFF_BASE}"),
+                              cwd=repo, capture_output=True, text=True, env=env)
+        if proc.returncode != 0:
+            return False
+        base = proc.stdout.strip()
+    check = subprocess.run(_git_argv("merge-base", "--is-ancestor", sha, base),
+                           cwd=repo, capture_output=True, text=True, env=env)
+    return check.returncode == 0
+
+
+def _write_branch_return_mark(repo: Path, sha: str, mark_id: str, branch_ref: str | None) -> Path | None:
+    """Пишет rebase-устойчивую запись возврата по имени ветки, если ветка известна и sha не в origin/main."""
+    if not branch_ref or _is_ancestor_of_origin_main(repo, sha):
+        return None
+    folder = branch_return_dir(repo, branch_ref)
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    payload = json.dumps({
+        "schema": BRANCH_RETURN_SCHEMA,
+        "branch": branch_ref,
+        "sha": sha,
+        "recorded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }, ensure_ascii=False, sort_keys=True) + "\n"
+    return _atomic_write(folder / f"{mark_id}.json", payload.encode("utf-8"), mode=0o600)
+
+
+def write_return_mark(repo: Path, sha: str, *, branch: str | None = None) -> Path:
+    """Отметка счёта возвратов: пишется непосредственно перед каждой квитанцией
     ВОЗВРАТ (_publish_receipt снимает её, если запись квитанции упала), и подмена
-    --state счёт не обнуляет и не прячет (#869, круг 2; круг 3, заметка 6)."""
+    --state счёт не обнуляет и не прячет (#869, круг 2; круг 3, заметка 6).
+    Также дублируется в branch-returns/<hash(branch)>, если repo не в detached HEAD."""
     folder = return_mark_path(repo, sha)
     folder.mkdir(parents=True, exist_ok=True)
-    return _atomic_write(folder / uuid.uuid4().hex, sha.encode("ascii") + b"\n")
+    mark_id = uuid.uuid4().hex
+    commit_mark = _atomic_write(folder / mark_id, sha.encode("ascii") + b"\n")
+    try:
+        branch_ref = branch if branch is not None else _current_branch_ref(repo)
+        if branch_ref:
+            _write_branch_return_mark(repo, sha, mark_id, branch_ref)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            commit_mark.unlink()
+        raise
+    return commit_mark
 
 
-def count_branch_returns(repo: Path) -> int:
-    """Сколько коммитов этой ветки (строго origin/main..HEAD) имеют отметку возврата в
-    канонической папке ~/.local/state/hw-review/<repo>/returns (домашний каталог учётной
-    записи из pwd, не HOME): счёт не зависит от переданной папки квитанций (--state /
-    HW_REVIEW_STATE) — подмена её ничего не прячет (#869, круг 2). Нет origin/main
-    (rev-list падает) — DayGateRefusal: дневной предел не определён (#869-2); ночью счёт
-    тоже читается (решение владельца 24.12.2026), отказ тот же."""
-    # Переменные GIT_* (GIT_SHALLOW_FILE, GIT_DIR, GIT_OBJECT_DIRECTORY…) не наследуются:
-    # они сократили бы диапазон без ошибки (#869, круг 5, находка 1).
-    local = repo_local_git_env()
-    env = {k: v for k, v in os.environ.items() if not _is_repo_local_git_var(k, local)}
+def _return_word(returns: int) -> str:
+    return "возврата" if returns % 10 in (2, 3, 4) and returns % 100 not in (12, 13, 14) else "возвратов"
+
+
+def count_branch_returns(repo: Path, *, branch: str | None = None) -> int:
+    """Сколько возвратов насчитывает ветка (объединение отметок в canonical
+    returns/<sha>/<uuid> для origin/main..HEAD и rebase-устойчивых записей в
+    branch-returns/<hash(branch)>/<uuid>.json для sha вне origin/main). Счёт не
+    зависит от --state / HW_REVIEW_STATE / HOME и локальных GIT_* переменных.
+    Устаревшие отметки, записанные до появления branch-returns, лежат только в
+    returns/<sha> и не переживают первый rebase. Detached HEAD, пустой или битый
+    журнал, симлинк (включая битый на любом уровне), посторонний файл, неверный SHA
+    внутри отметки, отсутствие origin/main или shallow-копия — DayGateRefusal."""
+    env = _repo_git_env()
 
     def git_plain(*args: str) -> str:
         proc = subprocess.run(_git_argv(*args), cwd=repo, capture_output=True, text=True, env=env)
         if proc.returncode != 0:
             raise DayGateRefusal(NO_ORIGIN_MAIN_TEXT)
         return proc.stdout.strip()
-    # точная ссылка через show-ref --verify: ни локальная ветка origin/main, ни ветка
-    # refs/heads/refs/remotes/origin/main её не подменяют (#869, круги 4 и 5, находка 2)
-    # shallow-копия прячет предков с отметками без ошибки: отказ, а не неполный счёт
-    # (#869, круг 7, находка 1)
+
     if git_plain("rev-parse", "--is-shallow-repository") != "false":
         raise DayGateRefusal(SHALLOW_TEXT)
     base = git_plain("show-ref", "--verify", "--hash", f"refs/remotes/{CLAUDE_DIFF_BASE}")
-    branch = set(git_plain("rev-list", f"{base}..HEAD").split())
-    marks = return_mark_path(repo, "x").parent
-    if not branch or not marks.is_dir():
-        return 0
-    # только конечные имена отметок (uuid4.hex): недописанный .tmp-* после гибели процесса
-    # не считается (#869, круг 5, заметка 3)
-    return sum(sum(1 for m in (marks / sha).iterdir() if m.is_file() and RETURN_MARK_NAME.fullmatch(m.name))
-               for sha in branch if (marks / sha).is_dir())
+    branch_shas = set(git_plain("rev-list", f"{base}..HEAD").split())
+    branch_ref = branch if branch is not None else _current_branch_ref(repo)
+    if not branch_ref:
+        raise DayGateRefusal(
+            "detached HEAD: ветка не определена — переключись на ветку для проверки счёта возвратов"
+        )
+    mark_ids: set[str] = set()
+    state_root = canonical_state_dir()
+    repo_state = state_root / _plain_repo_name(repo)
+    try:
+        if state_root.parts[-3:] == (".local", "state", "hw-review"):
+            _check_state_dir_node(state_root.parent.parent)
+            _check_state_dir_node(state_root.parent)
+        _check_state_dir_node(state_root)
+        _check_state_dir_node(repo_state)
+        marks = repo_state / "returns"
+        _check_state_dir_node(marks)
+        if marks.exists():
+            for sha in branch_shas:
+                sha_dir = marks / sha
+                _check_state_dir_node(sha_dir)
+                if not sha_dir.exists():
+                    continue
+                for entry in sha_dir.iterdir():
+                    if entry.name.startswith(".tmp-"):
+                        continue
+                    if entry.is_symlink() or not RETURN_MARK_NAME.fullmatch(entry.name):
+                        raise DayGateRefusal("журнал возвратов ветки повреждён")
+                    raw = _read_regular(entry, limit=128)
+                    if raw.decode("utf-8").strip() != sha:
+                        raise DayGateRefusal("журнал возвратов ветки повреждён")
+                    mark_ids.add(entry.name)
+    except DayGateRefusal:
+        raise
+    except (OSError, UnicodeDecodeError) as exc:
+        raise DayGateRefusal("журнал возвратов ветки повреждён") from exc
+
+    key = hashlib.sha256(branch_ref.encode("utf-8", "surrogateescape")).hexdigest()[:32]
+    branch_root = repo_state / "branch-returns"
+    bdir = branch_root / key
+    try:
+        _check_state_dir_node(branch_root)
+        _check_state_dir_node(bdir)
+        if bdir.exists():
+            for entry in bdir.iterdir():
+                if entry.name.startswith(".tmp-"):
+                    continue
+                match = BRANCH_MARK_NAME.fullmatch(entry.name)
+                if not match or entry.is_symlink():
+                    raise DayGateRefusal("журнал возвратов ветки повреждён")
+                raw = _read_regular(entry, limit=BRANCH_RETURN_LIMIT_BYTES)
+                rec = json.loads(raw.decode("utf-8"), object_pairs_hook=hw_verdict._json_pairs,
+                                 parse_constant=hw_verdict._no_constant)
+                if (not isinstance(rec, dict)
+                        or set(rec.keys()) != _BRANCH_RETURN_KEYS
+                        or type(rec.get("schema")) is not int
+                        or rec["schema"] != BRANCH_RETURN_SCHEMA
+                        or rec.get("branch") != branch_ref
+                        or not isinstance(rec.get("sha"), str)
+                        or not FULL_SHA_RE.fullmatch(rec["sha"])
+                        or not _valid_branch_return_timestamp(rec.get("recorded_at"))):
+                    raise DayGateRefusal("журнал возвратов ветки повреждён")
+                if not _is_ancestor_of_origin_main(repo, rec["sha"], base=base):
+                    mark_ids.add(match.group(1))
+    except DayGateRefusal:
+        raise
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise DayGateRefusal("журнал возвратов ветки повреждён") from exc
+    return len(mark_ids)
 
 
 def parse_round_choice(value: str) -> tuple[str, str] | None:
@@ -328,22 +497,15 @@ def parse_round_choice(value: str) -> tuple[str, str] | None:
 
 def daytime_return_problem(repo: Path, *, risks=(), day_override: str | None = None,
                            owner_request: str | None = None, round_choice: str | None = None,
-                           now: datetime | None = None) -> str | None:
-    """Почему ревью нельзя запускать сейчас (#866, п. 2; #869-2; #869, круг 2), или None.
-    Днём [07:00, 23:00) Europe/Paris третий и следующие круги ревью ветки не запускаются:
-    после двух отметок возврата в канонической папке на коммитах origin/main..HEAD запуск
-    отказывает до вызова ревьюера; нет origin/main — тот же отказ (DayGateRefusal,
-    код 2): предел не определён. Ночью после двух и более отметок возврата запуск тоже
-    отказывает (решение владельца 24.12.2026), пока координатор не запишет выбор
-    --round-choice 'narrow: <текст>' (правка уменьшена) или 'fix: <текст>' (закрывается
-    одна настоящая ошибка); --owner-request и допустимый --day-override снимают и ночной
-    отказ, риск сам по себе — нет; не удалось посчитать возвраты — ночью тот же отказ,
-    что днём. --day-override ПРИЧИНА снимает дневной предел только вместе с --review-risk
-    из prod/money/customer_data; причина затем пишется в квитанцию (поле day_override).
-    --owner-request СЛОВА снимает предел при любом риске: владелец сам попросил дневной круг
-    (решение владельца 21.12.2026); слова пишутся туда же с меткой OWNER_REQUEST_PREFIX.
-    --round-choice дневной предел не снимает; выбор пишется в квитанцию отдельным полем
-    round_choice. Подлинность слов здесь не проверяется."""
+                           now: datetime | None = None, branch: str | None = None) -> str | None:
+    """Почему ревью нельзя запускать сейчас, или None.
+    - Меньше 2 возвратов: запуск разрешён 24/7.
+    - Ровно 2 возврата (закрывающий R3): разрешён 24/7 при явном --round-choice
+      'narrow: <текст>' / 'fix: <текст>', --owner-request или допустимом --day-override;
+      без них отказ 24/7 (DayGateRefusal, код 2).
+    - 3 и более возвратов (R4+): жёсткий стоп 24/7 — ни --round-choice, ни --day-override
+      не снимают отказ; запуск возможен только по прямой просьбе владельца (--owner-request).
+    Нет origin/main, shallow-копия или повреждённый журнал — отказ 24/7."""
     if owner_request is not None and day_override is not None:
         return "--owner-request и --day-override вместе не задаются: назови одно основание"
     if owner_request is not None and not owner_request.strip():
@@ -359,20 +521,20 @@ def daytime_return_problem(repo: Path, *, risks=(), day_override: str | None = N
         parsed = parse_round_choice(round_choice)
         if parsed is None or not parsed[1]:
             return "--round-choice: назови выбор — " + ROUND_CHOICE_TEXT
-    if not is_daytime(now):
-        returns = count_branch_returns(repo)
-        if returns < DAY_RETURN_LIMIT or day_override is not None or owner_request is not None \
-                or round_choice is not None:
-            return None
-        word = "возврата" if returns % 10 in (2, 3, 4) and returns % 100 not in (12, 13, 14) else "возвратов"
-        return (f"круги ревью после второго возврата остановлены и ночью ({NIGHT_WINDOW_TEXT}): "
-                f"на ветке уже {returns} {word} — запиши выбор: {ROUND_CHOICE_TEXT}")
-    returns = count_branch_returns(repo)
-    if returns < DAY_RETURN_LIMIT or day_override is not None or owner_request is not None:
+    returns = count_branch_returns(repo) if branch is None else count_branch_returns(repo, branch=branch)
+    if returns < DAY_RETURN_LIMIT:
         return None
-    word = "возврата" if returns % 10 in (2, 3, 4) and returns % 100 not in (12, 13, 14) else "возвратов"
-    return (f"дневной предел кругей ревью: на ветке уже {returns} {word} — "
-            f"третий и следующие круги — ночью ({NIGHT_WINDOW_TEXT})")
+    word = _return_word(returns)
+    if returns >= HARD_RETURN_LIMIT:
+        if owner_request is not None:
+            return None
+        return (f"потолок трёх возвратов (R4+ остановлен 24/7): на ветке уже {returns} {word} — "
+                "задача откладывается (PR остаётся открытым); новый круг возможен только по "
+                "прямой просьбе владельца (--owner-request)")
+    if round_choice is not None or owner_request is not None or day_override is not None:
+        return None
+    return (f"после двух возвратов нужен явный выбор на закрывающий 3-й круг: "
+            f"на ветке уже {returns} {word} — запиши {ROUND_CHOICE_TEXT}")
 
 
 def worktree_lock_path(repo: Path) -> Path:
@@ -1595,9 +1757,14 @@ def _claude_real_runner(argv, cwd, stdin, env):
 def run_claude_review(repo: Path, *, runner, state_dir: Path, head: str, text: str,
                       brief_sha256: str, context: dict,
                       day_override: str | None = None,
-                      round_choice: str | None = None) -> tuple[dict | None, list[str]]:
+                      round_choice: str | None = None,
+                      branch: str | None = None,
+                      locked_head: tuple[int, int, int, int] | None = None) -> tuple[dict | None, list[str]]:
     """Claude Opus read-only review with a receipt (ADR 0006)."""
     started = time.monotonic()
+    head_file = head_identity(repo)
+    if locked_head is not None and head_file != locked_head:
+        return None, ["HEAD или ветка сменились до запуска ревью"]
     try:
         diff, base = branch_diff(repo, head)
     except ReviewError as exc:
@@ -1607,7 +1774,6 @@ def run_claude_review(repo: Path, *, runner, state_dir: Path, head: str, text: s
         return None, [f"branch diff {CLAUDE_DIFF_BASE}...HEAD is over {CLAUDE_DIFF_MAX_BYTES} bytes ({size}): "
                       "review a smaller change"]
     session_id = str(uuid.uuid4())
-    head_file = head_identity(repo)
     failed_dir = Path(state_dir) / repo_name(repo) / "failed"  # the name is read now: after the run git may not answer
     with tempfile.TemporaryDirectory(prefix="hw-review-snapshot-") as snapshot_dir:
         snapshot_path = Path(snapshot_dir).resolve()
@@ -1664,7 +1830,7 @@ def run_claude_review(repo: Path, *, runner, state_dir: Path, head: str, text: s
                 write_evidence(stream_file, out.encode("utf-8"))
                 if hashlib.sha256(stream_file.read_bytes()).hexdigest() != facts["stream_sha256"]:
                     raise OSError("published evidence does not hash to stream_sha256")
-                _publish_receipt(repo, receipt_file, receipt)
+                _publish_receipt(repo, receipt_file, receipt, branch=branch)
             except OSError as exc:
                 return refused([f"receipt not written: evidence publication failed: {exc}"])
             return receipt, []
@@ -1693,6 +1859,7 @@ def _return_finding_in_body(body: list[str]) -> bool:
 
 
 _JSON_FINDING_KEYS = frozenset(("file", "line", "severity", "scenario", "class", "evidence"))
+_JSON_SEVERITIES = frozenset(("note", "blocking"))
 
 
 def _valid_json_finding(finding: object) -> bool:
@@ -1702,6 +1869,8 @@ def _valid_json_finding(finding: object) -> bool:
         val = finding.get(key)
         if not isinstance(val, str) or not val.strip():
             return False
+    if finding["severity"] not in _JSON_SEVERITIES:
+        return False
     line = finding.get("line")
     return type(line) is int and line >= 1
 
@@ -1828,7 +1997,8 @@ def _answer_problem(answer: str, head: str, sha: str | None) -> str:
     try:
         parsed = hw_verdict.parse_verdict(answer or "")
     except (hw_verdict.VerdictError, RecursionError):
-        return f"ответ без вердикта по форме (строка 1 «ВЕРДИКТ: …», строка 2 «SHA: {head}»)"
+        return (f'ответ без вердикта по форме (нужен JSON {{"verdict": "...", '
+                f'"sha": "{head}", "reasons": [...], "findings": [...]}})')
     # reasons hw_verdict на JSON-пути — текст самого ответа: на JSON-ответе диагностика
     # «строка N» текстовой грамматики не применяется, а длина цифр ограничена до int().
     reasons = [str(r) for r in parsed.get("reasons") or []]
@@ -1870,19 +2040,29 @@ def write_receipt(path: Path, receipt: dict) -> Path:
     return _atomic_write(path, payload.encode("utf-8"))
 
 
-def _publish_receipt(repo: Path, path: Path, receipt: dict) -> Path:
-    """Отметка дневного счёта пишется раньше квитанции ВОЗВРАТ: пока отметки нет, прежняя
+def _publish_receipt(repo: Path, path: Path, receipt: dict, *, branch: str | None = None) -> Path:
+    """Отметка счёта возвратов пишется раньше квитанции ВОЗВРАТ: пока отметки нет, прежняя
     квитанция этого коммита не тронута, а новой не бывает без отметки (#880). Упавшая
-    публикация снимает свою отметку (#869, круг 3, заметка 6). Прерывание (Ctrl+C) или смерть
-    процесса отметку не снимает: квитанция уже могла выйти, поэтому счёт бывает завышен на
-    один, но не занижен."""
-    mark = write_return_mark(repo, receipt["sha"]) if receipt.get("verdict") == "return" else None
+    публикация снимает свою отметку (и запись в branch-returns, #869, круг 3, заметка 6).
+    Прерывание (Ctrl+C) или смерть процесса отметку не снимает: квитанция уже могла выйти,
+    поэтому счёт бывает завышен на один, но не занижен."""
+    mark = None
+    branch_mark = None
+    if receipt.get("verdict") == "return":
+        branch_ref = branch if branch is not None else _current_branch_ref(repo)
+        folder = branch_return_dir(repo, branch_ref) if branch_ref else None
+        mark = write_return_mark(repo, receipt["sha"], branch=branch_ref or "")
+        if folder is not None:
+            branch_mark = folder / f"{mark.name}.json"
     try:
         return write_receipt(path, receipt)
     except Exception:
         if mark is not None:
             with contextlib.suppress(OSError):
                 mark.unlink()
+        if branch_mark is not None:
+            with contextlib.suppress(OSError):
+                branch_mark.unlink()
         raise
 
 
@@ -2778,10 +2958,14 @@ def _evidence_bytes(evidence: dict) -> bytes | None:
 def run_confined_review(repo: Path, *, state_dir: Path, head: str, text: str, brief_sha256: str,
                         kind: str, context: dict, exact_authors=(),
                         day_override: str | None = None,
-                        round_choice: str | None = None) -> tuple[dict | None, list[str]]:
+                        round_choice: str | None = None,
+                        branch: str | None = None,
+                        locked_head: tuple[int, int, int, int] | None = None) -> tuple[dict | None, list[str]]:
     started = time.monotonic()
     agent, cli = HW_RUN_REVIEWERS[kind]
     head_file = head_identity(repo)
+    if locked_head is not None and head_file != locked_head:
+        return None, ["HEAD или ветка сменились до запуска ревью"]
     common = git_common_dir(repo)
     with tempfile.TemporaryDirectory(prefix="hwr-") as directory:
         prompt = Path(directory) / "prompt"
@@ -2857,7 +3041,7 @@ def run_confined_review(repo: Path, *, state_dir: Path, head: str, text: str, br
     write_evidence(_hw_run_evidence_path(path, digest), data)
     if problem := _hw_run_evidence_problem(receipt, state_dir=state_dir, repo=repo):
         return None, [problem]
-    _publish_receipt(repo, path, receipt)
+    _publish_receipt(repo, path, receipt, branch=branch)
     if exact_authors and exact_authors == context["author_jobs"]:
         _journal_exact_authors(job, head, exact_authors)
     return receipt, []
@@ -3103,11 +3287,12 @@ def m1_hint(repo: Path, head: str, *, script: Path | None = None, timeout: float
 def run_review(repo: Path, brief: Path, *, runner, state_dir: Path, sessions_dir: Path | None = None,
                reviewer: str = CODEX_REVIEWER, day_override: str | None = None,
                owner_request: str | None = None, round_choice: str | None = None,
-               author_repo: Path | None = None,
+               author_repo: Path | None = None, author_branch: str | None | object = _UNSET,
                **authorship) -> tuple[dict | None, list[str]]:
-    """Ревью одного чекаута. Дневной предел кругей, ночной отказ без --round-choice и
-    неверное --day-override поднимают DayGateRefusal (main() отвечает кодом 2, #866,
-    п. 2); на время ревью в git-каталоге копии стоит hw-review.lock (#866, п. 3)."""
+    """Ревью одного чекаута. Порог возвратов (R3 24/7 с --round-choice, стоп R4+ 24/7
+    без --owner-request) и неверное --day-override поднимают DayGateRefusal (main()
+    отвечает кодом 2, #866, п. 2); на время ревью в git-каталоге копии стоит
+    hw-review.lock (#866, п. 3)."""
     if reviewer not in REVIEWERS:
         raise ReviewError(f"unknown reviewer: one of {', '.join(REVIEWERS)}")
     # Ревью идёт по --repo, а не по окружению: локальные для репозитория переменные git
@@ -3118,6 +3303,13 @@ def run_review(repo: Path, brief: Path, *, runner, state_dir: Path, sessions_dir
     for key in [k for k in os.environ if _is_repo_local_git_var(k, local)]:
         del os.environ[key]
     repo = Path(repo).resolve()
+    target = author_repo or repo
+    pre_head_id = None
+    pre_branch = None
+    if author_branch is _UNSET:
+        with contextlib.suppress(ReviewError, OSError, DayGateRefusal):
+            pre_head_id = head_identity(target)
+            pre_branch = _current_branch_ref(target)
     head, text, brief_sha256, reasons = preconditions(repo, Path(brief))
     if reasons:
         return None, reasons
@@ -3139,26 +3331,38 @@ def run_review(repo: Path, brief: Path, *, runner, state_dir: Path, sessions_dir
     if lock_problem:
         return None, [lock_problem]
     try:
-        # счёт возвратов — под замком: возврат, опубликованный соседним ревью этой копии
-        # между проверкой и захватом, не проходит мимо предела (#869, круг 4, находка 3)
+        # счёт возвратов и проверка неизменности HEAD/ветки — под замком: возврат или
+        # переключение ветки между проверкой и захватом не проходят мимо предела (#869, круг 4)
+        if author_branch is _UNSET:
+            now_head_id = head_identity(target)
+            now_branch = _current_branch_ref(target)
+            now_head = _git(target, "rev-parse", "HEAD")
+            if (now_head != head
+                    or (pre_head_id is not None and now_head_id != pre_head_id)
+                    or now_branch != pre_branch):
+                return None, ["HEAD или ветка сменились до запуска ревью"]
+            branch_ref = now_branch if now_branch is not None else ""
+        else:
+            branch_ref = author_branch if author_branch is not None else ""
+        locked_head = now_head_id if author_branch is _UNSET and target == repo else head_identity(repo)
         if problem := daytime_return_problem(repo, risks=context["declared_risks"],
                                              day_override=day_override, owner_request=owner_request,
-                                             round_choice=round_choice):
+                                             round_choice=round_choice, branch=branch_ref):
             raise DayGateRefusal(problem)
         if owner_request is not None:
             day_override = OWNER_REQUEST_PREFIX + owner_request.strip()
         if reviewer == CLAUDE_REVIEWER:
             return run_claude_review(repo, runner=runner, state_dir=state_dir, head=head, text=text,
                                      brief_sha256=brief_sha256, context=context, day_override=day_override,
-                                     round_choice=round_choice)
+                                     round_choice=round_choice, branch=branch_ref, locked_head=locked_head)
         if reviewer in HW_RUN_REVIEWERS:
             return run_confined_review(repo, state_dir=state_dir, head=head, text=text,
                                        brief_sha256=brief_sha256, kind=reviewer, context=context,
                                        exact_authors=exact_authors, day_override=day_override,
-                                       round_choice=round_choice)
+                                       round_choice=round_choice, branch=branch_ref, locked_head=locked_head)
         return _run_codex_review(repo, runner=runner, state_dir=state_dir, sessions_dir=sessions_dir,
                                  head=head, text=text, brief_sha256=brief_sha256, context=context,
-                                 day_override=day_override, round_choice=round_choice)
+                                 day_override=day_override, round_choice=round_choice, branch=branch_ref, locked_head=locked_head)
     finally:
         lock.close()
 
@@ -3166,10 +3370,14 @@ def run_review(repo: Path, brief: Path, *, runner, state_dir: Path, sessions_dir
 def _run_codex_review(repo: Path, *, runner, state_dir: Path, sessions_dir: Path | None,
                       head: str, text: str, brief_sha256: str, context: dict,
                       day_override: str | None = None,
-                      round_choice: str | None = None) -> tuple[dict | None, list[str]]:
+                      round_choice: str | None = None,
+                      branch: str | None = None,
+                      locked_head: tuple[int, int, int, int] | None = None) -> tuple[dict | None, list[str]]:
     """Прямой запуск Codex (exec, read-only): квитанция по родному журналу и машинному stdout."""
     started = time.monotonic()
     head_file = head_identity(repo)
+    if locked_head is not None and head_file != locked_head:
+        return None, ["HEAD или ветка сменились до запуска ревью"]
     with tempfile.TemporaryDirectory(prefix="hwr-") as directory:
         job = Path(directory).resolve()
         output = job / "scratch" / "last.txt"
@@ -3248,7 +3456,7 @@ def _run_codex_review(repo: Path, *, runner, state_dir: Path, sessions_dir: Path
             write_evidence(evidence, info["_journal_data"])
             if problem := _journal_evidence_problem(receipt, repo=repo):
                 return None, [problem]
-        _publish_receipt(repo, destination, receipt)
+        _publish_receipt(repo, destination, receipt, branch=branch)
         return receipt, []
 
 
@@ -3367,6 +3575,11 @@ def run_isolated_review(repo: Path, brief: Path, **options) -> tuple[dict | None
     for key in [k for k in os.environ if _is_repo_local_git_var(k, local)]:
         del os.environ[key]
     repo = Path(repo).resolve()
+    pre_head_id = None
+    pre_branch = None
+    with contextlib.suppress(ReviewError, OSError, DayGateRefusal):
+        pre_head_id = head_identity(repo)
+        pre_branch = _current_branch_ref(repo)
     head, _, _, reasons = preconditions(repo, Path(brief))
     if reasons:
         return None, reasons
@@ -3374,8 +3587,17 @@ def run_isolated_review(repo: Path, brief: Path, **options) -> tuple[dict | None
     if problem:
         return None, [problem]
     try:
+        now_head_id = head_identity(repo)
+        author_branch = _current_branch_ref(repo)
+        now_head = _git(repo, "rev-parse", "HEAD")
+        if now_head != head or (pre_head_id is not None and now_head_id != pre_head_id) or author_branch != pre_branch:
+            return None, ["HEAD или ветка сменились до запуска ревью"]
+        if not author_branch:
+            raise DayGateRefusal(
+                "detached HEAD: ветка не определена — переключись на ветку для проверки счёта возвратов"
+            )
         with review_checkout(repo, head) as checkout:
-            return run_review(checkout, brief, author_repo=repo, **options)
+            return run_review(checkout, brief, author_repo=repo, author_branch=author_branch, **options)
     finally:
         lock.close()
 
@@ -3388,16 +3610,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--reviewer", choices=REVIEWERS, default=CODEX_REVIEWER,
                         help="codex (по умолчанию) и claude-opus запускаются напрямую; остальные через hw-run")
     parser.add_argument("--day-override", metavar="REASON", default=None,
-                        help="причина дневного третьего круга ревью: только вместе с --review-risk "
-                             "из prod/money/customer_data; пишется в квитанцию (#866)")
+                        help="причина закрывающего 3-го круга (R3): только вместе с --review-risk "
+                             "из prod/money/customer_data; не снимает стоп R4+; пишется в квитанцию (#866)")
     parser.add_argument("--owner-request", metavar="WORDS", default=None,
-                        help="дословная просьба владельца провести этот круг днём (любой риск); "
-                             "только если владелец попросил сам; пишется в квитанцию")
+                        help="дословная просьба владельца провести этот круг (единственный способ "
+                             "снять стоп R4+ при любом риске); только если владелец попросил сам; "
+                             "пишется в квитанцию")
     parser.add_argument("--round-choice", metavar="CHOICE", default=None,
-                        help="выбор координатора после второго возврата (снимает только ночной "
-                             "отказ): 'narrow: <текст>' (правка уменьшена) или "
-                             "'fix: <текст>' (закрывается одна настоящая ошибка); "
-                             "пишется в квитанцию отдельным полем round_choice")
+                        help="выбор координатора на закрывающий 3-й круг (R3 24/7, не снимает стоп "
+                             "R4+): 'narrow: <текст>' (правка уменьшена) или 'fix: <текст>' "
+                             "(закрывается одна настоящая ошибка); пишется в квитанцию отдельным "
+                             "полем round_choice")
     add_author_args(parser)
     args = parser.parse_args(argv)
     state = args.state or default_state_dir()
