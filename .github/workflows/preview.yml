@@ -205,7 +205,9 @@ jobs:
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: preview-shard-${{ matrix.shard }}-${{ github.run_attempt }}
+          # A partial retry replaces only this shard in the same workflow run.
+          name: preview-shard-${{ matrix.shard }}
+          overwrite: true
           path: ${{ runner.temp }}/shard-${{ matrix.shard }}.json
           if-no-files-found: error
           retention-days: 1
@@ -320,9 +322,9 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         if: github.event_name != 'schedule' && needs.shard.result == 'success'
         with:
-          pattern: preview-shard-*-${{ github.run_attempt }}
+          pattern: preview-shard-*
           path: ${{ runner.temp }}/shards
-          merge-multiple: true
+          merge-multiple: false
       - name: Verify matrix shards
         if: github.event_name != 'schedule'
         env:
@@ -347,7 +349,11 @@ jobs:
           expected_sha = os.environ.get("GITHUB_SHA", "")
           expected_run_id = os.environ.get("GITHUB_RUN_ID", "")
           expected_attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "")
-          if not (expected_sha and expected_run_id and expected_attempt):
+          def valid_attempt(value):
+              return (isinstance(value, str) and value.isascii() and value.isdecimal()
+                      and not value.startswith("0"))
+
+          if not (expected_sha and expected_run_id and valid_attempt(expected_attempt)):
               sys.exit("Missing GitHub run identity environment variables")
 
           paths = subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0")
@@ -362,8 +368,8 @@ jobs:
           seen = set()
           covered_suites = set()
           for idx in range(shard_total):
-              report_file = shards_dir / f"shard-{idx}.json"
-              if not report_file.is_file() or report_file.is_symlink():
+              report_file = shards_dir / f"preview-shard-{idx}" / f"shard-{idx}.json"
+              if report_file.parent.is_symlink() or not report_file.is_file() or report_file.is_symlink():
                   sys.exit(f"Missing shard report: {report_file.name}")
               try:
                   data = json.loads(report_file.read_text(encoding="utf-8"))
@@ -374,7 +380,8 @@ jobs:
               if (
                   data.get("sha") != expected_sha
                   or data.get("run_id") != expected_run_id
-                  or data.get("run_attempt") != expected_attempt
+                  or not valid_attempt(data.get("run_attempt"))
+                  or int(data["run_attempt"]) > int(expected_attempt)
                   or data.get("shard_index") != idx
                   or data.get("shard_total") != shard_total
               ):

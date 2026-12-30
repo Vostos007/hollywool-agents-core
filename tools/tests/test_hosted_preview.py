@@ -132,6 +132,10 @@ def test_nightly_scope(tmp_path, duplicate):
     ("missing_report", False, "Missing shard report"),
     ("bad_sha", False, "identity mismatch"),
     ("bad_attempt", False, "identity mismatch"),
+    ("partial_rerun", True, "TOTAL_UNIQUE_CASES=10"),
+    ("rerun_wrong_run", False, "identity mismatch"),
+    ("rerun_zero", False, "identity mismatch"),
+    ("rerun_wrong_sha", False, "identity mismatch"),
     ("bad_duration", False, "Invalid duration_s"),
     ("bad_suite_list", False, "suite mismatch"),
     ("zero_case_suite", False, "zero executed cases"),
@@ -197,6 +201,24 @@ def test_matrix_shards_and_aggregator_verify_reports_and_nodeids(tmp_path, mode,
         "SHARD_TOTAL": "4",
         "SHARDS_DIR": str(shards_dir),
     })
+    if mode.startswith("rerun_") or mode == "partial_rerun":
+        verify_env["GITHUB_RUN_ATTEMPT"] = "2"
+        # Only one shard ran again. Its newer report replaces that shard alone.
+        newest = shards_dir / "shard-2.json"
+        updated = json.loads(newest.read_text())
+        updated["run_attempt"] = "2"
+        newest.write_text(json.dumps(updated))
+        if mode.startswith("rerun_"):
+            previous = shards_dir / "shard-0.json"
+            data = json.loads(previous.read_text())
+            data.update({"rerun_wrong_run": {"run_id": "5678"},
+                         "rerun_zero": {"run_attempt": "0"},
+                         "rerun_wrong_sha": {"sha": "c" * 40}}[mode])
+            previous.write_text(json.dumps(data))
+    for report in shards_dir.glob("shard-*.json"):
+        folder = shards_dir / ("preview-" + report.stem)
+        folder.mkdir()
+        report.rename(folder / report.name)
     agg = subprocess.run(["bash", "-c", VERIFY_RUN], env=verify_env, cwd=repo,
                          capture_output=True, text=True, check=False)
     assert (agg.returncode == 0) == ok, agg.stdout + agg.stderr
@@ -233,3 +255,16 @@ def test_shard_cleanup_handles_unreadable_dirs_without_following_symlinks(tmp_pa
                             capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
     assert victim.read_text(encoding="utf-8") == "safe"
+
+
+def test_retry_replaces_only_the_rerun_shard_in_the_same_run():
+    upload, = [step["with"] for step in SHARD_JOB["steps"]
+               if step.get("uses", "").startswith("actions/upload-artifact@")]
+    download, = [step["with"] for step in RESULT_JOB["steps"]
+                 if step.get("uses", "").startswith("actions/download-artifact@")]
+    assert upload["name"] == "preview-shard-" + "${{ matrix.shard }}"
+    assert upload["overwrite"] is True
+    assert upload["if-no-files-found"] == "error"
+    assert download["pattern"] == "preview-shard-*"
+    assert download["merge-multiple"] is False
+    assert "run-id" not in download
