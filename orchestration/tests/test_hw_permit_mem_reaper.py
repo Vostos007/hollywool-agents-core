@@ -9,6 +9,7 @@ import importlib.util
 import io
 import json
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -209,9 +210,13 @@ def test_cli_no_slot_flag(hw, monkeypatch):
 def _holder_process() -> subprocess.Popen:
     """Родитель + ребёнок с PDEATHSIG; родитель печатает pid ребёнка."""
     code = (
-        "import os, subprocess, sys, time\n"
-        f"p = subprocess.Popen([sys.executable, '-c', {PDEATHSIG_CHILD!r}])\n"
-        "print(p.pid, flush=True)\n"
+        "import os, signal, subprocess, sys, time\n"
+        f"p = subprocess.Popen([sys.executable, '-c', {PDEATHSIG_CHILD!r}], stdout=subprocess.DEVNULL)\n"
+        # Slot creation precedes SIGSTOP. Announce readiness only after the kernel reports the stop.
+        "pid, status = os.waitpid(p.pid, os.WUNTRACED)\n"
+        "if not os.WIFSTOPPED(status) or os.WSTOPSIG(status) != signal.SIGSTOP:\n"
+        "    sys.exit('holder child did not stop')\n"
+        "os.write(1, (str(pid) + chr(10)).encode('ascii'))\n"
         "time.sleep(300)\n"
     )
     return subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE)
@@ -238,15 +243,11 @@ def _holder_gone(index: int, timeout: float = 5.0) -> bool:
 
 
 def _child_pid_of(holder: subprocess.Popen) -> int:
-    deadline = time.monotonic() + 10
-    holder.stdout.flush()
-    line = ""
-    while time.monotonic() < deadline:
-        line = holder.stdout.readline().decode().strip()
-        if line:
-            break
-        time.sleep(0.05)
-    assert line, "родитель не сообщил pid ребёнка"
+    poller = select.poll()
+    poller.register(holder.stdout, select.POLLIN)
+    assert poller.poll(10_000), "Timed out waiting for the holder child to stop"
+    line = os.read(holder.stdout.fileno(), 64)
+    assert line.endswith(b"\n") and line[:-1].isdigit(), "Holder failed to report a stopped child"
     return int(line)
 
 
