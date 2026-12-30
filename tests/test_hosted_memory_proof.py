@@ -248,6 +248,9 @@ def test_other_context_never_requests_proof(proof, monkeypatch, key):
         "sibling_mode",
         "missing_sibling",
         "linked_sibling",
+        "cap_same",
+        "cap_changed",
+        "cap_private",
         "extra_module",
         "root_shadow",
         "tests_shadow",
@@ -351,6 +354,14 @@ def test_wrappers_require_a_full_push(proof, change, monkeypatch):
                 "sha": "a" * 40,
             }
         )
+    if change.startswith("cap_"):
+        cap = root / "tools/hw-run/wrap/orchestrator_cap.py"
+        cap.write_text("exported")
+        if change != "cap_private":
+            listing["tree"].append(dict(path=cap.relative_to(root).as_posix(), type="blob",
+                                        mode="100644", sha=m.blob(cap)))
+        if change == "cap_changed":
+            cap.write_text("different")
     if change == "extra_module":
         (root / m.WRAPPER_INPUTS[-1]).with_name("yaml.py").touch()
     if change == "extra_package":
@@ -491,7 +502,7 @@ def test_wrappers_require_a_full_push(proof, change, monkeypatch):
         )
         return
     assert m.verified(root, fetch, wrappers=True) == (
-        change in {"pass", "installer_same", "installer_private", "hh_exact"}
+        change in {"pass", "cap_same", "installer_same", "installer_private", "hh_exact"}
     )
 
 
@@ -1094,3 +1105,42 @@ def test_snapshot_bound_to_workflow_attempt_checkout_and_run(tmp_path, monkeypat
         assert m.remaining(tmp_path, targets) == ["private.py"]
     subprocess.run(commit, check=True)
     assert m.remaining(tmp_path, targets) == targets
+
+
+@pytest.mark.parametrize("change", ["same", "unknown", "changed", "duplicate", "mode", "link",
+                                     "tree", "unmapped", "untracked", "old", "executable", "dirty_map", "linked_map"])
+def test_exported_fixture_requires_exact_proof(proof, monkeypatch, tmp_path, change):
+    import public_memory as m
+
+    name = "tests/conftest.py"
+    path = tmp_path / name
+    path.parent.mkdir(exist_ok=True)
+    path.write_text("reviewed")
+    pin = m.blob(path)
+    monkeypatch.setattr(m, "LOCAL_CONFIGS", {name: pin})
+    monkeypatch.setattr(m, "_split_map", lambda root: [] if change == "unmapped" else [(name, name)])
+    config = tmp_path / ".github/repo-split.conf"
+    config.parent.mkdir(exist_ok=True)
+    config.write_text("INCLUDE=" + name)
+    index = {".github/repo-split.conf": ("100644", m.blob(config))}
+    if change != "untracked":
+        index[name] = ("100644", pin)
+    if change == "dirty_map":
+        config.write_text("INCLUDE=" + name + "\n# changed")
+    if change == "linked_map":
+        config.rename(config.with_suffix(".copy"))
+        config.symlink_to(config.with_suffix(".copy"))
+    monkeypatch.setattr(m, "_tracked", lambda root: index)
+    entry = dict(type="tree" if change == "tree" else "blob",
+                 mode="100755" if change == "mode" else "100644",
+                 sha="0" * 40 if change == "unknown" else pin)
+    if change == "changed":
+        path.write_text("other")
+    if change == "link":
+        path.rename(path.with_suffix(".copy"))
+        path.symlink_to(path.with_suffix(".copy"))
+    if change == "executable":
+        path.chmod(0o755)
+    workflow = m.FULL_WORKFLOW if change == "old" else m.REUSE_WORKFLOW
+    entries = [entry] * (2 if change == "duplicate" else 1)
+    assert m._matching_fixture(tmp_path, name, entries, workflow) == (change == "same")

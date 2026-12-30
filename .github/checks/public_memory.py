@@ -156,7 +156,7 @@ REUSE_WORKFLOWS = (
 # Separate reviewed pins because sibling fixtures differ in the public snapshot.
 LOCAL_CONFIGS = {
     # The reviewed isolation fixture returns before changing non-HH tests.
-    "tests/conftest.py": "6bc50d276fe16a24bc4269d574092d71d4cfa36c",
+    "tests/conftest.py": "c2de93e17b74e126411a5a9b4615d6e3491c2dbe",
     "install/tests/conftest.py": "756dc496feff695f52c17d70dc58d6b5ab47a3af",
 }
 COMPAT_SIBLING_HOSTED = {
@@ -294,6 +294,27 @@ def _executed(fetch, lock, run_id, event):
     return False
 
 
+def _matching_fixture(root, name, entries, workflow):
+    """Only credit an explicitly exported, reviewed fixture in the matrix."""
+    if workflow != REUSE_WORKFLOW or len(entries) != 1:
+        return False
+    entry = entries[0]
+    pin = LOCAL_CONFIGS[name]
+    if (entry["type"], entry["mode"], entry["sha"]) != ("blob", "100644", pin):
+        return False
+    path = root / name
+    config = root / ".github/repo-split.conf"
+    tracked = _tracked(root) or {}
+    return bool(
+        config.resolve() == config and config.is_file()
+        and tracked.get(".github/repo-split.conf") == ("100644", blob(config))
+        and (name, name) in (_split_map(root) or ())
+        and tracked.get(name) == ("100644", pin)
+        and path.resolve() == path and path.is_file()
+        and not path.stat().st_mode & 0o111 and blob(path) == pin
+    )
+
+
 def verified(root, fetch=get, *, wrappers=False, chat=False, cli=False,
              capture=None, pinned=None):
     if chat and not wrappers:
@@ -386,8 +407,8 @@ def verified(root, fetch=get, *, wrappers=False, chat=False, cli=False,
             path = root / (directory + config)
             name = directory + config
             if name == "tests/conftest.py" and name in LOCAL_CONFIGS:
-                # Private only. The exact local blob and real path are checked below.
-                if any(entry["path"] == name for entry in listing["tree"]):
+                entries = [e for e in listing["tree"] if e["path"] == name]
+                if entries and not _matching_fixture(root, name, entries, lock["workflow_blob"]):
                     return False
                 continue
             if path.exists() or path.is_symlink() or name in public:
@@ -517,10 +538,6 @@ def verified(root, fetch=get, *, wrappers=False, chat=False, cli=False,
                 or public[name]["mode"] != "100644"
             ):
                 return False
-        # Reviewed private-only names cannot shadow imports used by these suites.
-        private_only = {
-            "tools/hw-run/wrap/orchestrator_cap.py",
-        }
         for directory in {name.rsplit("/", 1)[0] for name in WRAPPER_INPUTS}:
             names = set()
             for item in (root / directory).iterdir():
@@ -532,7 +549,7 @@ def verified(root, fetch=get, *, wrappers=False, chat=False, cli=False,
                     return False
                 names.add(directory + "/" + item.name)
             hosted = {name for name in public if name.startswith(directory + "/")}
-            if names - private_only != hosted:
+            if names != hosted:
                 return False
             for name in hosted:
                 if blob(root / name) != public[name]["sha"]:
