@@ -838,7 +838,7 @@ def cli_proof(tmp_path, monkeypatch):
         "gitlink",
     ],
 )
-def test_cli_credit_needs_current_main_matrix_push(cli_proof, change):
+def test_cli_credit_needs_current_main_matrix_push(cli_proof, change, monkeypatch):
     m, root, _lock, run, listing, head, push_runs, tracked = cli_proof
     name = "tools/tests/test_hw_review_cli.py"
     if change == "stale":
@@ -991,10 +991,37 @@ def test_cli_credit_needs_current_main_matrix_push(cli_proof, change):
             return run
         raise AssertionError(path)
 
-    assert m.verified(root, fetch, cli=True) == (change == "pass")
+    captured = {}
+    assert m.verified(root, fetch, cli=True, capture=captured) == (change == "pass")
+    if change != "pass":
+        assert not captured
+        return
+    assert captured == _lock
+    # The second shard may start after a new public export.
+    head["commit"]["sha"] = "d" * 40
+    assert not m.verified(root, fetch, cli=True)
+
+    def pinned_fetch(path):
+        if path.startswith("actions/workflows/preview.yml/runs?branch=main&event=push&head_sha="):
+            return push_runs
+        return fetch(path)
+
+    assert m.verified(root, pinned_fetch, cli=True, pinned=captured)
+    for key, value in (("commit", "d" * 40), ("tree", "e" * 40), ("run", 9),
+                       ("workflow_blob", "f" * 40)):
+        assert not m.verified(root, pinned_fetch, cli=True, pinned={**captured, key: value})
+    run["run_attempt"] = 2
+    assert not m.verified(root, pinned_fetch, cli=True, pinned=captured)
+    run["run_attempt"] = 1
+    run["conclusion"] = "failure"
+    assert not m.verified(root, pinned_fetch, cli=True, pinned=captured)
+    run["conclusion"] = "success"
+    (root / "bin/hw-run").write_text("dirty")
+    assert not m.verified(root, pinned_fetch, cli=True, pinned=captured)
 
 
 def test_cli_credit_is_nightly_only(cli_proof, monkeypatch):
+    monkeypatch.delenv("HW_NIGHTLY_CLI_SNAPSHOT", raising=False)
     m, root, *_ = cli_proof
     for name, value in (
         ("GITHUB_REPOSITORY", "Vostos007/hollywool-agents"),
@@ -1015,3 +1042,55 @@ def test_cli_credit_is_nightly_only(cli_proof, monkeypatch):
     monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
     assert m.remaining(root, targets) == targets
     assert calls == [(False, False, True)]
+
+
+def test_snapshot_bound_to_workflow_attempt_checkout_and_run(tmp_path, monkeypatch):
+    import subprocess
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / ".github/checks"))
+    import public_memory as m
+
+    git = ["git", "-C", str(tmp_path)]
+    subprocess.run([*git, "init", "-q"], check=True)
+    commit = [*git, "-c", "user.name=CI", "-c", "user.email=ci@example.org",
+              "commit", "-qm", "test", "--allow-empty"]
+    subprocess.run(commit, check=True)
+    sha = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+    output = tmp_path / "output"
+    env = {"GITHUB_SHA": sha, "GITHUB_RUN_ID": "789", "GITHUB_RUN_ATTEMPT": "1",
+           "GITHUB_REPOSITORY": "Vostos007/hollywool-agents",
+           "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/main",
+           "GITHUB_WORKFLOW_REF": "Vostos007/hollywool-agents/.github/workflows/nightly.yml@refs/heads/main",
+           "GITHUB_OUTPUT": str(output)}
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+
+    def verify(root, *, fetch, cli, capture=None, pinned=None):
+        assert root == tmp_path and cli
+        if capture is not None:
+            capture.update(run=123)
+            return True
+        return pinned == {"run": 123}
+
+    monkeypatch.setattr(m, "verified", verify)
+    m.capture_cli(tmp_path)
+    name, snapshot = output.read_text().strip().split("=", 1)
+    assert name == "cli_snapshot"
+    key = "HW_NIGHTLY_CLI_SNAPSHOT"
+    monkeypatch.setenv(key, snapshot)
+    targets = [*m.CLI_SUITES, "private.py"]
+    assert m.remaining(tmp_path, targets) == ["private.py"]
+    for k, v in (("GITHUB_RUN_ID", "790"), ("GITHUB_RUN_ATTEMPT", "2"),
+                 ("GITHUB_SHA", "e" * 40), ("GITHUB_REF", "refs/heads/pr"),
+                 ("GITHUB_EVENT_NAME", "pull_request"), ("GITHUB_WORKFLOW_REF", "wrong"),
+                 (key, "[null,{}]"), (key, "{")):
+        with monkeypatch.context() as patch:
+            patch.setenv(k, v)
+            assert m.remaining(tmp_path, targets) == targets
+    with monkeypatch.context() as patch:
+        patch.setenv("GITHUB_RUN_ATTEMPT", "2")
+        def fresh(root, *, fetch, cli):
+            return cli
+        patch.setattr(m, "verified", fresh)
+        assert m.remaining(tmp_path, targets) == ["private.py"]
+    subprocess.run(commit, check=True)
+    assert m.remaining(tmp_path, targets) == targets

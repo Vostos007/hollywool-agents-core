@@ -132,6 +132,8 @@ def main(argv: list[str] | None = None) -> int:
         import public_memory
         targets = public_memory.remaining(ROOT, targets)
 
+    # Only the planner consumes window-check metadata. Never pass it to tests.
+    os.environ.pop("HW_NIGHTLY_CLI_SNAPSHOT", None)
     os.environ["PYTHONPATH"] = "."
     # Повторно проверяем ночное окно уже ПОСЛЕ получения слота hw_permit, прямо перед pytest.main.
     guarded_runner = (

@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 REPO = "Vostos007/hollywool-agents-core"
 SUITES = (
@@ -293,12 +294,27 @@ def _executed(fetch, lock, run_id, event):
     return False
 
 
-def verified(root, fetch=get, *, wrappers=False, chat=False, cli=False):
+def verified(root, fetch=get, *, wrappers=False, chat=False, cli=False,
+             capture=None, pinned=None):
     if chat and not wrappers:
         return False
     if cli and (wrappers or chat):
         return False
-    if cli:
+    if pinned is not None:
+        # Only the trusted window job can provide the initial main observation.
+        # Re-read the run, all jobs and the exact local/exported tree below.
+        if (not cli or capture is not None or not isinstance(pinned, dict)
+                or pinned.get("workflow_blob") != REUSE_WORKFLOW
+                or not re.fullmatch("[0-9a-f]{40}", pinned.get("commit", ""))):
+            return False
+        lock = pinned
+        latest = fetch("actions/workflows/preview.yml/runs?branch=main&event=push"
+                       f"&head_sha={lock['commit']}&per_page=1")
+        pushes = latest["workflow_runs"]
+        if (latest["total_count"] < 1 or not isinstance(pushes, list) or len(pushes) != 1
+                or pushes[0]["head_sha"] != lock["commit"] or pushes[0]["id"] != lock["run"]):
+            return False
+    elif cli:
         # The static memory package lock is independent of the current export.
         head = fetch("branches/main")
         latest = fetch("actions/workflows/preview.yml/runs?branch=main&event=push&per_page=1")
@@ -448,7 +464,11 @@ def verified(root, fetch=get, *, wrappers=False, chat=False, cli=False):
                 != ("100755" if path.stat().st_mode & 0o100 else "100644")
             ):
                 return False
-        return fetch("branches/main")["commit"]["sha"] == sha
+        if pinned is None and fetch("branches/main")["commit"]["sha"] != sha:
+            return False
+        if capture is not None:
+            capture.update(lock)
+        return True
     if wrappers:
         couriers = public.get(COURIERS, {})
         if (couriers.get("mode"), couriers.get("sha")) != (
@@ -563,6 +583,49 @@ def verified(root, fetch=get, *, wrappers=False, chat=False, cli=False):
     return True
 
 
+def _scope(root):
+    """Bind job outputs to this trusted dispatch, attempt and exact checkout."""
+    sha = os.getenv("GITHUB_SHA", "")
+    run = os.getenv("GITHUB_RUN_ID", "")
+    attempt = os.getenv("GITHUB_RUN_ATTEMPT", "")
+    if (os.getenv("GITHUB_WORKFLOW_REF") !=
+            "Vostos007/hollywool-agents/.github/workflows/nightly.yml@refs/heads/main"
+            or os.getenv("GITHUB_EVENT_NAME") != "workflow_dispatch"
+            or os.getenv("GITHUB_REF") != "refs/heads/main"
+            or os.getenv("GITHUB_REPOSITORY") != "Vostos007/hollywool-agents"
+            or not re.fullmatch("[0-9a-f]{40}", sha)
+            or not all(re.fullmatch("[1-9][0-9]*", v) for v in (run, attempt))):
+        return None
+    head = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=root,
+                          capture_output=True, text=True, timeout=10)
+    if head.returncode or head.stdout.strip() != sha:
+        return None
+    return [sha, run, attempt]
+
+
+def capture_cli(root):
+    scope = _scope(root)
+    lock = {}
+    if scope and verified(root, fetch=get, cli=True, capture=lock):
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+            print("cli_snapshot=" + json.dumps([scope, lock], separators=(",", ":")), file=out)
+
+
+def _cli_verified(root):
+    snapshot = os.getenv("HW_NIGHTLY_CLI_SNAPSHOT")
+    if not snapshot:
+        return verified(root, fetch=get, cli=True)
+    scope, lock = json.loads(snapshot)
+    current = _scope(root)
+    if (current and isinstance(scope, list) and len(scope) == 3
+            and scope[:2] == current[:2] and isinstance(scope[2], str)
+            and re.fullmatch("[1-9][0-9]*", scope[2]) and int(scope[2]) < int(current[2])):
+        # A partial rerun inherits needs from the original window job. Start fresh.
+        return verified(root, fetch=get, cli=True)
+    return bool(scope and scope == current and isinstance(lock, dict)
+                and verified(root, fetch=get, cli=True, pinned=lock))
+
+
 def remaining(root, targets):
     if (
         os.getenv("GITHUB_REPOSITORY") != "Vostos007/hollywool-agents"
@@ -585,10 +648,11 @@ def remaining(root, targets):
             if suites == SUITES:
                 ok = verified(root)
             elif suites == CLI_SUITES:
-                ok = verified(root, fetch=get, cli=True)
+                ok = _cli_verified(root)
             else:
                 ok = verified(root, fetch=fetch, wrappers=True, chat=suites == CHAT)
         except (
+            subprocess.SubprocessError,
             OSError,
             ValueError,
             TypeError,
@@ -612,3 +676,7 @@ def remaining(root, targets):
             continue
         print(f"No usable {label} credit. Keeping local tests.", flush=True)
     return local
+
+
+if __name__ == "__main__":
+    capture_cli(Path(__file__).resolve().parents[2])
