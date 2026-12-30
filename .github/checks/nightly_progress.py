@@ -176,7 +176,78 @@ class Progress:
             self.stream.close()
 
 
+class Recheck:
+    """Bind one diagnostic rerun and one fresh confirmation to a complete first run."""
+
+    def __init__(self, context, mode, evidence):
+        self.context, self.mode, self.evidence = context, mode, evidence
+        self.header = None
+        self.expected, self.finished, self.failures = set(), set(), set()
+        self.passed = {}
+        self.invalid = False
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_collection_finish(self, session):
+        plan = [digest(item.nodeid) for item in session.items]
+        self.header = digest([self.context, plan])
+        self.expected = set(plan)
+        if not plan or len(plan) != len(self.expected) or session.testsfailed:
+            self.invalid = True
+        if self.mode == "part-1":
+            return
+        if self.invalid or self.header != self.evidence[0] or not self.targets <= self.expected:
+            pytest.exit("Night recheck plan changed", returncode=1)
+        if self.mode == "isolated":
+            session.items[:] = [item for item in session.items if digest(item.nodeid) in self.targets]
+            self.expected = self.targets
+
+    @property
+    def targets(self):
+        return set(self.evidence[1:])
+
+    def pytest_runtest_logreport(self, report):
+        case = digest(report.nodeid)
+        if report.failed:
+            self.failures.add(case)
+            if report.when != "call":
+                self.invalid = True
+        if report.passed and not hasattr(report, "wasxfail"):
+            self.passed.setdefault(case, []).append(report.when)
+
+    def pytest_runtest_logfinish(self, nodeid, location):
+        case = digest(nodeid)
+        if case in self.finished:
+            self.invalid = True
+        self.finished.add(case)
+
+    def complete(self):
+        return bool(self.expected) and not self.invalid and self.finished == self.expected
+
+
 def run(args, shard, prior, journal):
     context = identity(shard) if journal else None
+    mode = Path(journal).name if journal else ""
+    if mode in ("isolated", "confirm"):
+        path = Path(prior)
+        if not context or path.is_symlink() or path.stat().st_size > 65 * 11:
+            return 1
+        evidence = path.read_text(encoding="ascii").splitlines()
+        if not 2 <= len(evidence) <= 11 or any(not re.fullmatch("[a-f0-9]{64}", x) for x in evidence):
+            return 1
+        check = Recheck(context, mode, evidence)
+        rc = pytest.main(args, plugins=[check])
+        if rc or not check.complete() or check.failures:
+            return 1
+        return int(any(check.passed.get(case) != ["setup", "call", "teardown"] for case in check.targets))
+
     plugins = [Progress(context, prior, journal)] if context else []
-    return pytest.main(args, plugins=plugins)
+    if not context or mode != "part-1":
+        return pytest.main(args, plugins=plugins)
+    check = Recheck(context, mode, [])
+    rc = pytest.main(args, plugins=[*plugins, check])
+    if rc == 1 and check.complete() and 0 < len(check.failures) <= 10:
+        # Never pass node IDs from log output to a command. Only opaque digests
+        # of freshly collected cases are used, and only in this private job.
+        with Path(journal).with_name("recheck").open("x", encoding="ascii") as out:
+            print(check.header, *sorted(check.failures), sep="\n", file=out)
+    return rc

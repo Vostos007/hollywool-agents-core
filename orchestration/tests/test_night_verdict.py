@@ -2451,3 +2451,17 @@ def test_batch_status_json_file_guards(monkeypatch, _tmp_home, batch_env):
     write_status(_tmp_home, raw="{}" + " " * (nv.NIGHT_REPORT_MAX_BYTES + 1))
     assert component(nv.verdict(NOW), "hw-run-night")["status"] \
         == nv.STATUS_UNKNOWN
+
+
+@pytest.mark.parametrize("other_red", [True, False])
+def test_morning_discloses_fresh_confirmation_after_failure(monkeypatch, _tmp_home, other_red):
+    write_night(_tmp_home)
+    jobs = green_jobs()
+    jobs[101][1]["steps"] = [{"name": "Nightly flaky recovery", "conclusion": "success"}]
+    if other_red:
+        jobs[102][1]["conclusion"] = "failure"
+    make_runner(monkeypatch, jobs=jobs)
+    data = nv.verdict(NOW)
+    assert component(data, "hollywool-agents")["detail"] == "recovered"
+    assert "hollywool-agents: прошёл после повтора" in data["line"]
+    assert ("НЕ зелёное" in data["line"]) == other_red

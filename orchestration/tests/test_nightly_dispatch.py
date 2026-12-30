@@ -761,16 +761,22 @@ def test_reuse_matches_private_repo_and_exact_recipe():
     repo = "Vostos007/example"
     receipt = nd._receipt_from_run("2026-12-10", repo, RUN_IN_WINDOW, SHA_A, NIGHT_0100)
 
+    steps = []
+
     def fake(argv):
         latest = dict(id=12345, run_attempt=1, head_sha=SHA_A, head_branch="main",
                       event="workflow_dispatch", status="completed", conclusion="success")
-        job = dict(name="suite / test", head_sha=SHA_A, status="completed", conclusion="success")
+        job = dict(name="suite / test", head_sha=SHA_A, status="completed", conclusion="success", steps=steps)
         return 0, json.dumps({"workflow_runs": [latest], "jobs": [job], "total_count": 1}), ""
 
     args = ("repositories/42", SHA_A, receipt, fake)
     assert nd.verified_unchanged_run(*args, repo, ("suite / test",))
     assert not nd.verified_unchanged_run(*args, REPO_NAME, ("suite / test",))
     assert not nd.verified_unchanged_run(*args, repo, ("suite / rules",))
+    steps.append({"name": "Nightly flaky recovery", "conclusion": "skipped"})
+    assert nd.verified_unchanged_run(*args, repo, ("suite / test",))
+    steps[0]["conclusion"] = "success"
+    assert not nd.verified_unchanged_run(*args, repo, ("suite / test",))
 
 
 def test_batch_matrix_requires_distinct_named_legs(monkeypatch, tmp_path):

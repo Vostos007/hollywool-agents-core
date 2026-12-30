@@ -437,6 +437,11 @@ def batch_jobs():
     return result
 
 
+def recovered_after_failure(job):
+    return any(step.get("name") == "Nightly flaky recovery" and step.get("conclusion") != "skipped"
+               for step in job.get("steps", []))
+
+
 def verified_unchanged_run(repo_api, sha, receipt, run, repo=DEFAULT_REPO, jobs_required=AGENTS_JOBS):
     """Reuse only a previously recorded, still green, latest full run of this main SHA."""
     if not receipt or not _is_sha(sha) or receipt.get("repo") != repo:
@@ -462,8 +467,8 @@ def verified_unchanged_run(repo_api, sha, receipt, run, repo=DEFAULT_REPO, jobs_
         return (len(jobs) == data["total_count"] == len(jobs_required)
                 and {job["name"] for job in jobs} == set(jobs_required)
                 and all(job["status"] == "completed" and job["conclusion"] == "success"
-                        and job["head_sha"] == sha for job in jobs))
-    except (ValueError, KeyError, TypeError, IndexError, OSError):
+                        and job["head_sha"] == sha and not recovered_after_failure(job) for job in jobs))
+    except (ValueError, KeyError, TypeError, IndexError, OSError, AttributeError):
         return False
 
 

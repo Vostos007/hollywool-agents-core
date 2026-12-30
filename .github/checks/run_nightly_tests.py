@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Ночной шардированный прогон полного набора тестов для .github/workflows/nightly.yml."""
 from __future__ import annotations
 
@@ -15,7 +14,7 @@ from zoneinfo import ZoneInfo
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "orchestration"))
-import hw_permit  # noqa: E402
+import hw_permit
 
 PARIS_TZ = ZoneInfo("Europe/Paris")
 TEST_DIRS = (
@@ -56,9 +55,7 @@ def window_enforced() -> bool:
     HW_NIGHTLY_FORCE_OWNER не меняется: отдельное разрешение владельца в обход окна."""
     if os.environ.get("HW_RUNNER_KIND") == "github-hosted":
         return False
-    if _dedicated_hw_ci_allowed():
-        return False
-    return True
+    return not _dedicated_hw_ci_allowed()
 
 
 # One shard may need to wait for its peer when other projects hold two
@@ -172,6 +169,10 @@ def main(argv: list[str] | None = None) -> int:
     if progress:
         progress.mkdir(mode=0o700, parents=True, exist_ok=True)
     runtime = RUN_SECONDS
+    evidence = progress / "recheck" if progress else None
+    if evidence and (evidence.exists() or evidence.is_symlink()):
+        print("Unexpected pre-existing retry evidence", file=sys.stderr)
+        return 1
     for attempt in (1, 2):
         journal = progress / f"part-{attempt}" if progress else None
         stats: dict = {"clean": None}
@@ -195,6 +196,43 @@ def main(argv: list[str] | None = None) -> int:
         }
         if progress and not not_run and rc in interrupted:
             export_progress(progress, journal)
+        if (rc == 1 and attempt == 1 and progress and not not_run
+                and evidence.is_file() and not evidence.is_symlink() and evidence.stat().st_size <= 715):
+            original = evidence.read_bytes()
+            for phase in ("isolated", "confirm"):
+                remaining = int(deadline - time.monotonic()) - 60
+                if os.environ.get("HW_NIGHTLY_FORCE_OWNER") != "1" and window_enforced():
+                    remaining = min(remaining, remaining_seconds() - 300)
+                if remaining < 600:
+                    return rc
+                limit = min(900 if phase == "isolated" else RUN_SECONDS, remaining - 300)
+                proof = {"clean": None}
+                result, refused = hw_permit.run_result(
+                    "tests",
+                    [sys.executable, "-c", guarded_runner, str(ROOT / ".github/checks/nightly_progress.py"),
+                     args.shard, str(progress / "recheck"), str(progress / phase), *targets,
+                     "-o", "faulthandler_timeout=900", "-q"],
+                    timeout_s=min(WAIT_SECONDS, remaining - limit), max_runtime_s=limit, stats=proof,
+                )
+                print(f"Night recheck {phase}: exit={result}, not_run={refused}", flush=True)
+                if (result or refused or proof.get("clean") is not True or evidence.is_symlink()
+                        or not evidence.is_file() or evidence.read_bytes() != original):
+                    return rc
+            message = "Possible flaky test: isolated retry and full fresh shard passed. Inspect the first failure."
+            print("::warning::" + message, flush=True)
+            try:
+                if output := os.environ.get("GITHUB_OUTPUT"):
+                    with open(output, "a", encoding="utf-8") as handle:
+                        print("recovered=true", file=handle)
+                elif os.environ.get("GITHUB_ACTIONS") == "true":
+                    return rc
+                if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+                    with open(summary, "a", encoding="utf-8") as handle:
+                        print(message, file=handle)
+            except OSError:
+                print("::error::Could not record recovery. Keeping the original failure.")
+                return rc
+            return 0
         if rc != 124:
             return rc
         reason = "admission timeout" if not_run else "execution timeout"

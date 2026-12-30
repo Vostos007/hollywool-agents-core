@@ -7,7 +7,6 @@ import sys
 from pathlib import Path
 
 import pytest
-import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / ".github/checks/nightly_progress.py"
@@ -479,3 +478,58 @@ def test_export_error_preserves_signal_and_existing_evidence(tmp_path, monkeypat
     assert module.main(["--shard", "1/2", "--progress-dir", "progress"]) == 143
     assert target.read_bytes() == b"existing"
     assert "Could not export progress" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("mode", "expected", "visits"), [
+    ("flake", 0, "abaab"),
+    ("persistent", 1, "aba"),
+    ("order", 1, "abaab"),
+    ("skipped", 1, "aba"),
+    ("changed", 1, "ab"),
+    ("no_cleanup", 1, "ab"),
+    ("too_late", 1, "ab"),
+])
+def test_isolated_recheck_requires_complete_shard_confirmation(tmp_path, monkeypatch, mode, expected, visits):
+    module = driver(monkeypatch, tmp_path)
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "outputs"))
+    source = tmp_path / "test_example.py"
+    source.write_text("""
+import pytest
+from pathlib import Path
+path = Path("visits")
+
+def test_a():
+    old = path.read_text() if path.exists() else ""
+    path.write_text(old + "a")
+    if old and MODE == "skipped":
+        pytest.skip()
+    assert old and MODE != "persistent"
+
+def test_b():
+    path.write_text(path.read_text() + "b")
+    assert MODE != "order" or path.read_text() == "ab"
+""".replace("MODE", repr(mode)))
+    calls = []
+
+    def permit(kind, cmd, **kw):
+        assert kind == "tests" and not kw.get("urgent")
+        calls.append(cmd)
+        cmd = [s.replace("h = datetime.now(ZoneInfo('Europe/Paris')).hour", "h = 1") for s in cmd]
+        child = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
+        kw["stats"].update(clean=mode != "no_cleanup")
+        if mode == "too_late":
+            monkeypatch.setattr(module, "remaining_seconds", lambda: 330)
+        if mode == "changed" and len(calls) == 1:
+            with source.open("a") as out:
+                out.write("\ndef test_extra(): pass\n")
+        return child.returncode, False
+
+    monkeypatch.setattr(module.hw_permit, "run_result", permit)
+    assert module.main(["--shard", "1/2", "--progress-dir", "progress"]) == expected
+    assert (tmp_path / "visits").read_text() == visits
+    assert not (tmp_path / "progress" / "progress.txt").exists()
+    if expected == 0:
+        assert "flaky" in (tmp_path / "summary").read_text()
+        assert (tmp_path / "outputs").read_text().strip() == "recovered=true"
+    else:
+        assert not (tmp_path / "outputs").exists()

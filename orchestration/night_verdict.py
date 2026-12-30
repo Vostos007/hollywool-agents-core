@@ -512,6 +512,8 @@ def _github_component(repo: str, required_jobs: tuple[str, ...],
         if reason not in reasons:
             reasons.append(reason)
     if not reasons:
+        if any(dispatch.recovered_after_failure(job) for job in jobs):
+            return _component(name, STATUS_OK, "recovered", url)
         return _component(name, STATUS_OK, url=url)
     return _component(name, STATUS_RED, "; ".join(reasons), url)
 
@@ -1246,6 +1248,9 @@ def verdict(now: datetime, runner: BudgetRunner | None = None) -> dict:
         reused = [c["name"] for c in components if c.get("detail") == "reused"]
         if reused:
             line += f" ({', '.join(reused)}: без изменений, подтверждён прошлый прогон)"
+    for item in components:
+        if item.get("detail") == "recovered" and item["status"] == STATUS_OK:
+            line += f"; {item['name']}: прошёл после повтора"
     return {"key": key, "start": start, "end": end,
             "components": components, "line": _clean_line(line)}
 
