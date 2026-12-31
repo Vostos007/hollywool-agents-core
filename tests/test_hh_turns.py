@@ -953,6 +953,10 @@ def test_every_message_of_a_long_batch_reaches_the_model(tmp_path, count, size, 
     prompt = runner._prompt("general", items, "2026-11-02")
     assert len(prompt) <= turns.PROMPT_LIMIT
     assert [i for i in range(1, count + 1) if f"вопрос-{i}: " not in prompt] == []
+    # A message that lost its end says so: the model must not take a part for the whole.
+    records = [json.loads(line) for line in prompt.splitlines() if line.startswith("{") and '"slot"' in line]
+    assert [record["slot"] for record in records] == list(range(1, count + 1))
+    assert all("обрезано" in record["text"] for record in records)
 
 
 def test_the_longest_prompt_fits_one_program_argument():

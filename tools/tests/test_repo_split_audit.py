@@ -2670,7 +2670,7 @@ mod = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = mod
 spec.loader.exec_module(mod)
 with mod.memory_file(b"secret-marker") as path:
-    seen = subprocess.run(["cat", str(path)], capture_output=True, text=True).stdout
+    seen = subprocess.run(["cat", str(path)], capture_output=True, text=True, check=True).stdout
     facts = [seen, os.readlink(path).split(":")[0], os.get_inheritable(int(path.name))]
 print(json.dumps(facts + [path.exists()]))
 """
