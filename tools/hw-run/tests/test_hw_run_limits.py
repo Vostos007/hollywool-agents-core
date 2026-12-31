@@ -1875,7 +1875,7 @@ def test_tool_call_before_oversized_output_never_retries(fleet, tmp_path, clock,
     и задание, уже что-то делавшее, повторилось бы. Поток за лимитом не читается вовсе:
     reason incomplete, повтора нет; на читаемом потоке с тем же раскладом tool_call виден
     и limit_no_tools False по той же причине. Лимит снижен — тот же класс, без 81 МБ на диск."""
-    monkeypatch.setattr(hw_scores, "STDOUT_LIMIT_BYTES", 256)
+    monkeypatch.setattr(hw_run, "PROOF_STDOUT_LIMIT_BYTES", 256)
     visible = hw_run.classify(
         "cursor-agent", 1,
         '{"type":"system","subtype":"init","model":"m"}\n{"type":"tool_call","subtype":"started"}\n',
@@ -1891,6 +1891,40 @@ def test_tool_call_before_oversized_output_never_retries(fleet, tmp_path, clock,
     result = run(fleet, tmp_path, workdir=repo)
     assert result["status"] == "failed" and result["reason"] == "incomplete"
     assert len(json.loads(fleet[2].read_text())) == 1
+
+
+def test_invalid_limit_record_does_not_discard_other_blocks(plain_env, clock):
+    block(clock)
+    target = clock.path()
+    data = json.loads(target.read_text())
+    data['bad'] = {'reset_date': 'invalid'}
+    target.write_text(json.dumps(data))
+    assert set(clock.active()) == {'cursor-premium'}
+    assert clock.remember('other', dt.date(2026, 11, 25), 'job-source')
+    assert set(json.loads(target.read_text())) == {'cursor-premium', 'other'}
+
+
+def test_invalid_json_is_preserved_before_remember(plain_env, clock):
+    target = clock.path()
+    target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    target.write_text('{broken')
+    assert clock.remember('other', dt.date(2026, 11, 25), 'job-source')
+    assert target.with_name('limits.json.broken').read_text() == '{broken'
+    assert set(clock.active()) == {'other'}
+    target.write_text('broken again')
+    assert clock.remember('other', dt.date(2026, 11, 25), 'job-source')
+    assert target.with_name('limits.json.broken').read_text() == 'broken again'
+
+
+def test_stdout_result_uses_larger_limit(fleet, tmp_path, monkeypatch):
+    monkeypatch.setattr(hw_run.hw_scores, 'STDOUT_LIMIT_BYTES', 300)
+    monkeypatch.setattr(hw_run, 'PROOF_STDOUT_LIMIT_BYTES', 1500)
+    monkeypatch.setattr(hw_run, 'verify_runtime', lambda plan, verdict, *a, **k: (verdict, {}))
+    configure(fleet, failures=0, answer='x' * 400)
+    assert run(fleet, tmp_path)['status'] == 'ok'
+    configure(fleet, answer='x' * 2000)
+    result = run(fleet, tmp_path)
+    assert result['status'] == 'failed' and result['reason'] == 'incomplete'
 
 
 def test_loader_warns_and_skips_unknown_fallback(fleet):

@@ -7196,13 +7196,15 @@ def _run_task_once(
         output = []
         incomplete_output = False
         for name in ("stdout.txt", "stderr.txt"):
+            limit = PROOF_STDOUT_LIMIT_BYTES if name == "stdout.txt" else hw_scores.STDOUT_LIMIT_BYTES
             try:
-                handle, _ = hw_scores._read_small(job / name, hw_scores.STDOUT_LIMIT_BYTES)
+                handle, _ = hw_scores._read_small(job / name, limit)
                 with handle:
-                    data = handle.read(hw_scores.STDOUT_LIMIT_BYTES + 1)
-                if len(data) > hw_scores.STDOUT_LIMIT_BYTES:
+                    data = handle.read(limit + 1)
+                if len(data) > limit:
                     raise ValueError("output exceeds limit")
                 output.append(data.decode("utf-8", errors="replace"))
+                del data
             except (OSError, ValueError):
                 output.append("")
                 incomplete_output = True
@@ -8935,7 +8937,20 @@ def tasks_lock(wait_s: float | None = None, *, deadline: float | None = None, ch
         else:
             wait = max(0.0, deadline - now)
         if not _flock_until(fd, deadline, check_interrupt):
-            raise HwRunError(f"замок задач занят другим запуском: ждали {wait:.0f} с; повторите попытку позже")
+            holder = ""
+            with contextlib.suppress(OSError, UnicodeError):
+                text = os.pread(fd, 256, 0).decode("ascii").strip()
+                if re.fullmatch(r"pid=[0-9]+ operation=[A-Za-z0-9_<>]{1,100}", text):
+                    holder = f"; держатель: {text}"
+            raise HwRunError(f"замок задач занят другим запуском: ждали {wait:.0f} с{holder}; повторите попытку позже")
+        with contextlib.suppress(OSError):
+            caller = sys._getframe(1)
+            while caller.f_code.co_filename == contextlib.__file__:  # with или ExitStack.enter_context
+                caller = caller.f_back
+            operation = caller.f_code.co_name[:100]
+            metadata = f"pid={os.getpid()} operation={operation}\n".encode("ascii", errors="replace")
+            os.pwrite(fd, metadata, 0)
+            os.ftruncate(fd, len(metadata))
         yield
     finally:
         os.close(fd)

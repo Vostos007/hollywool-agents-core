@@ -33,6 +33,10 @@ def _warn() -> None:
     print("hw-run warning: limits.json не читается или не записан; блоки не применены", file=sys.stderr)
 
 
+def _warn_record() -> None:
+    print("hw-run warning: неверная запись в limits.json пропущена", file=sys.stderr)
+
+
 def _expires(reset: dt.date) -> dt.datetime:
     """Конец дня сброса по UTC−12 (Cursor monthly): 12:00Z следующих суток."""
     return dt.datetime.combine(reset + dt.timedelta(days=1), dt.time(), RESET_ZONE)
@@ -65,23 +69,40 @@ def _record(value) -> dict:
     return value
 
 
-def active() -> dict:
+def _load() -> tuple[dict, bool]:
     try:
         handle, _ = hw_scores._read_small(path(), MAX_BYTES)
-        with handle:
-            data = json.loads(handle.read(MAX_BYTES + 1))
-        if not isinstance(data, dict):
-            raise ValueError("invalid limits")
-        result = {}
-        for key, value in data.items():
+    except FileNotFoundError:
+        return {}, False
+    with handle:
+        raw = handle.read(MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES:
+        raise ValueError("limits exceed limit")
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        return {}, True
+    if not isinstance(data, dict):
+        return {}, True
+    result = {}
+    for key, value in data.items():
+        try:
             if not SAFE_KEY.fullmatch(key):
                 raise ValueError("invalid quota key")
             record = _record(value)
             if now() < _expires_of(record):
                 result[key] = record
+        except (ValueError, TypeError, OverflowError):
+            _warn_record()
+    return result, False
+
+
+def active() -> dict:
+    try:
+        result, broken = _load()
+        if broken:
+            _warn()
         return result
-    except FileNotFoundError:
-        return {}
     except (OSError, ValueError, TypeError, OverflowError, RecursionError):
         _warn()
         return {}
@@ -105,7 +126,7 @@ def _update(key: str, record: dict | None) -> bool:
                         or stat.S_IMODE(st.st_mode) != 0o600 or st.st_nlink != 1):
                     raise ValueError("unsafe lock")
                 hw_scores._lock_exclusive(lock)
-                data = active()
+                data, broken = _load()
                 if record is None:
                     data.pop(key, None)
                 else:
@@ -118,6 +139,17 @@ def _update(key: str, record: dict | None) -> bool:
                         json.dump(data, handle, ensure_ascii=False)
                         handle.flush()
                         os.fsync(handle.fileno())
+                    if broken:
+                        backup = f"limits.{uuid.uuid4().hex}.broken.tmp"
+                        try:
+                            os.link(target.name, backup, src_dir_fd=directory, dst_dir_fd=directory,
+                                    follow_symlinks=False)
+                            os.replace(backup, target.name + ".broken", src_dir_fd=directory, dst_dir_fd=directory)
+                        finally:
+                            try:
+                                os.unlink(backup, dir_fd=directory)
+                            except FileNotFoundError:
+                                pass
                     os.replace(temporary, target.name, src_dir_fd=directory, dst_dir_fd=directory)
                 finally:
                     try:

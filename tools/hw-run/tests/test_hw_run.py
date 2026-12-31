@@ -630,7 +630,7 @@ class TestRun:
         чтения. Чтение хвоста увидело бы только свой id и остановило бы сессию, хотя защита
         от остановки чужой (два разных id — служба не трогается) обязана сработать. Поток
         за лимитом не читается: остановка не запрашивается ни разу."""
-        monkeypatch.setattr(hw_run.hw_scores, "STDOUT_LIMIT_BYTES", 256)
+        monkeypatch.setattr(hw_run, "PROOF_STDOUT_LIMIT_BYTES", 256)
         marker = tmp_path / "opencode-interrupt.marker"
         body = """
             if [ "$1" = api ]; then echo '{"interrupted":true}' > __MARKER__; exit 0; fi

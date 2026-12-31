@@ -34,6 +34,7 @@ starting сохраняется для обнаружения подготовк
 пути не снимает лимит вложенных репозиториев.
 """
 
+import contextlib
 import json
 import os
 import signal
@@ -420,6 +421,32 @@ def _wait_published(job: Path, timeout_s: float = 10.0) -> None:
             return
         time.sleep(0.05)
     raise AssertionError(f"status.json и request.json не опубликованы за {timeout_s} с: {job}")
+
+
+def test_tasks_lock_reports_holder_and_tolerates_invalid_metadata(plain_env):
+    with hw_run.tasks_lock():
+        lock = hw_run.state_dir() / 'tasks.lock'
+        with pytest.raises(hw_run.HwRunError) as exc:
+            with hw_run.tasks_lock(wait_s=0):
+                pass
+        assert str(os.getpid()) in str(exc.value)
+        assert 'test_tasks_lock_reports_holder' in str(exc.value)
+        for content in (b'', b'\xff\x00'):
+            lock.write_bytes(content)
+            with pytest.raises(hw_run.HwRunError, match='замок задач занят'):
+                with hw_run.tasks_lock(wait_s=0):
+                    pass
+
+
+def test_tasks_lock_names_the_operation_behind_enter_context(plain_env):
+    def start_job(stack):
+        stack.enter_context(hw_run.tasks_lock())
+
+    with contextlib.ExitStack() as stack:
+        start_job(stack)
+        with pytest.raises(hw_run.HwRunError, match=rf'pid={os.getpid()} operation=start_job'):
+            with hw_run.tasks_lock(wait_s=0):
+                pass
 
 
 def test_tasks_lock_expiry_message_names_the_wait(monkeypatch):
