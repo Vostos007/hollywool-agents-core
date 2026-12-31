@@ -3,13 +3,11 @@
 The model can only name a site alias and a city from the routes.toml
 allowlist; the probe itself runs listener-side (never ssh, never a URL
 from the model), never places an order and is capped per day. These tests
-open no site: the handler runs against an injected fake runner and
-the probe script is exercised on its pure helpers and on local page templates.
+never open a browser: the handler runs against an injected fake runner and
+the probe script is exercised on its pure helpers only (the card
+templates run in a real browser in tests/test_hh_site_review.py).
 """
-import importlib.util
 import json
-import os
-import pwd
 from pathlib import Path
 
 import pytest
@@ -469,44 +467,3 @@ def test_given_store_when_cap_taken_then_limited_per_day(tmp_path):
     st = store_mod.Store(tmp_path / "state.db")
     assert [st.site_checkout_take(DAY, 2) for _ in range(3)] == [True, True, False]
     assert st.site_checkout_take("2026-12-19", 2) is True  # a fresh day is independent
-
-
-# --- 8. the product card templates, in a real browser ------------------------------
-
-_BROWSERS = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".cache" / "ms-playwright"  # conftest moves HOME
-_HAS_BROWSER = importlib.util.find_spec("playwright") is not None and any(_BROWSERS.glob("chromium*"))
-_BAR = "<button class='hw-choice__go' data-act='{act}' onclick=\"{js}\">x</button>"
-_CLICK = "window.added = this.dataset.act"
-_ADDS = _CLICK + "; setTimeout(() => this.dataset.act = 'basket', 200)"
-_LATE_BAR = ("<a data-hw-swatch>s</a><script>setTimeout(() => document.body.insertAdjacentHTML('beforeend', `"
-             + _BAR.format(act="add", js=_ADDS) + "`), 300)</script>")
-_TURNS_BY_ITSELF = (_BAR.format(act="add", js=_CLICK).replace("<button", "<button disabled")
-                    + "<script>setTimeout(() => { const b = document.querySelector('button');"
-                      " b.dataset.act = 'basket'; b.disabled = false }, 500)</script>")
-_SHADES = ("<a data-hw-swatch data-stock='1' onclick=\"document.querySelector('.hw-d332-add').hidden = false\">s</a>"
-           "<button class='hw-d332-add' hidden onclick=\"window.added = 'shade'; this.textContent = 'В корзине'\">"
-           "Добавить</button>")
-
-
-@pytest.mark.skipif(not _HAS_BROWSER, reason="playwright with chromium is not installed")
-@pytest.mark.parametrize("html,added,clicked", [
-    (_BAR.format(act="add", js=_ADDS), True, "add"),
-    (_BAR.format(act="add", js=_CLICK), False, "add"),  # the site did not confirm
-    (_BAR.format(act="add", js=_CLICK) + _BAR.format(act="basket", js=""), False, "add"),
-    (_TURNS_BY_ITSELF, False, None),
-    (_LATE_BAR, True, "add"),
-    (_SHADES + _BAR.format(act="basket", js=""), True, "shade"),  # another product is in the cart already
-], ids=["added", "not-confirmed", "other-in-basket", "turned-by-itself", "bar-after-shades", "shade-picker"])
-def test_given_card_template_when_added_then_only_the_clicked_button_confirms(monkeypatch, html, added, clicked):
-    from playwright.sync_api import sync_playwright
-
-    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(_BROWSERS))
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=True)
-        try:
-            page = browser.new_page()
-            page.set_content(html)
-            assert site_checkout_probe.add_to_cart(page) is added
-            assert page.evaluate("() => window.added ?? null") == clicked
-        finally:
-            browser.close()
