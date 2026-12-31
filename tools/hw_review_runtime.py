@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -52,11 +53,26 @@ def review_facts(job_id: str) -> dict:
 
 def _uncommitted_at(directory: Path, job: str) -> int | None:
     """When a job that made no commit of its own finished (epoch seconds); None if it committed
-    or its receipt does not say. Its work can only be in a commit made after that moment (#1256)."""
+    or its receipt does not say. Its work can only be in a commit made after that moment (#1256).
+    The end is the runner's finished_at in status.json; started_at + elapsed_s counts the launch
+    preparation twice and lands after the real end, so it stays only for records without the
+    field (#1258)."""
     result = hw_run.hw_scores._read_receipt_strict(directory / "result.json", "result.json", job)
+    try:  # an earlier attempt may have committed before the automatic retry; unreadable = not proven
+        attempts = [hw_run.read_json(path) for path in directory.glob("attempt-*/result.json")]
+        if any(item.get("head_start") != item.get("head_end") for item in [result, *attempts]):
+            return None
+    except (OSError, ValueError, RecursionError, AttributeError):
+        return None
+    try:
+        status = hw_run.read_json(directory / "status.json")
+    except (OSError, ValueError, RecursionError):
+        status = {}
+    finished = status.get("finished_at") if isinstance(status, dict) else None
+    if type(finished) in (int, float) and math.isfinite(finished):
+        return int(finished)
     times = [result.get("started_at"), result.get("elapsed_s")]
-    if (result.get("head_start") != result.get("head_end")
-            or any(type(value) not in (int, float) for value in times)):
+    if any(type(value) not in (int, float) for value in times):
         return None
     return int(sum(times))
 

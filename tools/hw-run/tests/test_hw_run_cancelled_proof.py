@@ -93,7 +93,7 @@ class TestCancelledProof:
         assert record["job_id"] == job.name and record["head_end"] == result["head_end"]
         assert record["families"] == ["glm"] and record["risks"] == []
         saved = read(job, "result.json")
-        assert record["uncommitted_at"] == int(saved["started_at"] + saved["elapsed_s"])  # коммита не делало (#1256)
+        assert record["uncommitted_at"] == int(read(job, "status.json")["finished_at"])  # коммита не делало (#1256, #1258)
         (job / "result.json").write_text(json.dumps({**saved, "head_start": "a" * 40}), encoding="utf-8")
         assert hw_review_runtime.authors([job.name])[0]["uncommitted_at"] is None
 

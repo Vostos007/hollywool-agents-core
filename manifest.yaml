@@ -401,7 +401,7 @@ orchestration:
     kind: own
     source: hollywool-agents
     version: "1"
-    sha256: "63bd8d107a299bc7449d71de77ac216ce3262555704ba8ed1b1480e97e3baca3"
+    sha256: "8cf6e2e87d60d777f629e6e784d2aabb67947bc304fee1357a1ed3eb76dffa81"
 
   - name: hw-merge-launcher
     path: bin/hw-merge

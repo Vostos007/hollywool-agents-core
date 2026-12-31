@@ -298,6 +298,20 @@ class TestAuthorJobAncestry:
         assert context["author_families"] == ["claude", "glm"] and context["risks"] == ["security"]
         assert exact == []  # вердикт к самому заданию не привязывается: его head_end — не этот SHA
 
+    def test_without_author_family_only_the_exact_sha_becomes_an_exact_author(self, world, monkeypatch):
+        """Без --author-family задание попадает в exact_authors только при head_end == SHA
+        (связь для отчёта о расходе). Тест падает, если условие sha == head убрать (#1258)."""
+        world.git("commit", "--allow-empty", "-qm", "coordinator commit")
+        head = world.git("rev-parse", "HEAD").strip()
+        committed = int(world.git("log", "-1", "--format=%ct").strip())
+        record = {"job_id": "job-one", "head_end": world.head, "families": ["glm"], "risks": [],
+                  "uncommitted_at": committed - 60}
+        monkeypatch.setattr(hw_review, "_runtime_call", lambda args, cwd: (0, json.dumps([record]), ""))
+        exact = []
+        context = hw_review.review_context(world.repo, head, author_jobs=["job-one"], exact_authors=exact)
+        assert context["author_families"] == ["glm"]
+        assert exact == []  # head_end задания — база, не SHA: в exact его быть не должно
+
     def test_a_valid_ancestor_is_accepted_as_before(self, world, monkeypatch):
         world.git("commit", "--allow-empty", "-qm", "author slice")
         author_head = world.git("rev-parse", "HEAD").strip()

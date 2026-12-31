@@ -1,4 +1,5 @@
 import os
+import uuid
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,10 @@ def pytest_sessionstart(session):
 # Единственный читатель переменной — agents_home.candidates(); lane_relay резолвит
 # AGENTS_HOME при импорте, conftest импортируется раньше любого тестового модуля.
 os.environ["AGENTS_HOME"] = str(Path(__file__).resolve().parent.parent.parent)
+
+# Префикс листа cgroup этого прогона тестов: hw-permit-test-<8 hex> (валидное имя листа,
+# уникальное для параллельных прогонов — #1215).
+TEST_LEAF_PREFIX = f"hw-permit-test-{uuid.uuid4().hex[:8]}"
 
 # Наследие GIT_* из окружения побеждает cwd подпроцессов: тесты строят временные
 # репозитории и гоняют их `git -C`, а GIT_DIR/GIT_INDEX_FILE от обрамляющего
@@ -49,8 +54,10 @@ def _isolated_permit_slots(monkeypatch, tmp_path):
     hw_permit в sys.modules (двойной импорт «hw_permit»/«orchestration.hw_permit»);
     подпроцессы CLI наследуют настоящий env — они изолируются сами (HW_PERMIT_DIR)."""
     import sys
-    # Любой лист cgroup, заведённый тестом, носит префикс hw-permit-test- (A1 r6).
-    monkeypatch.setenv("HW_PERMIT_LEAF_PREFIX", "hw-permit-test")
+    # Любой лист cgroup, заведённый тестом, носит префикс hw-permit-test- (A1 r6); суффикс
+    # свой для каждого прогона: общий hw-permit-test-<вид>-<слот>- удалял пустой лист
+    # соседнего параллельного прогона (_sweep_empty_leaves, #1215).
+    monkeypatch.setenv("HW_PERMIT_LEAF_PREFIX", TEST_LEAF_PREFIX)
     # Резерв памяти шага CI (HW_PERMIT_RESERVE_MB) наследуется
     # подпроцессами, и run_result('tests') требует такой же запас группы вызывающего.
     # Кто резерву нужен, ставит его сам (test_hw_permit_reserved_mem.py).
