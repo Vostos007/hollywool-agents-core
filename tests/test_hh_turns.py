@@ -931,7 +931,7 @@ def test_task_and_report_authors_never_share_a_turn(tmp_path):
 
 
 def test_each_message_and_the_whole_prompt_are_capped(tmp_path):
-    # Finding C15: per-message 4k and whole-prompt 16k, with a visible marker,
+    # Finding C15: per-message 4k and the whole-prompt limit, with a visible marker,
     # and the hh-say instructions survive the trimming. The batch is one
     # thread (r7-C groups by thread), so the cap is exercised on one turn.
     runner, st, poster, claude, spy = make(tmp_path)
@@ -942,6 +942,22 @@ def test_each_message_and_the_whole_prompt_are_capped(tmp_path):
     assert len(prompt) <= turns.PROMPT_LIMIT
     assert "hh-say" in prompt  # instructions survive
     assert "…обрезано" in prompt
+
+
+@pytest.mark.parametrize("filler", ["Ж", "\t\t\t\t}\n", "<", '"\\'])
+@pytest.mark.parametrize("count, size", [(2, 4000), (4, 4000), (12, 4000), (40, 4000)])
+def test_every_message_of_a_long_batch_reaches_the_model(tmp_path, count, size, filler):
+    """#848: the oldest messages were dropped, and the whole batch counted as answered."""
+    runner, *_ = make(tmp_path)
+    items = [event(i, text=f"вопрос-{i}: " + filler * size, ts=f"{i}.0") for i in range(1, count + 1)]
+    prompt = runner._prompt("general", items, "2026-11-02")
+    assert len(prompt) <= turns.PROMPT_LIMIT
+    assert [i for i in range(1, count + 1) if f"вопрос-{i}: " not in prompt] == []
+
+
+def test_the_longest_prompt_fits_one_program_argument():
+    """Linux refuses to start a program with a single argument of 128 KiB."""
+    assert turns.PROMPT_LIMIT * len("😀".encode()) < 128 * 1024
 
 
 def test_prompt_keeps_the_newest_message_when_over_budget(tmp_path):

@@ -140,11 +140,15 @@ MESSAGE_LIMIT = 4000
 # main used 16000 for instructions + staff messages together. r10 #832 quiet
 # rules enlarged report/general/site instructions by INSTRUCTION_DELTA_VS_MAIN
 # (measured: _prompt(..., text="x") on origin/main vs this branch, 2026-12-14).
-# The prompt still goes through claude argv as the last argument — well below
-# typical ARG_MAX (~2 MiB).
-PROMPT_LIMIT_MAIN = 16000
-INSTRUCTION_DELTA_VS_MAIN = 1690
-PROMPT_LIMIT = PROMPT_LIMIT_MAIN + INSTRUCTION_DELTA_VS_MAIN
+# The instructions alone took 12000 of the former 17690 characters: of two long
+# messages in a row the model saw only the last one (#848).
+# The prompt goes through claude argv, and Linux caps ONE argument at 131072
+# bytes: 32000 characters fit even at four bytes each.
+# The instructions with our own repository list (routes.toml, 100 characters) take about 15000.
+PROMPT_LIMIT = 32000
+# A batch over the limit shares the room: every message is cut to the same length. JSON makes
+# pasted code up to six times longer, so the cut may go this low before a message is dropped.
+MESSAGE_FLOOR = 40
 
 
 class TurnRunner:
@@ -649,15 +653,19 @@ class TurnRunner:
         if len(uncached) > 1:
             message_head += (" Это несколько сообщений подряд одного автора: прочитай их вместе"
                              " по порядку и ответь одним ответом в slot 1.")
+
+        def trigger_parts(slot: int, item: dict, limit: int) -> tuple[str, str]:
+            trigger = dict(item, text=reply.clip(item['text'], limit), username=item['user'])
+            record = json.loads(context_mod._record_line(trigger, self.bot_user, limit))
+            record['text'] = reply.clip(context_mod._sanitize(item['text']), limit)
+            record['slot'] = slot
+            line = context_mod.escape_tag(json.dumps(record, ensure_ascii=False, separators=(',', ':')))
+            return line, context_mod.OPEN_TAG + '\n' + line + '\n' + context_mod.CLOSE_TAG
+
         for index, item in enumerate(uncached, 1):
             data, marker = self._thread_parts(item)
             context_blocks.append(f"\nСлот {index}: {marker}" if marker else "")
-            trigger = dict(item, text=reply.clip(item['text'], MESSAGE_LIMIT), username=item['user'])
-            record = json.loads(context_mod._record_line(trigger, self.bot_user, MESSAGE_LIMIT))
-            record['text'] = reply.clip(context_mod._sanitize(item['text']), MESSAGE_LIMIT)
-            record['slot'] = index
-            trigger_line = context_mod.escape_tag(json.dumps(record, ensure_ascii=False, separators=(',', ':')))
-            trigger_block = context_mod.OPEN_TAG + '\n' + trigger_line + '\n' + context_mod.CLOSE_TAG
+            trigger_line, trigger_block = trigger_parts(index, item, MESSAGE_LIMIT)
             trigger_blocks.append(trigger_block)
             message_blocks.append(context_mod.OPEN_TAG + '\n' + (data + '\n' if data else '') + trigger_line + '\n' + context_mod.CLOSE_TAG)
         destination = DESTINATION_INSTRUCTION
@@ -672,17 +680,18 @@ class TurnRunner:
                 break
             message_blocks[index] = trigger_blocks[index]
             prompt = assemble()
+        limit = MESSAGE_LIMIT
+        while len(prompt) > PROMPT_LIMIT and len(message_blocks) > 1 and limit > MESSAGE_FLOOR:
+            limit //= 2
+            message_blocks = [trigger_parts(slot, item, limit)[1] for slot, item in enumerate(uncached, 1)]
+            prompt = assemble()
         while len(prompt) > PROMPT_LIMIT and len(message_blocks) > 1:
             context_blocks.pop(0)
             message_blocks.pop(0)
             prompt = assemble()
         if len(prompt) > PROMPT_LIMIT:
             item = uncached[-1]
-            trigger = dict(item, text=reply.clip(item['text'], 500), username=item['user'])
-            record = json.loads(context_mod._record_line(trigger, self.bot_user, 500))
-            record['text'] = reply.clip(context_mod._sanitize(item['text']), 500)
-            record['slot'] = len(uncached)
-            message_blocks[-1] = context_mod.OPEN_TAG + '\n' + context_mod.escape_tag(json.dumps(record, ensure_ascii=False)) + '\n' + context_mod.CLOSE_TAG
+            message_blocks[-1] = trigger_parts(len(uncached), item, 500)[1]
         return assemble()
 
     def _cache_lookup_scope(self, item: dict) -> tuple[str, str] | None:
