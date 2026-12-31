@@ -33,13 +33,16 @@ from __future__ import annotations
 
 import argparse
 import base64
+import gzip
 import hashlib
 import json
 import os
 import pathlib
 import re
+import stat
 import subprocess
 import sys
+import zlib
 
 DEFAULT_REPOS_FILE = os.path.join(os.path.dirname(__file__), "ci_repos.txt")
 ROUTER_FILE = "ci-router.yml"
@@ -254,6 +257,42 @@ def audit_repo(repo: str) -> tuple[list[str], list[str], str | None]:
     return violations, manual, None
 
 
+def _runner_lines(path: pathlib.Path) -> list[str]:
+    """Recover only contiguous segments of this listener's copytruncate log.
+
+    The writer keeps its byte offset after rotation. Its next write leaves
+    a sparse NUL prefix exactly as long as the previous file. Never borrow
+    a ready signal from another runner, a gap, or an incomplete line.
+    """
+    raw = path.read_bytes()
+    lines = raw.lstrip(b"\0").decode("utf-8", errors="replace").splitlines()
+    # /etc/logrotate.d/actions-runner uses rotate 3 and delaycompress.
+    for suffix in (".1", ".2.gz", ".3.gz"):
+        if not raw.startswith(b"\0") or any(LISTENING_LINE_RE.match(x) for x in lines):
+            break
+        offset = len(raw) - len(raw.lstrip(b"\0"))
+        if offset > 32 * 1024 * 1024 or offset == len(raw):
+            break
+        archive = path.with_name(path.name + suffix)
+        try:
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(archive, flags), "rb") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    break
+                if suffix.endswith(".gz"):
+                    with gzip.GzipFile(fileobj=stream) as compressed:
+                        previous = compressed.read(offset + 1)
+                else:
+                    previous = stream.read(offset + 1)
+        except (OSError, EOFError, zlib.error):
+            break
+        if len(previous) != offset or not previous.endswith(b"\n"):
+            break
+        raw = previous
+        lines[:0] = raw.lstrip(b"\0").decode("utf-8", errors="replace").splitlines()
+    return lines
+
+
 def check_host_runner() -> tuple[list[str], list[str]]:
     """Правило 5 (дополнение координатора): жив ли раннер `router` на хосте.
 
@@ -293,8 +332,7 @@ def check_host_runner() -> tuple[list[str], list[str]]:
             "(каталог отсутствует или пуст)"
         )
     else:
-        text = logs[-1].read_text(encoding="utf-8", errors="replace")
-        lines = text.splitlines()
+        lines = _runner_lines(logs[-1])
         last_listen_idx = max(
             (i for i, line in enumerate(lines) if LISTENING_LINE_RE.match(line)),
             default=-1,

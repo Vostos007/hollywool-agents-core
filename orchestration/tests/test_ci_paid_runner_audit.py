@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import os
 import stat
@@ -277,6 +278,65 @@ def test_rule5_active_runner_with_fresh_listening(tmp_path, monkeypatch):
         tmp_path, "[error] blip\n" + LISTEN)))  # ошибка, потом восстановился
     v, u = mod.check_host_runner()
     assert v == [] and u == []
+
+
+@pytest.fixture
+def rotated_runner(tmp_path, monkeypatch):
+    stub_systemctl(tmp_path, monkeypatch, STUB_ACTIVE)
+    diag = write_diag(tmp_path, "")
+    monkeypatch.setenv("CI_AUDIT_RUNNER_DIAG", str(diag))
+    return diag / "Runner_20260927.log"
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_rule5_recovers_copytruncate_prefix(rotated_runner, compressed):
+    log = rotated_runner
+    prefix = ("café\n" + LISTEN).encode()
+    if compressed:
+        log.with_suffix(".log.2.gz").write_bytes(gzip.compress(prefix))
+        prefix = bytes(len(prefix)) + b"job started\n"
+    log.with_suffix(".log.1").write_bytes(prefix)
+    log.write_bytes(bytes(len(prefix)) + b"job finished\n")
+    assert import_audit().check_host_runner() == ([], [])
+
+
+@pytest.mark.parametrize("case", ["gap", "wrong_name", "short", "long", "symlink", "corrupt_gzip"])
+def test_rule5_rejects_unproven_copytruncate_history(rotated_runner, case):
+    log = rotated_runner
+    prev = log.with_suffix(".log.1")
+    prefix = LISTEN.encode()
+    if case == "gap":
+        log.with_suffix(".log.2.gz").write_bytes(gzip.compress(prefix))
+    elif case == "wrong_name":
+        log.with_name("Runner_other.log.1").write_bytes(prefix)
+    elif case == "symlink":
+        other = log.with_name("other")
+        other.write_bytes(prefix)
+        prev.symlink_to(other)
+    elif case == "corrupt_gzip":
+        log.with_suffix(".log.2.gz").write_bytes(gzip.compress(prefix)[:-5])
+        prefix = bytes(len(prefix)) + b"job started\n"
+        prev.write_bytes(prefix)
+    else:
+        prev.write_bytes(prefix)
+        prefix = prefix + b"x" if case == "short" else prefix[:-1]
+    log.write_bytes(bytes(len(prefix)) + b"job finished\n")
+    violations, unverified = import_audit().check_host_runner()
+    assert violations or unverified
+
+
+@pytest.mark.parametrize("in_archive", [False, True])
+def test_rule5_first_error_after_copytruncate_is_not_lost(rotated_runner, in_archive):
+    log = rotated_runner
+    prefix = LISTEN.encode()
+    error = b"[error] connection closed\n"
+    if in_archive:
+        log.with_suffix(".log.2.gz").write_bytes(gzip.compress(prefix))
+        prefix = bytes(len(prefix)) + error
+    log.with_suffix(".log.1").write_bytes(prefix)
+    log.write_bytes(bytes(len(prefix)) + (b"job finished\n" if in_archive else error))
+    violations, _ = import_audit().check_host_runner()
+    assert violations and "соединение потеряно" in violations[0]
 
 
 def test_rule5_stopped_runner_is_violation(tmp_path, monkeypatch):
