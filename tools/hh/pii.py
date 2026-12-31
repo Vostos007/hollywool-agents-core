@@ -316,6 +316,13 @@ _SHOP_NUMBERS = re.compile(
     rf"|20[23]\d(?: ?г(?:од[а-я]*)?(?!\w)|{_ALONE})|(?:0|6|12|16|18)\+(?!\d)"
     rf"|(?:{_DAY}{_TO})?{_DAY} ?(?:январ|феврал|март|апрел|ма[йя]|июн|июл|август|сентябр|октябр|ноябр|декабр)[а-я]*)")
 _WHOLE_PHONE = re.compile(r"[78]\d{10}|9\d{9}")
+# One phone. After +7, or 8 on its own, the digits may be grouped in any way. Without them only the usual groups count:
+# «912345 +7 (916)» has the same number of digits, but it is an order and the start of a phone.
+_PHONE_LAYOUT = re.compile(
+    r"\W*(?:\d{10,11}|(?:\+\W{0,3}[78]\W{0,3}|[78]\W{1,3})\d(?:[^\w+(]{0,3}\d){9}"
+    r"|[78]?(?:\d{3}\W{1,3}(?:\d{7}|\d{3}\W{1,3}(?:\d{4}|\d\d\W{1,3}\d\d))"
+    r"|\d{4}\W{1,3}(?:\d{6}|\d\d\W{1,3}\d\d\W{1,3}\d\d)))\W*")
+_PHONE_TAIL = re.compile(r"\W*\d{3}( ?[–—/-] ?| ?)\d\d\1\d\d(?!\d)")  # 123-45-67 ₽ is never a price
 _PAIRS = re.compile(r"(?<!\d)(?<!\d\.)0[1-9](?:[^\w,;:]{1,3}\d\d){4}(?![\d:]|\.\d)")  # 06.12.20 21.25 is rather a phone than a date
 _SHARES = re.compile(r"(?<![\w%])\d{1,3}%(?: ?\d{1,3}%)+")  # 50%25%25%, a yarn
 _SHARE = "\ue000"  # stands for % in it while encoded words are looked for
@@ -483,7 +490,9 @@ def mask_shop_text(text: str) -> str:
         while inside and not _digits(text[inside[-1][1]:right]):
             right = inside.pop()[0]
         digits = _digits(text[left:right])
-        if start < end and (not digits or _WHOLE_PHONE.fullmatch(digits)):  # nothing, or one whole phone
+        whole = (_WHOLE_PHONE.fullmatch(digits) and _PHONE_LAYOUT.fullmatch(text[left:right])
+                 and not _PHONE_TAIL.match(text[right:end]))
+        if start < end and (not digits or whole):  # nothing, or one whole phone
             pieces += mask_free_text(text[written:start]), text[start:left], mask_free_text(text[left:right]), text[right:end]
             written = end
     return "".join(pieces) + mask_free_text(text[written:])

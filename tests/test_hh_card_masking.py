@@ -150,6 +150,34 @@ def test_shop_text_still_hides_contacts_and_secrets(text):
         assert text not in pii.mask_shop_text(around.format(text))
 
 
+@pytest.mark.parametrize("price", ["900-1200 ₽", "500–1500 ₽", "1 500 ₽", "10 500 / 12 500 ₽"])
+@pytest.mark.parametrize("phone", ["+7 (916) 123-45-67", "8 916 123-45-67", "89161234567"])
+def test_an_ordinary_price_after_a_whole_phone_stays(phone, price):
+    assert pii.mask_shop_text(f"{phone} {price}") == f"…45-67 {price}"
+
+
+@pytest.mark.parametrize("phone", ["+7 (49624) 2-12-34", "8 (49624) 21234", "8(49624)2-12-34", "+7 (49624) 212-34",
+                                   "+7 (4962) 12-12-34", "+7 (4962) 121-234", "+7 4962 121-234", "8 4962 121-234",
+                                   "8 49624 2-12-34"])
+def test_a_date_and_a_price_after_a_small_town_phone_stay(phone):
+    shown = pii.mask_shop_text(f"{phone} 28.12.2026 19:00 1 500 ₽")
+    assert shown.endswith(" 28.12.2026 19:00 1 500 ₽")
+    assert "4962" not in shown
+
+
+@pytest.mark.parametrize("order", ["912345", "495123", "8123456", "77810875", "123", "912-34-56"])
+@pytest.mark.parametrize("phone", ["+7 (916) 123-45-67", "8 (916) 123-45-67", "(916) 1234567", "+7 (916) 123 45 67",
+                                   "+7 (916) 123–45–67", "+7 916 123—45—67", "8 916 123/45/67", "8 916 - 123 - 45 - 67",
+                                   "8 916 123-4567", "+7 916 123–4567",
+                                   "8916 123-4567", "8916 12345-67", "8916 123–45-67", "8 916. 123-4567", "8 [916] 123-4567",
+                                   "8 916: 123-4567", "+7 916 − 123-4567"])
+@pytest.mark.parametrize("after", [" ₽", " р.", " 1 500 ₽"])
+def test_a_phone_after_an_order_number_is_not_a_price(order, phone, after):
+    """The order number and the start of the phone count ten digits together (#1336)."""
+    shown = re.sub(r"\D", "", pii.mask_shop_text(f"Заказ {order} {phone}{after}"))
+    assert "1234567" not in shown
+
+
 @pytest.mark.parametrize("text", [
     "Телефон +7&nbsp;(916)&nbsp;123-45-67", "+7&amp;nbsp;916&amp;nbsp;123-45-67", "+7 9<b>16</b> 123-45-67",
     '<a href="tel:+79161234567">Звоните</a>', "<td>+7 916</td><td>123-45-67</td>", "8 916 123&shy;45&#8203;67",
