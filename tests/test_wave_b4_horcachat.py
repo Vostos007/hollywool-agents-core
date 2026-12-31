@@ -489,7 +489,9 @@ if sys.argv[1:3] == ['worktree', 'show']:
     selector = sys.argv[sys.argv.index('--worktree') + 1]
     paths = json.loads(os.environ.get('FAKE_ORCA_WORKTREES') or '{}')
     if selector in paths:
-        print(json.dumps({'ok': True, 'result': {'worktree': {'path': paths[selector]}}}), flush=True)
+        row = paths[selector]
+        tree = row if isinstance(row, dict) else {'path': row}
+        print(json.dumps({'ok': True, 'result': {'worktree': tree}}), flush=True)
     else:
         print(json.dumps({'ok': False, 'error': {'code': 'selector_not_found'}}), flush=True)
     sys.exit(0)
@@ -816,6 +818,77 @@ NATIVE_LAUNCH = {'ok': True, 'result': {'launch': {
     'prompt': {'delivery': 'submit', 'outcome': 'journaled', 'messageId': 'msg_1'}}}}
 
 
+
+EXPLICIT_TREE = {'id': 'repo::/other', 'repoId': 'repo', 'path': '/other',
+                 'hostId': 'local', 'isBare': False, 'isArchived': False}
+EXPLICIT_SELECTOR = 'id:' + EXPLICIT_TREE['id']
+
+
+def test_explicit_worktree_preview(relay, tmp_path, monkeypatch):
+    _source(monkeypatch)
+    monkeypatch.setenv('FAKE_ORCA_WORKTREES', json.dumps({EXPLICIT_SELECTOR: EXPLICIT_TREE}))
+    result = relay('codex', 'check another project', '--worktree', EXPLICIT_SELECTOR, '--dry-run', '--json')
+    assert result.returncode == 0, result.stderr + result.stdout
+    plan = json.loads(result.stdout)
+    argv = plan['orca_argv']
+    assert plan['worktree'] == EXPLICIT_SELECTOR
+    assert argv.count('--worktree') == 1 and argv[argv.index('--worktree') + 1] == EXPLICIT_SELECTOR
+    assert not (tmp_path / 'orca-argv.json').exists()
+
+
+@pytest.mark.parametrize('received', ['repo::/other', 'repo::workspace', None])
+def test_explicit_worktree_requires_matching_receipt(local_handoff, monkeypatch, tmp_path, received):
+    invoke, scheduled = local_handoff
+    _source(monkeypatch)
+    monkeypatch.setenv('FAKE_ORCA_WORKTREES', json.dumps({EXPLICIT_SELECTOR: EXPLICIT_TREE}))
+    reply = json.loads(json.dumps(NATIVE_LAUNCH))
+    reply['result']['launch']['worktreeId'] = received
+    monkeypatch.setenv('FAKE_ORCA_REPLY', json.dumps(reply))
+    code, receipt = invoke('codex', 'check another project', '--worktree', EXPLICIT_SELECTOR)
+    argv = json.loads((tmp_path / 'orca-argv.json').read_text())
+    assert argv[argv.index('--worktree') + 1] == EXPLICIT_SELECTOR
+    assert not scheduled
+    success = received == EXPLICIT_TREE['id']
+    assert (code == 0) == success, receipt
+    assert (tmp_path / 'orca-rename-argv.json').exists() == success
+
+
+@pytest.mark.parametrize('change', [None, {'isArchived': True}, {'isBare': True},
+                                    {'hostId': 'ssh:remote'}, {'id': 'repo::/elsewhere'},
+                                    {'repoId': 'elsewhere'}, {'path': '/elsewhere'}])
+def test_explicit_worktree_rejects_unverified_target(relay, tmp_path, monkeypatch, change):
+    _source(monkeypatch)
+    trees = {} if change is None else {EXPLICIT_SELECTOR: {**EXPLICIT_TREE, **change}}
+    monkeypatch.setenv('FAKE_ORCA_WORKTREES', json.dumps(trees))
+    result = relay('codex', 'check another project', '--worktree', EXPLICIT_SELECTOR, '--json')
+    assert result.returncode != 0 and 'Traceback' not in result.stderr
+    assert not (tmp_path / 'orca-argv.json').exists()
+
+
+def test_explicit_same_worktree_preserves_source(local_handoff, monkeypatch):
+    invoke, scheduled = local_handoff
+    _source(monkeypatch)
+    snapshot = json.loads(os.environ['FAKE_ORCA_AGENTS'])
+    snapshot['result']['agents'][0]['worktreeId'] = EXPLICIT_TREE['id']
+    monkeypatch.setenv('FAKE_ORCA_AGENTS', json.dumps(snapshot))
+    monkeypatch.setenv('FAKE_ORCA_WORKTREES', json.dumps({EXPLICIT_SELECTOR: EXPLICIT_TREE}))
+    reply = json.loads(json.dumps(NATIVE_LAUNCH))
+    reply['result']['launch']['worktreeId'] = EXPLICIT_TREE['id']
+    monkeypatch.setenv('FAKE_ORCA_REPLY', json.dumps(reply))
+    code, receipt = invoke('codex', 'separate', '--worktree', EXPLICIT_SELECTOR)
+    assert code == 0 and not scheduled
+    assert receipt['source_close'] == {'status': 'skipped', 'reason': 'separate_chat'}
+
+
+@pytest.mark.parametrize('flag', ['--task-id', '--board-id', '--from-owner', '--to-owner'])
+def test_explicit_worktree_cannot_move_ownership(relay, tmp_path, monkeypatch, flag):
+    monkeypatch.setenv('FAKE_ORCA_WORKTREES', json.dumps({EXPLICIT_SELECTOR: EXPLICIT_TREE}))
+    result = relay('codex', 'check another project', '--worktree', EXPLICIT_SELECTOR,
+                   flag, 'demo', '--dry-run', '--json')
+    assert result.returncode != 0 and 'Traceback' not in result.stderr
+    assert not (tmp_path / 'orca-argv.json').exists()
+
+
 @pytest.mark.parametrize(('args', 'name'), [
     (('Смена модели в чате',), 'Смена модели в чате'),
     (('Смена модели\nвторая строка не входит',), 'Смена модели'),
@@ -877,8 +950,9 @@ def test_shared_horcachat_skill_names_chats_and_switches_model_in_place():
     assert '`chat_name`' in skill and 'orca chat rename' in skill
     assert 'hw-chat model' in skill and 'in_place_unsupported' in skill
 
-def test_chat_rejects_worktree_option(relay):
-    result = relay('codex', '--worktree', 'selected')
+@pytest.mark.parametrize('selector', ['selected', 'repo::/other', 'id:repo::relative', 'id:repo::/a\nb'])
+def test_chat_rejects_worktree_option(relay, selector):
+    result = relay('codex', '--worktree', selector)
     assert result.returncode == 2
     assert '--worktree' in result.stderr
 

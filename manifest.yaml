@@ -87,7 +87,7 @@ skills:
     kind: own
     source: hollywool-agents
     version: "3"
-    sha256: "d89900ea5719bcf8684e5df0c6a8c612a4630425d26b85979c9d86abff74318b"
+    sha256: "13a39a53fce2de8cf0d85959e77871798f8f0ef0475b12a1cffad0037c711910"
 
 hooks:
   - name: instructions-check
@@ -535,7 +535,7 @@ tools:
     kind: own
     source: hollywool-agents
     version: "4"
-    sha256: "52cc4e9955248b80275b1e34805d2ab23abddd6216f7d0cc0fc3a05515e38115"
+    sha256: "b3c921b19556afe309bb5b90be95493f173f76a2d00ec0531ae9f5d72c3dd16b"
 
   - name: hw-chat
     path: bin/hw-chat

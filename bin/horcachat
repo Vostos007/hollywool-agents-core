@@ -108,6 +108,22 @@ def invoke(argv, **kwargs):
     return receipt, f'exit code {proc.returncode}' if proc.returncode else error
 
 
+def registered_target(cli, selector):
+    """Require one exact local Git worktree. Never fall back to the caller."""
+    try:
+        shown, error = invoke([cli, 'worktree', 'show', '--worktree', selector, '--json'], timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if error or shown.get('ok') is not True:
+        return False
+    target = object_at(shown, 'result', 'worktree')
+    repo, path = selector[3:].split('::', 1)
+    return (isinstance(target, dict) and target.get('id') == selector[3:]
+            and target.get('repoId') == repo and target.get('path') == path
+            and target.get('hostId') == 'local' and target.get('isArchived') is False
+            and target.get('isBare') is False)
+
+
 def caller_place(cli):
     """(селектор --worktree для запуска, путь репозитория вызывающего рабочего
     дерева | None — взять cwd). Место сессии — из orca agent show (один
@@ -342,6 +358,9 @@ def handoff_and_launch(args, profile, argv, from_owner, to_owner, cancelled, exi
                 if isinstance(sid, str) and (sid in existing or sid == os.getenv("ORCA_AGENT_SESSION_ID")):
                     launch_receipt = {}
                 return failure('fresh chat identity not confirmed')
+        if args.worktree is not None and (not modern or outcome.get('kind') != 'structured'
+                                          or launch.get('worktreeId') != args.worktree[3:]):
+            return failure('target worktree not confirmed')
         if modern and not isinstance(prompt, dict):
             return failure('prompt delivery not confirmed')
         if modern:
@@ -527,11 +546,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('target', choices=defaults)
     parser.add_argument('focus_text', nargs='?')
+    parser.add_argument('--worktree', metavar='id:REPO_ID::/PATH',
+                        help='Open a separate chat in a registered local Git worktree and keep this chat open')
     for name in ('task-id', 'board-id', 'from-owner', 'to-owner', 'handoff-doc', 'name'):
         parser.add_argument('--' + name)
     for name in ('focus', 'dry-run', 'json'):
         parser.add_argument('--' + name, action='store_true')
     args = parser.parse_args()
+    if args.worktree is not None and (not args.worktree.isprintable()
+            or not re.fullmatch(r'id:[a-zA-Z0-9._-]+::/.+', args.worktree)):
+        parser.error('--worktree requires an exact id:REPO_ID::/PATH selector')
+    if args.worktree is not None and any(x is not None for x in (
+            args.task_id, args.board_id, args.from_owner, args.to_owner)):
+        parser.error('--worktree starts a separate chat and cannot transfer ownership')
     if args.handoff_doc is not None:
         args.handoff_doc = str(Path(args.handoff_doc).absolute())
     profile = defaults[args.target]
@@ -541,6 +568,8 @@ def main():
 
     prompt = ['Продолжи работу по эстафете. В hw-run и hw-board используй владельца текущей сессии.',
               f'Метка передачи для старых квитанций: {to_owner}.']
+    if args.worktree is not None:
+        prompt = ['Работай в проекте ' + args.worktree + '. Сначала проверь проект и владельца задачи.']
     if args.task_id is not None:
         prompt.append(f'Задача: {args.task_id}.')
     if args.handoff_doc is not None:
@@ -563,7 +592,13 @@ def main():
 
 def run(args, profile, agent, model, effort, prompt, from_owner, to_owner, cancelled):
     cli = orca_cli_command()
-    selector, _ = caller_place(cli)
+    if args.worktree is None:
+        selector, _ = caller_place(cli)
+    else:
+        selector = args.worktree
+        if not registered_target(cli, selector):
+            print(json.dumps({'ok': False, 'error': 'unverified target worktree', 'rollback': {}}))
+            return 1
     argv = [cli, 'agent', 'launch', '--agent', agent, '--surface', 'chat']
     if selector:
         argv += ['--worktree', selector]
@@ -606,7 +641,9 @@ def run(args, profile, agent, model, effort, prompt, from_owner, to_owner, cance
         worktree = launch.get('worktreeId')
         origin = [row for row in rows if row.get('orcaSessionId') == source]
         receipt['source_close'] = {'status': 'skipped', 'reason': 'no_verified_source'}
-        if (not cancelled() and source and dest and source != dest and worktree
+        if args.worktree is not None:
+            receipt['source_close']['reason'] = 'separate_chat'
+        elif (not cancelled() and source and dest and source != dest and worktree
                 and selector == f'id:{worktree}' and len(origin) == 1
                 and origin[0].get('kind') == 'chat' and origin[0].get('hostId') == 'local'
                 and origin[0].get('worktreeId') == worktree):

@@ -39,3 +39,13 @@ description: Передать живую задачу другой оболоч�
    `hw-chat model <orca-session-id> --model <id> [--effort <уровень>]` меняет
    модель открытого чата Claude на месте. Для Codex и прочих — код 4
    `in_place_unsupported`: переключатель модели в окне чата Orca.
+
+## Separate project chat
+
+Use `orca worktree list --repo name:PROJECT` to identify a registered local
+Git worktree. Check for an existing owner before opening a fresh chat.
+Preview with `horcachat codex "Task" --worktree 'id:REPO_ID::/absolute/path' --dry-run --json`.
+Verify the exact target and omit `--dry-run` to open it. This mode keeps the
+source open and rejects owner, task and board transfer flags. Include only
+context authorized for the destination. Check the returned worktree and
+delivery receipt before treating the new session as started.
