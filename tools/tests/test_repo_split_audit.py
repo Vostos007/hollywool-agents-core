@@ -1983,6 +1983,9 @@ def test_py_path_refs_resolves_variables_and_skips_unknowns():
     ("require '../' . 'twig.php';", "src/twig.php"),
     ("if ($show):include __DIR__ . '/twig.php'; endif;", "src/parts/twig.php"),
     ("$c = ['a'=>include 'twig.php'];", "src/parts/twig.php"),
+    ("foreach (require __DIR__ . '/twig.php' as $k => $v) {}", "src/parts/twig.php"),
+    ("require __DIR__ . '/twig.php' or die('x');", "src/parts/twig.php"),
+    ("$c = (include 'twig.php' ?: []);", "src/parts/twig.php"),
     ("Loader::include('twig.php');", None),
     ("echo \"require __DIR__ . '/twig.php';\";", None),
     ("$x->include('twig.php'); $require = 'twig.php';", None),
@@ -2000,6 +2003,136 @@ def test_php_require_refs_resolves_dir_and_literals(code, want):
     files = {"src/parts/twig.php", "src/twig.php", "outside.php"}
     refs = _paths_mod().php_require_refs(f"<?php\n{code}\n", "src/parts/page.php", files)
     assert refs == ({want} if want else set())
+
+
+@pytest.mark.parametrize("code, want", [  # issue #1103: a variable or a constant of the file
+    ("$root = __DIR__;\nrequire_once $root . '/twig.php';", "src/parts/twig.php"),
+    ("$root = dirname(__FILE__);\nrequire $root . '/twig.php';", "src/parts/twig.php"),
+    ("$twig = __DIR__ . '/twig.php';\nrequire_once $twig;", "src/parts/twig.php"),
+    ("$root = 'src';\nrequire_once $root . '/twig.php';", "src/twig.php"),
+    ("const TWIG = __DIR__ . '/twig.php';\nrequire TWIG;", "src/parts/twig.php"),
+    ("define('TWIG', __DIR__ . '/twig.php');\nrequire TWIG;", "src/parts/twig.php"),
+    ('define("TWIG", dirname(__DIR__) . "/twig.php");\nrequire TWIG;', "src/twig.php"),
+    # цепочка: присваивание через другую переменную или константу этого же файла
+    ("$root = __DIR__;\n$twig = $root . '/twig.php';\nrequire $twig;", "src/parts/twig.php"),
+    ("$root = dirname(__DIR__);\n$twig = $root . DIRECTORY_SEPARATOR . 'twig.php';\nrequire $twig;", "src/twig.php"),
+    ("const ROOT = __DIR__;\n$twig = ROOT . '/twig.php';\nrequire $twig;", "src/parts/twig.php"),
+    ("define('ROOT', __DIR__);\nconst TWIG = ROOT . '/twig.php';\nrequire TWIG;", "src/parts/twig.php"),
+    ("$root = __DIR__;\ndefine('TWIG', $root . '/twig.php');\nrequire TWIG;", "src/parts/twig.php"),
+    # неизвестная часть выражения делает неизвестным только этот вариант
+    ("$root = 'src';\n$root = root_path();\nrequire_once $root . '/twig.php';", "src/twig.php"),
+    ("$twig = $root . '/twig.php';\nrequire $twig;", None),
+    # the variable inside a string, a qualified constant
+    ('$root = __DIR__;\nrequire "$root/twig.php";', "src/parts/twig.php"),
+    ('$root = __DIR__;\nrequire "{$root}/twig.php";', "src/parts/twig.php"),
+    ('$root = __DIR__;\n$twig = "$root/twig.php";\nrequire $twig;', "src/parts/twig.php"),
+    ("define('ROOT', __DIR__);\nrequire \\ROOT . '/twig.php';", "src/parts/twig.php"),
+    ("\\define('TWIG', __DIR__ . '/twig.php');\nrequire TWIG;", "src/parts/twig.php"),
+    ("const DIRNAME = __DIR__;\nrequire DIRNAME . '/twig.php';", "src/parts/twig.php"),
+    ("define('REALPATH', __DIR__);\nrequire REALPATH . '/twig.php';", "src/parts/twig.php"),
+    ("class A { const ENUM = 1; function run() { $r = __DIR__; require $r . '/twig.php'; } }", "src/parts/twig.php"),
+    ("use Foo\\Bar as Enum;\nfunction run() { $r = __DIR__; require $r . '/twig.php'; }", "src/parts/twig.php"),
+    ("function run(Enum $e): Enum { $r = __DIR__; require $r . '/twig.php'; }", "src/parts/twig.php"),
+    ("enum Kind: string { const ROOT = __DIR__; }\nrequire ROOT . '/twig.php';", None),
+    ("$o = new class(1) extends B { const ROOT = __DIR__; };\nrequire ROOT . '/twig.php';", None),
+    ('$root = __DIR__;\nrequire "$root[0]/twig.php";', None),
+    ('$root = __DIR__;\nrequire "{$root->dir}/twig.php";', None),
+    ("$root = __DIR__;\nrequire '$root/twig.php';", None),
+    ("$twig = 'twig.php';\nrequire $twig['x'];", None),
+    ("$twig = 'twig.php';\nrequire $twig->path;", None),
+    # другой регистр имени переменной: имена переменных PHP чувствительны к регистру
+    ("$Root = __DIR__;\nrequire_once $root . '/twig.php';", None),
+    ("const ROOT = __DIR__;\nrequire root . '/twig.php';", None),
+    ("$root = __DIR__;\nrequire $root[0] . '/twig.php';", None),
+    ("$root = __DIR__;\nrequire $root . '/twig.php' . missing();", None),
+    # имя в комментарии и в строке — не присваивание
+    ("// $root = __DIR__;\nrequire_once $root . '/twig.php';", None),
+    ('$s = \'$root = "/src"\';\nrequire_once $root . \'/twig.php\';', None),
+])
+def test_php_require_refs_resolves_variables_and_constants(code, want):
+    files = {"src/parts/twig.php", "src/twig.php", "outside.php"}
+    refs = _paths_mod().php_require_refs(f"<?php\n{code}\n", "src/parts/page.php", files)
+    assert refs == ({want} if want else set())
+
+
+def test_php_require_rejects_an_unknown_suffix():
+    page = "<?php $root = __DIR__; require $root[0];"
+    assert _paths_mod().php_require_refs(page, 'src/parts/page.php', {'src/parts'}) == set()
+
+
+def test_php_require_refs_variable_stands_for_every_value():
+    """Переменная означает все значения, присвоенные ей в файле: какое из них увидит require,
+    зависит от запуска, а потерянная зависимость хуже лишней, которую разберёт человек."""
+    files = {"src/parts/twig.php", "src/twig.php"}
+    page = "<?php $root = __DIR__;\n$root = 'src';\nrequire_once $root . '/twig.php';\n"
+    assert _paths_mod().php_require_refs(page, "src/parts/page.php", files) == files
+
+
+@pytest.mark.parametrize("grow", [
+    "$p = 'cfg';\n$p .= '/x.php';\nrequire $p;\n",
+    "$p = 'cfg';\n$p = $p . '/x.php';\nrequire $p;\n",
+])
+def test_php_concat_assignment_extends_each_value_once(grow):
+    """`.=` (и `= $p .`) удлиняет значение один раз: повторное склеивание того же присваивания
+    не даёт '/x.php/x.php', как не даёт его и один запуск PHP."""
+    files = {"cfg/x.php", "cfg/x.php/x.php"}
+    assert _paths_mod().php_require_refs(f"<?php\n{grow}", "t/main.php", files) == {"cfg/x.php"}
+
+
+def test_php_assignment_cycle_terminates_and_stays_bounded():
+    """Цикл присваиваний завершается: без затравки оба имени неизвестны, с затравкой значения
+    растут лишь до потолков длины и числа, реальная цепочка 'cfg' → 'cfg/1/2' находится."""
+    import time
+    mod = _paths_mod()
+    files = {"cfg/x.php", "cfg/1/2/x.php"}
+    pure = "<?php\n$a = $b . '/1';\n$b = $a . '/2';\nrequire $a . '/x.php';\n"
+    assert mod.php_require_refs(pure, "t/main.php", files) == set()
+    seeded = "<?php\n$a = 'cfg';\n$b = $a . '/1';\n$a = $b . '/2';\nrequire $a . '/x.php';\n"
+    start = time.process_time()
+    assert mod.php_require_refs(seeded, "t/main.php", files) == files
+    assert time.process_time() - start < 1.0
+
+
+def test_php_unterminated_assignments_scale_linearly():
+    mod = _paths_mod()
+    for suffix in ('', "'x';"):
+        ratio = _growth(lambda text: mod.php_require_refs(text, 't/main.php', set()),
+                        lambda n: '<?php ' + '$x = ' * n + suffix, 2_000)
+        assert ratio < 24, ratio
+
+
+def test_php_class_properties_and_constants_are_not_file_names():
+    """Свойства классов и классовые константы не разбираются: bare-имя на них не ссылается
+    ($this->root, Cls::TWIG), файловая переменная или константа — другая сущность."""
+    page = ("<?php\nclass Loader {\n    private $root = __DIR__;\n"
+            "    const TWIG = __DIR__ . '/twig.php';\n}\n"
+            "require $root . '/twig.php';\nrequire TWIG . '/twig.php';\n")
+    assert _paths_mod().php_require_refs(page, "src/page.php", {"src/twig.php"}) == set()
+
+
+@pytest.mark.parametrize("backwards", [False, True])
+def test_php_path_variable_values_travel_a_long_chain_in_linear_time(backwards):
+    """$x0 = $x1 . '/d0'; ... $xk = __DIR__: значение доходит до require в обоих порядках
+    записи, за линейное время (как цепочка Path-переменных в Python)."""
+    mod = _paths_mod()
+
+    def chain(k):
+        lines = [f"$x{i} = $x{i + 1} . '/d{i}';" for i in range(k)] + [f"$x{k} = __DIR__;"]
+        return "<?php\n" + "\n".join(lines[::-1] if backwards else lines) + "\nrequire $x0 . '/priv.json';\n"
+
+    want = "t/" + "/".join(f"d{i}" for i in reversed(range(500))) + "/priv.json"
+    assert mod.php_require_refs(chain(500), "t/gen.php", {want}) == {want}
+    ratio = _growth(lambda t: mod.php_require_refs(t, "t/gen.php", set()), chain, 1_000)
+    assert ratio < 24, f"php_require_refs: 8x longer chain took {ratio:.1f}x time, expected < 24 (linear ~8)"
+
+
+def test_audit_reports_path_dependency_through_a_php_variable(repo):
+    repo.write("src/hidden/conf.php", "DB = 1;\n")
+    repo.write("src/gen.php", "<?php $root = __DIR__;\nrequire_once $root . '/hidden/conf.php';\n")
+    repo.approve("src/gen.php")
+    code, rep, err = repo.audit("--max-private", "100")
+    assert code == 1, err
+    assert {f["path"]: f["private"] for f in checks(rep)["depends"]}["src/gen.php"] == ["src/hidden/conf.php"]
 
 
 @pytest.mark.parametrize("code", [
@@ -2047,7 +2180,7 @@ def test_php_dot_path_is_taken_from_both_usual_working_directories():
 ])
 def test_php_dirname_of_a_relative_path_is_the_one_php_gives(code, value):
     mod = _paths_mod()
-    assert mod._php_path(code, 0, "/r/src/run.php", "/r/src", 0)[0] == value
+    assert mod._php_path_values(code, 0, "/r/src/run.php", "/r/src", 0, {})[0] == ({value} if value is not None else set())
 
 
 def test_php_path_with_a_doubled_leading_slash_is_the_same_file():
