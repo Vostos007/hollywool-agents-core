@@ -2614,6 +2614,13 @@ class Store:
                 raise
         return exhausted
 
+    def last_attempts(self, row_ids: list[int], *, max_attempts: int) -> list[dict]:
+        """Payloads of the rows whose next failed attempt is their last one."""
+        with self._lock:
+            rows = [self._db.execute("SELECT payload FROM queue WHERE id = ? AND attempts + 1 >= ?",
+                                     (int(row_id), max_attempts)).fetchone() for row_id in row_ids]
+        return [json.loads(row[0]) for row in rows if row is not None]
+
     def queue_length(self, profile: str) -> int:
         with self._lock:
             row = self._db.execute("SELECT COUNT(*) FROM queue WHERE profile = ?", (profile,)).fetchone()

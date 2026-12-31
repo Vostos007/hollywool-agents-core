@@ -31,13 +31,10 @@ import json
 import re
 import shutil
 import socket
-import sqlite3
-from pathlib import Path
 
 import pytest
 
 from tools.hh import digest, hh_say, sayd
-from tools.hh import store as store_mod
 from tools.hh import route as route_mod
 from tools.hh import turns as turns_mod
 from tools.hh.routing import SITE_INTAKE_CHANNEL
@@ -544,7 +541,7 @@ def test_class7_r10a_busy_listener_then_narration_is_quiet_exhausted(tmp_path):
 def test_quiet_exhausted_inbox_submit_error_is_best_effort(tmp_path):
     """Given quiet exhaustion after rows settle, When the inbox submit raises,
     Then run_pending finishes, failed_requests holds the question, and the audit
-    records quiet-unresolved-dm-failed — the runner never propagates the error."""
+    records unanswered-record-failed — the runner never propagates the error."""
     runner, st, poster, _claude, spy = make_turns(
         tmp_path, claude=TurnClaude(stdout=SILENT_NARRATION),
         inbox=RecordingInbox(fail_times=10**6))
@@ -553,53 +550,8 @@ def test_quiet_exhausted_inbox_submit_error_is_best_effort(tmp_path):
     assert st.queue_length("general") == 0
     assert st.failed_request_count("general") == 1
     assert poster.posts == []
-    assert any(kind == "quiet-unresolved-dm-failed" for kind, _ in spy.records)
+    assert any(kind == "unanswered-record-failed" for kind, _ in spy.records)
     assert any(kind == "turn-quiet-exhausted" for kind, _ in spy.records)
-
-
-def test_quiet_exhausted_watch_meta_busy_does_not_abort_run_batch(tmp_path):
-    """Given two threads in one batch, When quiet exhausts the first and
-    set_watch_meta raises sqlite3.OperationalError once, Then the first row is
-    in failed_requests, run_batch returns, and the second thread is processed."""
-    from tests.test_hh_turns import AuditSpy, FakePoster, event
-
-    st = store_mod.Store(Path(":memory:"))
-    poster = FakePoster()
-    claude = TurnClaude(stdout=SILENT_NARRATION)
-    spy = AuditSpy()
-    runner = turns_mod.TurnRunner(
-        store=st,
-        audit=spy,
-        poster=poster,
-        state_dir=tmp_path,
-        claude=claude,
-        replies=lambda channel, ts, limit, cursor=None: [],
-        now=lambda: 1000.0,
-        day=lambda: "2026-12-14",
-        socket_path=str(tmp_path / "hh-say.sock"),
-    )
-    original_set = st.set_watch_meta
-    calls = {"n": 0}
-
-    def flaky_set_watch_meta(key, value):
-        calls["n"] += 1
-        if calls["n"] == 1:
-            raise sqlite3.OperationalError("database is locked")
-        return original_set(key, value)
-
-    st.set_watch_meta = flaky_set_watch_meta
-    st.enqueue("general", event(1))
-    st.enqueue("general", event(2, user="U2", thread_ts="5.0", ack_ts="5.1"))
-    rows = st.peek_batch("general")
-    runner.run_batch(
-        "general",
-        [payload for _row_id, payload in rows],
-        row_ids={payload["event_id"]: row_id for row_id, payload in rows},
-    )
-    assert st.failed_request_count("general") == 2
-    assert st.queue_length("general") == 0
-    assert any("вопрос 2" in call["prompt"] for call in claude.calls)
-    assert calls["n"] >= 1
 
 
 def test_class7_r10b_deny_hook_shape_then_narration_matches_quiet_path(tmp_path):
@@ -785,19 +737,144 @@ def test_class7_r10g_quiet_budget_survives_restart_and_retry_can_deliver(tmp_pat
     assert poster2.dms == []
 
 
-def test_class7_r10h_two_unresolved_within_an_hour_share_one_inbox_record(tmp_path):
-    """Given (h): two requests exhaust quiet retry within an hour, When both
-    land in failed_requests, Then exactly one coordinator-inbox record is
-    made (the hourly rate limit persists; never an owner DM)."""
+def test_class7_r10h_every_unresolved_request_gets_its_own_inbox_record(tmp_path):
+    """Given (h): two threads exhaust quiet retry within an hour, When both land in
+    failed_requests, Then each has its own coordinator record with a link (never an owner DM)."""
     box = RecordingInbox()
-    runner, st, poster, _claude, spy = make_turns(
+    runner, st, poster, _claude, _spy = make_turns(
         tmp_path, claude=TurnClaude(stdout=SILENT_NARRATION), inbox=box)
-    st.enqueue("general", turn_event(1))
-    st.enqueue("general", turn_event(2, ts="20.0", ack_ts="2.1"))
+    st.enqueue("general", turn_event(1, channel="C0AAAAAAA"))
+    st.enqueue("general", turn_event(2, channel="C0AAAAAAA", ts="20.0", thread_ts="20.0", ack_ts="2.1"))
     runner.run_pending("general")
     assert st.failed_request_count("general") == 2
-    assert len(box.records) == 1
+    assert [key for key, _title, _body in box.records] == ["turns:unanswered:E1", "turns:unanswered:E2"]
+    assert box.records[1][2] == [turns_mod.UNANSWERED_QUIET, "Сообщений: 1.",
+                                 "https://slack.com/archives/C0AAAAAAA/p200"]
+    assert "вопрос" not in str(box.records)  # links only, no staff text
     assert poster.posts == [] and poster.dms == []
+
+
+def test_quiet_exhausted_records_before_the_rows_settle(tmp_path):
+    """A stop between the two steps repeats the turn; it must not lose the record."""
+    box = RecordingInbox()
+    runner, st, _poster, _claude, _spy = make_turns(
+        tmp_path, claude=TurnClaude(stdout=SILENT_NARRATION), inbox=box)
+    seen = []
+    settle = st.settle_quiet_exhausted
+    st.settle_quiet_exhausted = lambda *a, **kw: (seen.append(len(box.records)), settle(*a, **kw))[1]
+    st.enqueue("general", turn_event(1))
+    runner.run_pending("general")
+    assert seen == [1] and st.failed_request_count("general") == 1
+
+
+def test_model_failure_reaches_the_coordinator_once(tmp_path):
+    box = RecordingInbox()
+    runner, st, poster, _claude, _spy = make_turns(tmp_path, claude=TurnClaude(rc=1, stdout="boom"), inbox=box)
+    st.enqueue("general", turn_event(1))
+    runner.run_pending("general")
+    assert [text for *_where, text in poster.posts] == [turns_mod.MODEL_DOWN_TEXT]
+    assert [(key, body[0]) for key, _t, body in box.records] == [
+        ("turns:unanswered:E1", turns_mod.UNANSWERED_MODEL)]
+
+
+def test_rejected_failure_notice_is_recorded_when_attempts_run_out(tmp_path):
+    box = RecordingInbox()
+    runner, st, poster, _claude, _spy = make_turns(tmp_path, claude=TurnClaude(rc=1, stdout="boom"), inbox=box)
+    poster.fail_posts = poster.fail_updates = True
+    st.enqueue("general", turn_event(1))
+    for _ in range(turns_mod.MAX_FAILED_ATTEMPTS):
+        assert box.records == []
+        with pytest.raises(turns_mod.AnswerNotDelivered):
+            runner.run_pending("general")
+    assert st.failed_request_count("general") == 1
+    assert [body[0] for _k, _t, body in box.records] == [turns_mod.UNANSWERED_FAILED]
+
+
+def test_a_stop_at_the_last_failed_attempt_keeps_the_record(tmp_path):
+    """The request leaves the queue for good, so its record must already be there."""
+    box = RecordingInbox()
+    runner, st, poster, _claude, _spy = make_turns(tmp_path, claude=TurnClaude(rc=1, stdout="boom"), inbox=box)
+    poster.fail_posts = poster.fail_updates = True
+    st.enqueue("general", turn_event(1))
+    with pytest.raises(turns_mod.AnswerNotDelivered):
+        runner.run_pending("general")
+    settle = st.settle_turn
+
+    def stop_after_commit(*args, **kwargs):
+        settle(*args, **kwargs)
+        raise SystemExit("stopped")
+
+    st.settle_turn = stop_after_commit
+    with pytest.raises(SystemExit):
+        runner.run_pending("general")
+    assert st.failed_request_count("general") == 1
+    assert [key for key, _t, _b in box.records] == ["turns:unanswered:E1"]
+
+
+def test_a_stored_promise_is_not_served_as_an_answer(tmp_path):
+    """The bot stopped after the promise got into the answer cache: the restart asks the model again."""
+    box = RecordingInbox()
+    runner, st, _poster, claude, _spy = make_turns(
+        tmp_path, claude=TurnClaude(say_text="Проверяю, ответ будет здесь."), hh_say=True, inbox=box)
+    question = turn_event(1, ts="1.0")
+    st.cache_put(question["user"], "C1", "1.0", question["text"], "Проверяю, ответ будет здесь.", now=1000.0)
+    st.enqueue("general", question)
+    runner.run_pending("general")
+    assert len(claude.calls) == 1
+    assert [body[0] for _k, _t, body in box.records] == [turns_mod.UNANSWERED_PROMISE]
+
+
+def test_a_direct_chat_request_can_be_found_by_its_record(tmp_path):
+    """Direct chats have no shared link: the record names the chat and the event."""
+    box = RecordingInbox()
+    runner, st, _poster, _claude, _spy = make_turns(tmp_path, claude=TurnClaude(rc=1, stdout="boom"), inbox=box)
+    st.enqueue("general", turn_event(1, channel="D0DM00001"))
+    runner.run_pending("general")
+    assert box.records[0][2][-1] == "Личный чат D0DM00001, обращение E1"
+
+
+@pytest.mark.parametrize("said, recorded", [
+    ("Проверяю, ответ будет здесь.", True),
+    ("<@U1> Проверяю, ответ будет здесь", True),
+    ("Проверяю: ответ банка уже пришёл — платёж подтверждён.", False),
+    ("Проверяю.\n\nЗаказ оплачен картой, чек пробит в 12:40, деньги дошли. Клиенту можно отдать пряжу. "
+     "Это полный ответ.", False),
+    ("Заказ оплачен, можно отдавать.", False),
+])
+def test_a_bare_promise_reaches_the_coordinator(tmp_path, said, recorded):
+    """The turn's only post promises an answer that no one would send."""
+    box = RecordingInbox()
+    runner, st, _poster, _claude, _spy = make_turns(
+        tmp_path, claude=TurnClaude(say_text=said), hh_say=True, inbox=box)
+    st.enqueue("general", turn_event(1))
+    runner.run_pending("general")
+    assert [body[0] for _k, _t, body in box.records] == ([turns_mod.UNANSWERED_PROMISE] if recorded else [])
+    assert st.queue_length("general") == 0 and st.failed_request_count("general") == 0
+
+
+@pytest.mark.parametrize("state, closed, recorded", [
+    ("created", False, False), ("failed", False, True), ("uncertain", False, True), ("created", True, True)])
+def test_a_promise_with_an_open_ticket_is_not_reported(tmp_path, state, closed, recorded):
+    """An open ticket answers the thread by itself; a failed or a closed one does not."""
+    box = RecordingInbox()
+    runner, st, _poster, _claude, _spy = make_turns(
+        tmp_path, claude=TurnClaude(say_text="Проверяю, ответ будет здесь."), hh_say=True, inbox=box)
+    st.claim_ticket("C1", "1.0", "Vostos007/hollywool-ru", "site", now=1.0)
+    st.ticket_creating("C1", "1.0", now=1.0)
+    if state == "created":
+        st.ticket_created("C1", "1.0", 7, now=1.0)
+        st.sync_cases(now=1.0)
+    elif state == "uncertain":
+        st.ticket_uncertain("C1", "1.0", now=1.0)
+    else:
+        st.ticket_failed("C1", "1.0", "x", now=1.0)
+    assert st.ticket_row("C1", "1.0")["state"] == state
+    if closed:
+        st.case_set("C1", "1.0", state="closed", closed_at=2.0)
+        assert st.case("C1", "1.0")["state"] == "closed"
+    st.enqueue("general", turn_event(1))
+    runner.run_pending("general")
+    assert bool(box.records) is recorded
 
 
 def test_r13_p2_4_fresh_request_in_batch_keeps_its_own_quiet_retry(tmp_path):

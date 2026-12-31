@@ -29,19 +29,19 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import shutil
 import threading
-import time
 import uuid
 from collections.abc import Iterable
 from pathlib import Path
 
-from tools.hh import failure, lock, orchestrator, reply
+from tools.hh import failure, lock, orchestrator, reply, roles
 from tools.hh import store as store_mod
 from tools.hh.routing import SITE_INTAKE_CHANNEL, load_github_repos, session_authority
 from tools.hh.safelog import log_exc
 from tools.hh import sayd
-from tools.hh.slack_ops import SlackError
+from tools.hh.slack_ops import CHECKING_TEXT, SlackError
 
 logger = logging.getLogger("hh")
 
@@ -55,12 +55,15 @@ MODEL_DOWN_TEXT = "Не получилось ответить. Если непо
 MAX_FAILED_ATTEMPTS = 2
 SILENT_TOKEN = "HH_SILENT"
 QUIET_FAILED_REASON = "quiet-unresolved"
-QUIET_UNRESOLVED_DM_KEY = "quiet-unresolved-dm"
-QUIET_UNRESOLVED_DM_INTERVAL_S = 3600.0
-QUIET_UNRESOLVED_OWNER_TEXT = (
-    "В Slack остался вопрос без ответа: бот не доставил ответ "
-    "и не подтвердил молчание. Смотри status и логи."
-)
+UNANSWERED_QUIET = "Бот не отправил ответ и не подтвердил, что отвечать не нужно. В треде пусто."
+UNANSWERED_MODEL = "Модель не ответила. Сотрудник видит «Не получилось ответить»."
+UNANSWERED_FAILED = "Бот не смог ни ответить, ни сообщить о сбое. Попытки кончились."
+UNANSWERED_PROMISE = "Бот пообещал ответить в треде и закончил работу. Ответа не будет."
+
+
+def _bare_promise(text: str) -> bool:
+    """The whole post is the phrase the prompts give for a failed check: no answer in it."""
+    return re.sub(r"^<@\w+>\s*", "", text.strip()).rstrip(".! ").casefold() == CHECKING_TEXT.rstrip(".").casefold()
 
 
 class QuietRetry(Exception):
@@ -171,7 +174,7 @@ class TurnRunner:
         self.store = store
         self.audit = audit
         self.poster = poster
-        self._inbox = inbox  # coordinator sink for the quiet-unresolved record
+        self._inbox = inbox  # coordinator sink for requests left without an answer
         self.state_dir = state_dir
         self.claude = claude
         self.replies = replies
@@ -295,7 +298,7 @@ class TurnRunner:
             hit = None if scope is None else self.store.cache_get(
                 item["user"], scope[0], scope[1], item["text"], now=now,
             )
-            if hit is None:
+            if hit is None or _bare_promise(hit):  # a stored promise answers no one
                 uncached.append(item)
             else:
                 cached[item["event_id"]] = hit
@@ -525,12 +528,17 @@ class TurnRunner:
                 # One answer per turn (r7-C): the model already posted through
                 # hh-say, so the runner does not post again.
                 self.audit.record("turn_failed" if failed else "turn_done", event_ids=event_ids, turn_rc=rc, via="hh-say", chars=len(answer), **failure_details)
+                if (posts == 1 and delivered_say is not None and _bare_promise(delivered_say)
+                        and not info["ops_notice"] and not self._case_open(uncached[0])):
+                    self._record_unanswered(uncached, UNANSWERED_PROMISE)
                 return
             if notice_fail:
                 undelivered_notice = self._post_failure(uncached)
                 self.audit.record("turn_failed", event_ids=event_ids, turn_rc=rc, **failure_details)
                 if undelivered_notice:
                     raise AnswerNotDelivered(event_ids)
+                if not missing_site_prompt:  # that one has its own coordinator record
+                    self._record_unanswered(uncached, UNANSWERED_MODEL)
                 return
             envelope = failure.strict_json_object(stdout)
             num_turns = envelope.get("num_turns") if envelope is not None else None
@@ -602,6 +610,12 @@ class TurnRunner:
         failed_ids = self._row_ids_of(rows, failed)
         if not done_ids and not failed_ids:
             return
+        # Recorded first: a stop before the commit repeats the attempt, a stop after it loses nothing.
+        last: dict[tuple[str, str], list[dict]] = {}
+        for payload in self.store.last_attempts(failed_ids, max_attempts=MAX_FAILED_ATTEMPTS):
+            last.setdefault((payload["channel"], payload["thread_ts"]), []).append(payload)
+        for thread_items in last.values():
+            self._record_unanswered(thread_items, UNANSWERED_FAILED)
         for _row_id, payload, attempts in self.store.settle_turn(
             done_ids, failed_ids, profile=profile,
             max_attempts=MAX_FAILED_ATTEMPTS, now=self._day(),
@@ -776,35 +790,41 @@ class TurnRunner:
 
     def _finish_quiet_exhausted(self, profile: str, rows: dict[str, int], turn_group: list[dict],
                               event_ids: list[str]) -> None:
-        """Move rows to failed_requests and record the notice in the coordinator
-        inbox; no staff-thread post."""
+        """Record the notice in the coordinator inbox, then move rows to failed_requests; no
+        staff-thread post. In this order a crash in between repeats the turn and loses nothing."""
+        self._record_unanswered(turn_group, UNANSWERED_QUIET)
         row_ids = self._row_ids_of(rows, turn_group)
         self.store.settle_quiet_exhausted(
             row_ids, profile=profile, reason=QUIET_FAILED_REASON, now=self._day(),
         )
-        try:
-            self._notify_inbox_quiet_unresolved()
-        except Exception as exc:  # noqa: BLE001 - rows settled; batch must continue
-            log_exc(logger, "quiet unresolved inbox notify", exc)
         self.audit.record("turn-quiet-exhausted", event_ids=event_ids)
 
-    def _notify_inbox_quiet_unresolved(self) -> None:
-        """One coordinator-inbox record per hour; attempt time persists like work
-        notices. Never a DM to the owner (owner decision 17.12.2026)."""
-        now = self._now()
-        last = self.store.watch_meta_value(QUIET_UNRESOLVED_DM_KEY)
-        if last is not None and now - last < QUIET_UNRESOLVED_DM_INTERVAL_S:
-            return
-        self.store.set_watch_meta(QUIET_UNRESOLVED_DM_KEY, now)
-        if self._inbox is None:
-            self.audit.record("quiet-unresolved-inbox-missing")
-            return
+    def _case_open(self, item: dict) -> bool:
+        """The thread has a ticket still in work: its answer comes back by itself (cases.py)."""
         try:
-            self._inbox.submit(f"turns:quiet-unresolved:{time.time_ns()}", "H_H: вопрос без ответа",
-                               [QUIET_UNRESOLVED_OWNER_TEXT])
-        except Exception as exc:  # noqa: BLE001 - best-effort notice after rows settled
-            log_exc(logger, "quiet unresolved inbox submit", exc)
-            self.audit.record("quiet-unresolved-dm-failed")
+            ticket = self.store.ticket_row(item["channel"], item["thread_ts"])
+            case = self.store.case(item["channel"], item["thread_ts"])
+        except Exception as exc:  # noqa: BLE001 - unknown: an extra record beats a lost question
+            log_exc(logger, "case lookup", exc)
+            return False
+        return (ticket is not None and ticket["state"] == "created"
+                and (case is None or case["state"] == "open"))
+
+    def _record_unanswered(self, items: list[dict], why: str) -> None:
+        """One coordinator record per turn whose staff member is left without an answer, with
+        links to the messages. Never a DM to the owner (owner decision 17.12.2026), never raises:
+        the turn's rows settle whatever happens here."""
+        links = [roles.message_link(item.get("channel"), item.get("ts"))
+                 or f"Личный чат {item.get('channel')}, обращение {item['event_id']}" for item in items]
+        kept = False
+        try:
+            kept = self._inbox is not None and self._inbox.submit(
+                f"turns:unanswered:{items[0]['event_id']}", "H_H: сотрудник без ответа",
+                [why, f"Сообщений: {len(items)}.", *links]) is not False
+        except Exception as exc:  # noqa: BLE001 - best effort, the audit line below stays
+            log_exc(logger, "unanswered inbox submit", exc)
+        self.audit.record("unanswered-recorded" if kept else "unanswered-record-failed",
+                          event_ids=[item["event_id"] for item in items])
 
     def _post_failure(self, items: list[dict]) -> bool:
         """Post the fixed failure text to the turn's thread (one turn = one thread).
