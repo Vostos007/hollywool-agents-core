@@ -251,6 +251,10 @@ def test_opencode_native_review_accepts_compaction_and_service_messages():
         {"type": "system", "id": "msg_sys", "text": "The available tools have changed."},
         _compaction(),
         {"type": "synthetic", "id": "msg_syn", "metadata": {"source": "shell"}, "text": "<shell>"},
+        # as OpenCode writes it into a session continued after its server restarted (#742)
+        {"type": "synthetic", "id": "msg_restart", "metadata": {"notice": "restart"}, "time": {"created": 1},
+         "text": "The server restarted while you were working. Continue from where you left off without"
+                 " repeating completed work.", "description": "Continuing after restart"},
     ]
     seen = hw_run._opencode_native_review(export, "ses_example")
     assert seen["model"] == "zai-coding-plan/glm-5.4"
@@ -295,6 +299,11 @@ def test_opencode_compaction_alone_is_not_an_answer():
 @pytest.mark.parametrize("message", [
     {"type": "synthetic", "id": "msg_s", "text": "x"},
     {"type": "synthetic", "id": "msg_s", "metadata": {"source": "user"}, "text": "x"},
+    {"type": "synthetic", "id": "msg_s", "metadata": {"source": "subagent", "childID": "ses_c", "agent": "general",
+                                                      "state": "completed"}, "text": "x"},
+    {"type": "synthetic", "id": "msg_s", "metadata": {"notice": "other"}, "text": "x"},
+    {"type": "synthetic", "id": "msg_s", "metadata": {"notice": "restart", "source": "subagent"}, "text": "x"},
+    {"type": "synthetic", "id": "msg_s", "metadata": {"notice": "restart"}, "text": "x", "modelID": "m"},
     {"type": "system", "id": "msg_y", "text": "x", "model": {"providerID": "p", "id": "m"}},
     {"type": "synthetic", "id": "msg_s", "metadata": {"source": "shell"}, "providerID": "p"},
 ])

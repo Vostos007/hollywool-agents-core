@@ -7648,7 +7648,9 @@ def _opencode_assistant_model(info: dict) -> tuple[str | None, str | None, str |
 # message, so its model is observed like a generation's; the answer (its model and level) is
 # still decided by the `assistant` messages only, and at least one must exist. `system`
 # (tool-list notices) and `synthetic` (output of a finished background shell, metadata.source
-# "shell") are written by OpenCode itself and prove nothing; one that names a model is refused.
+# "shell", or «the server restarted, continue», metadata {"notice": "restart"}) are written by
+# OpenCode itself and prove nothing; one that names a model is refused. A `synthetic` with source
+# "subagent" carries words of a model this export does not name: it stays a refusal.
 # Any other type (shell, agent-switched, model-switched, ...) stays a refusal.
 OPENCODE_GENERATIONS = ("assistant", "compaction")
 OPENCODE_MESSAGE_TYPES = ("user", "idle", "system", "synthetic", *OPENCODE_GENERATIONS)
@@ -7663,8 +7665,11 @@ def _opencode_message_kind(message: dict) -> str:
         if any(key in message for key in ("model", "modelID", "providerID", "variant")):
             raise ValueError(f"OpenCode export has a {msg_type} message that names a model")
         metadata = message.get("metadata")
-        if msg_type == "synthetic" and not (isinstance(metadata, dict) and metadata.get("source") == "shell"):
-            raise ValueError("OpenCode export has a synthetic message that is not shell output")
+        if msg_type == "synthetic" and metadata != {"notice": "restart"} and not (
+                isinstance(metadata, dict) and metadata.get("source") == "shell"):
+            source = metadata.get("source") if isinstance(metadata, dict) else None
+            shown = re.sub(r"[^A-Za-z0-9_-]", "?", source[:40]) if isinstance(source, str) else "none"
+            raise ValueError(f"OpenCode export has a synthetic message that is not shell output (source {shown})")
     if isinstance(msg_type, str) and msg_type in OPENCODE_MESSAGE_TYPES:
         return msg_type
     # the type goes into runtime_proof.error_message: the next refusal names its cause
