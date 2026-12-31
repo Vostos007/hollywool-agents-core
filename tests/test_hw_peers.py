@@ -1443,6 +1443,13 @@ def test_refresh_spawner_is_detached_and_time_limited(monkeypatch, tmp_path):
     assert "--label hh:coordinator" in argv[2] and "--state open" in argv[2]
     assert "--json number" in argv[2]
     assert kw.get("start_new_session") is True
+    hp._spawn_hh_queue_refresh(tmp_path / "c.json")
+    assert len(spawned) == 1  # обновление уже идёт или только что не удалось
+    started = time.time() - hp.HH_QUEUE_RETRY_S - 1
+    os.utime(tmp_path / "c.json.tmp", (started, started))
+    hp._spawn_hh_queue_refresh(tmp_path / "c.json")
+    assert len(spawned) == 2
+    os.utime(tmp_path / "c.json.tmp", (started, started))
     monkeypatch.setattr(hp.shutil, "which", lambda name: None)
     hp._spawn_hh_queue_refresh(tmp_path / "c.json")
-    assert len(spawned) == 1  # нет gh — нет запуска
+    assert len(spawned) == 2  # нет gh — нет запуска

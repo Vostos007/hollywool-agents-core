@@ -68,6 +68,7 @@ HH_COORDINATOR_REPO = "Vostos007/hollywool-agents"
 HH_COORDINATOR_LABEL = "hh:coordinator"
 HH_QUEUE_CACHE_MAX_AGE_S = 600.0
 HH_QUEUE_REFRESH_TIMEOUT_S = 25
+HH_QUEUE_RETRY_S = 60.0  # следующая попытка после начатой: идущая ещё пишет, неудачная не повторяется каждой командой
 
 # --- правило совпадения сущности заявки (гейт Agent/Task и hw-run task — одно) ---
 # Инцидент 10.12 + раунд 3 PR #796: раздачу через `hw-run task` проверяет сам hw-run
@@ -157,6 +158,15 @@ def _spawn_hh_queue_refresh(cache_path: pathlib.Path) -> None:
     if shutil.which("gh") is None:
         return
     tmp = cache_path.with_name(cache_path.name + ".tmp")
+    try:  # временный файл — отметка начала; при успехе он становится кэшем
+        if 0 <= time.time() - tmp.stat().st_mtime < HH_QUEUE_RETRY_S:
+            return
+    except OSError:
+        pass
+    try:
+        tmp.touch(mode=0o600)
+    except OSError:
+        return  # писать некуда: дочерний процесс тоже не смог бы
     script = (f"timeout {HH_QUEUE_REFRESH_TIMEOUT_S} gh issue list --repo {HH_COORDINATOR_REPO}"
               f" --label {HH_COORDINATOR_LABEL} --state open --json number --limit 20"
               " > \"$1\" && mv \"$1\" \"$2\"")
