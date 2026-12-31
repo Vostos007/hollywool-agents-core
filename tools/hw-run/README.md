@@ -156,7 +156,8 @@ HEAD и `git status --porcelain --ignored` до и после должны со�
 меняет исход задания.
 
 Событие: `ts` (UTC ISO), `job_id`, `agent`, `model`, `mode`, `status`,
-`reason`, `rc`, `elapsed_s`, `class`, `sig`, `stderr_tail`. Ответ, промпт и
+`reason`, `rc`, `elapsed_s`, `class`, `sig`, `stderr_tail`; если модель
+в попытке менялась или история смен неполна — ещё `model_switch_recorded: true`. Ответ, промпт и
 env не выделены в поля журнала. Класс проблемы: `failed`, `refused`,
 `stalled`, `timeout`, `model_mismatch`, `effort_mismatch`, `truncated`,
 `empty_answer`, `slow`, `launch_error`, `lost`, `ok` (ok пишется тоже — без
@@ -194,7 +195,7 @@ model switches or incomplete switch history. Older events may attribute a mixed
 attempt to its final model. The total matching events also include notifications
 and failures. At least ten valid measurements are needed to report
 percentiles. Text uses minutes and JSON uses seconds. The recorded attempt time
-includes runner preparation and any provider-slot wait during that attempt. Earlier
+includes runner preparation but excludes the wait for a provider slot. Earlier
 attempts, post-run checks, independent review and delivery are outside that measurement.
 Use it as input to the [ECC forecast policy](https://github.com/Vostos007/TruthSource/blob/main/policies/common/docs/model-runtime-forecasts.md).
 
