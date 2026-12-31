@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import os
 import stat
 import subprocess
@@ -627,3 +628,41 @@ def test_shopware_write_token_allowlist_requires_actions_write_and_honors_job_ov
     assert out.returncode == 1
     assert "nightly-recovery.yml:resume: платный раннер вне маршрутизатора" in out.stdout
     assert "unit-tests-night.yml:rerun: платный раннер вне маршрутизатора" in out.stdout
+
+
+@pytest.mark.parametrize(("filename", "job"), [
+    ("unit-tests-night.yml", "rerun"),
+    ("unit-tests-strict-resume.yml", "resume"),
+])
+def test_parked_recovery_requires_exact_workflow_and_identity(monkeypatch, filename, job):
+    audit = import_audit()
+    repo = "Vostos007/shopware"
+    key = (repo, filename, job)
+    assert key in audit.PARKED_HWWORK_SHA256
+    workflow = f"""on: workflow_dispatch
+permissions:
+  actions: read
+jobs:
+  {job}:
+    if: false && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo parked
+"""
+    digest = hashlib.sha256(workflow.encode()).hexdigest()
+    monkeypatch.setattr(audit, "PARKED_HWWORK_SHA256", {key: digest})
+    violations, info = audit.check_workflow(repo, filename, workflow)
+    assert not violations and len(info) == 1 and "parked-on-HWwork" in info[0]
+
+    for owner, name, text in [
+        ("other/shopware", filename, workflow),
+        (repo, "other.yml", workflow),
+        (repo, filename, workflow + "# changed bytes"),
+        (repo, filename, workflow.replace("main'", "main' || true")),
+    ]:
+        violations, info = audit.check_workflow(owner, name, text)
+        assert len(violations) == 1 and not info
+
+    monkeypatch.setattr(audit, "PARKED_HWWORK_SHA256", {(repo, filename, "other"): digest})
+    violations, info = audit.check_workflow(repo, filename, workflow)
+    assert len(violations) == 1 and not info

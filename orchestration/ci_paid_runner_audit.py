@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import pathlib
@@ -61,6 +62,14 @@ SHOPWARE_WRITE_TOKEN_CLOUD_ALLOWLIST = {
     ("Vostos007/shopware", "unit-tests-night.yml", "rerun"),
 }
 ALLOWED_CLOUD_WRITE_TRIGGERS = {"workflow_run", "workflow_dispatch", "schedule"}
+# Shopware #2654 moved retries to HWwork. Match only the reviewed, inert
+# workflow files. A condition starting with "false &&" can still be true.
+PARKED_HWWORK_SHA256 = {
+    ("Vostos007/shopware", "unit-tests-night.yml", "rerun"):
+        "ac03558c347d8c324aa4ec64fbbf70e2b7a4f992d48d3fead2e6930770c65fc6",
+    ("Vostos007/shopware", "unit-tests-strict-resume.yml", "resume"):
+        "835e7eb237d0cdf585cd73fdea9efe251603efe6a114a579ed3d2d3cb4f8d3dc",
+}
 CANCEL_ERR_LINE_RE = re.compile(
     r"^\[[^\]]+\s+ERR\s+BrokerServer\]\s*(?:"
     r"Catch exception during request"
@@ -180,6 +189,7 @@ def check_workflow(repo: str, name: str, text: str) -> tuple[list[str], list[str
     found: list[str] = []
     manual: list[str] = []
     is_router = name == ROUTER_FILE
+    text_digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
     for job, spec in jobs.items():
         if not isinstance(spec, dict):
             continue
@@ -200,7 +210,9 @@ def check_workflow(repo: str, name: str, text: str) -> tuple[list[str], list[str
                 )
         elif _runs_on_paid(runs_on):
             job_if = str(spec.get("if") or "")
-            if _is_manual_dispatch_job(job_if):
+            if PARKED_HWWORK_SHA256.get((repo, name, job)) == text_digest:
+                manual.append(f"{repo}:{name}:{job}: parked-on-HWwork (Shopware #2654)")
+            elif _is_manual_dispatch_job(job_if):
                 # lane amend координатора: задача только с if workflow_dispatch —
                 # не нарушение, а строка «ручной платный запуск»
                 manual.append(
