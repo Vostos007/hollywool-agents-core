@@ -35,6 +35,7 @@ response of BX.Sale.OrderAjaxComponent).
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -266,19 +267,38 @@ def run(base_url: str, product_path: str, city: str) -> dict:
             "elapsed_s": round(min(time.monotonic() - started, 3600), 2)}
 
 
+BAR_ADD = 'button.hw-choice__go[data-act="add"]'
+
+
 def add_to_cart(page) -> bool:
     """The site's own add-to-cart flow, then the site's own confirmation.
 
-    Two template generations live on the stands: the classic buy block
-    (#hw-lab-buy button.to-cart) and the shade-picker one (visible swatch
-    first, then the «Добавить в корзину» button it enables).
+    Three template generations live on the stands: the classic buy block
+    (#hw-lab-buy button.to-cart), the bottom bar (button.hw-choice__go) and
+    the shade picker (visible swatch first, then the «Добавить в корзину»
+    button it enables).
     """
+    # The page's script may draw the button after the document is loaded; the shade picker has neither.
+    with contextlib.suppress(Exception):
+        page.wait_for_selector(f"#hw-lab-buy button.to-cart:visible, {BAR_ADD}:visible", timeout=4000)
     button = page.locator("#hw-lab-buy button.to-cart:visible").first
     if button.count():
         try:
             button.scroll_into_view_if_needed()
             button.click()
             page.wait_for_selector("#hw-lab-buy a.in-cart", state="visible", timeout=12000)
+            return True
+        except Exception:
+            return False
+    # Bottom bar: a shade is chosen already, the button turns from add to basket. The state check
+    # and the click are one step in the page, and only the clicked button's own state counts.
+    bar = page.locator(f"{BAR_ADD}:visible").first
+    if bar.count():
+        try:
+            go = bar.element_handle(timeout=2000)
+            page.wait_for_function("e => e.dataset.act === 'add' && !e.disabled && (e.click(), true)",
+                                   arg=go, timeout=8000)
+            page.wait_for_function("e => e.dataset.act === 'basket'", arg=go, timeout=12000)
             return True
         except Exception:
             return False
