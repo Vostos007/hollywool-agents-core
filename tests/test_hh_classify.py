@@ -135,6 +135,83 @@ def test_given_safe_word_with_protected_word_when_classify_then_strictest_wins()
     assert classify("не открывается страница с выгрузкой данных клиентов") == "data"
 
 
+# ---------------------------------------------------------------- event «Стоимость»
+
+
+def test_given_event_cost_field_text_when_classify_then_not_money():
+    # «Стоимость» of an event card is the TEXT of a block element: rubles in
+    # such a request name the card text, not a movement of money (#1262).
+    for text in (
+        "поменяй на сайте в карточке события поле Стоимость на 500 рублей",
+        "исправь на сайте в карточке события стоимость: 700 рублей",
+        "обнови на сайте стоимость карточки мастер-класса на 300 рублей",
+        "на сайте в блоке лекции поправь поле стоимость, там 0 рублей",
+        "измени на сайте стоимость афиши встречи на 200 рублей",
+        "меняйте на сайте в разделе лекций стоимость: 100 рублей",
+        "на сайте в блоке мероприятия поставь стоимость 1500 руб",
+    ):
+        assert classify(text) != "money", text
+
+
+@pytest.mark.parametrize("text", [
+    "измени цену товара на 700 рублей",
+    "скидка 500 рублей не применилась",
+    "промокод на 300 рублей не работает",
+    "правила корзины: порог 1000 рублей",
+    "стоимость доставки 500 рублей",
+    "поправь стоимость клубной карты: 900 рублей",
+])
+def test_given_prices_discounts_promos_and_basket_rules_when_classify_then_money(text):
+    # Product prices, discounts, promo codes, delivery costs, club card
+    # prices and basket rules stay money-closed (#1262).
+    assert classify(text) == "money", text
+
+
+@pytest.mark.parametrize("text", [
+    "в событии поменяй стоимость и начислить баллы покупателю",
+    "мероприятие: стоимость возврат денег",
+    "в лекции поставь стоимость и оплату на месте",
+    "измени стоимость встречи, клиент просит выплату",
+])
+def test_given_event_cost_with_a_real_money_word_when_classify_then_money(text):
+    # The narrowing drops the ruble stem only: a request that also names a
+    # real money movement keeps the strictest class.
+    assert classify(text) == "money", text
+
+
+@pytest.mark.parametrize("text", [
+    "верните 500 рублей за мастер-класс, стоимость была 1000",
+    "на сайте поменяйте стоимость карточки на 500 рублей, я купил билет",
+    "на сайте поменяйте стоимость карточки на 500 рублей, нужен чек",
+    "стоимость мастер-класса 500 рублей",
+    "на сайте в блоке товара поменяйте стоимость на 500 рублей",
+    "на сайте в разделе клубной карты исправьте стоимость: 900 рублей",
+    "у меня на сайте в разделе мастер-классов сняли 500 рублей, стоимость другая",
+    "у меня в карточке события на сайте стоимость 500 рублей",
+    "исправьте: на сайте в карточке события стоимость 500, а взяли 700 рублей",
+    "на сайте измени стоимость текста раздела: 100 рублей",
+    "на сайте в блоке корзины поправьте стоимость и порог 5000 рублей",
+    "на сайте в карточке встречается стоимость 500 рублей, поменяйте на 700 рублей",
+    "на сайте в разделе поставок в календаре указана стоимость 500 рублей",
+    "на сайте в карточке мероприятия поменяйте стоимость на 500 рублей и добавьте предоплату 200 рублей",
+    "на сайте в карточке мероприятия поменяйте стоимость подарочного сертификата на 3000 рублей",
+    "на сайте в карточке мероприятия поменяйте стоимость, остаток 500 рублей зачислите на баланс",
+    "на сайте в карточке мероприятия поменяйте стоимость на 500 рублей, клиенту нужна компенсация",
+    "на сайте в карточке встречи поменяйте стоимость на 500 рублей для <@U1>",
+])
+def test_ambiguous_or_money_movement_cost_stays_money(text):
+    assert classify(text) == "money"
+
+
+@pytest.mark.parametrize("text", ["стоимость доставки не показывается на сайте", "страница со стоимостью не открывается"])
+def test_the_word_cost_alone_does_not_make_a_complaint_money(text):
+    assert classify(text) != "money"
+
+
+def test_explicit_site_card_text_cost_is_not_money():
+    assert classify("на сайте поменяйте текст стоимости в карточке встречи на 500 рублей") != "money"
+
+
 def test_classify_never_raises_on_any_input():
     for junk in (None, 0, float("nan"), object(), frozenset(), True):
         assert classify(junk) in CLASSES

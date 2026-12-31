@@ -93,6 +93,25 @@ _SAFE = (
     _en(r"page|pages|site|app|apps|cart|checkout|orders?|notifications?|loading|slow|blank"),
 )
 
+# --- event card content (#1262) ---------------------------------------------
+# «Поменяйте на сайте в карточке мероприятия стоимость на 500 рублей» edits a
+# text, it moves no money. The rule is closed: EVERY word must come from these
+# five groups or the connectors, and every group must be named. One unknown
+# word (a title, a customer, a certificate, a prepayment) keeps it money.
+_EVENT_COST_GROUPS = tuple(re.compile(words) for words in (
+    r"стоимост(?:ь|и|ью)",
+    r"сайт(?:а|е|у)?",
+    r"карточк(?:а|и|е|у|ой|ах)|раздел(?:а|е|ах)?|блок(?:а|е|ах)?|афиш(?:а|и|е|у|ей)",
+    r"событи(?:е|я|ю|й|ем|и|ях)|мероприяти(?:е|я|ю|й|ем|и|ях)|мастер-класс(?:а|е|у|ы|ов|ах)?"
+    r"|встреч(?:а|и|е|у|ей|ах)?|лекци(?:я|и|ю|й|ей|ях)|семинар(?:а|е|у|ы|ов|ах)?|афиш(?:а|и|е|у|ей)"
+    r"|календар(?:ь|я|е|ю)",
+    r"(?:по|из|с)?меня(?:й|йте|ть)|(?:из|с)мени(?:те|ть)?|замени(?:те|ть)?|(?:ис|по)прав(?:ь|ьте|ить)"
+    r"|обнови(?:те|ть)?|постав(?:ь|ьте|ить)|отредактир(?:уй|уйте|овать)",
+))
+_EVENT_COST_OTHER = re.compile(
+    r"в|во|на|с|со|и|там|нужно|надо|пожалуйста|пол[ея]|текст(?:а|е)?|руб(?:л(?:ь|я|ей|и))?|р|[0-9]+")
+_EVENT_COST_MARKS = re.compile(r"[\w\s.,:;!?()₽–—-]*")
+
 _DICTIONARIES: dict[str, tuple[re.Pattern[str], ...]] = {
     "money": _MONEY,
     "data": _DATA,
@@ -100,6 +119,19 @@ _DICTIONARIES: dict[str, tuple[re.Pattern[str], ...]] = {
     "promo": _PROMO,
     "prod": _PROD,
 }
+
+
+def _is_event_cost_text(text: str) -> bool:
+    """The whole text is a request to edit the cost shown in an event card; a doubt stays money."""
+    if not _EVENT_COST_MARKS.fullmatch(text):
+        return False
+    words = re.findall(r"\w+(?:-\w+)*", text)
+    return (all(any(group.fullmatch(word) for group in (*_EVENT_COST_GROUPS, _EVENT_COST_OTHER)) for word in words)
+            and all(any(group.fullmatch(word) for word in words) for group in _EVENT_COST_GROUPS))
+
+
+def _is_money(text: str) -> bool:
+    return any(pattern.search(text) for pattern in _MONEY) and not _is_event_cost_text(text)
 
 
 def classify(text: object) -> str:
@@ -114,7 +146,9 @@ def classify(text: object) -> str:
     if not isinstance(text, str):
         return DEFAULT_CLASS
     text = normalize_text(text)
-    for cls in CLASSES[:-1]:  # protected classes first: strictest wins
+    if _is_money(text):
+        return "money"
+    for cls in CLASSES[1:-1]:  # protected classes next: strictest wins
         for pattern in _DICTIONARIES[cls]:
             if pattern.search(text):
                 return cls
