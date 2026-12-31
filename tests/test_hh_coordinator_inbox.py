@@ -364,3 +364,29 @@ def test_sayd_owner_question_kind_stays_refused_on_the_socket(tmp_path):
     request = {"turn_id": sayd.WATCH_DIGEST_KIND, "text": "x", "owner_dm": True}
     assert sayd.handle_request(st, poster, "O", lambda p: {}, request) == {"ok": False}
     assert poster.dms == []
+
+
+@pytest.mark.parametrize("glue", ["\n", "\r", "\u2028", "\n  "])
+def test_given_text_with_a_foreign_marker_when_submitted_then_the_other_record_is_still_delivered(tmp_path, glue):
+    gh = FakeGh(fail_times=6)  # both records wait in the file first, like after a restart
+    box = inbox_mod.Inbox(state_dir=tmp_path, gh=gh)
+    assert box.submit("case:1", "H_H: вопрос", ["текст" + glue + box.marker("case:2")])
+    assert box.submit("case:2", "H_H: вопрос", ["второй"])
+    box.drain()
+    box.drain()
+    assert [body.splitlines()[-1] for _, body, _ in gh.created] == [box.marker("case:1"), box.marker("case:2")]
+    assert box.pending() == 0
+
+
+def test_given_same_wrapup_words_when_another_day_then_another_record(tmp_path, monkeypatch):
+    gh = FakeGh()
+    monkeypatch.setattr(sayd.inbox_mod, "Inbox", lambda gh=None, box=inbox_mod.Inbox(state_dir=tmp_path, gh=gh): box)
+    for day in ("2026-12-30", "2026-12-30", "2026-12-31"):
+        monkeypatch.setattr(sayd.time, "strftime", lambda _format, day=day: day)
+        assert sayd._deliver_wrapup_inbox("Обращений не было.")
+    assert len(gh.created) == 2  # a retry of one day is one record
+
+
+def test_given_line_breaks_in_an_item_when_composed_then_one_line():
+    line = digest.item_line({"channel": "C1", "summary": "один\rдва\u2028три\n\nчетыре"})
+    assert line == "• <#C1> · один два три четыре"

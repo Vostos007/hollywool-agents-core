@@ -1458,14 +1458,18 @@ def _post_site_handoff(store, poster, turn_id, key, style, *, include_status, wa
     return {"ok": True}
 
 
+def _wrapup_key(masked: str) -> str:
+    """The day is a part of the key: the same words on another day are another summary."""
+    return inbox_mod.content_key("wrapup", time.strftime("%Y-%m-%d"), masked[:2000])
+
+
 def _deliver_wrapup_inbox(text: str) -> bool:
     """The wrap-up summary to the coordinator inbox (owner decision 17.12.2026):
     the `__owner__` authority gate stays wrapup-only, only the delivery moved.
     A content-hash key dedupes a catch-up rerun after a lost delivery."""
     box = inbox_mod.Inbox(gh=None)
-    key = inbox_mod.content_key("wrapup", text[:2000])
     try:
-        return bool(box.submit(key, "H_H: итог дня", [text]))
+        return bool(box.submit(_wrapup_key(text), "H_H: итог дня", [text]))
     except Exception as exc:  # noqa: BLE001 - never crash the wrap-up delivery
         log_exc(logger, "wrapup inbox submit", exc)
         return False
@@ -1561,8 +1565,8 @@ def _post_locked(store, poster, owner_id, style_fn, request, turn_id, text, audi
             delivered = False
             if inbox is not None:
                 try:
-                    key = inbox_mod.content_key("wrapup", text[:2000])
-                    delivered = bool(inbox.submit(key, "H_H: итог дня", [_mask_post_text(text)]))
+                    delivered = bool(inbox.submit(_wrapup_key(_mask_post_text(text)), "H_H: итог дня",
+                                                  [_mask_post_text(text)]))
                 except Exception as exc:  # noqa: BLE001
                     log_exc(logger, "wrapup inbox", exc)
             if not delivered:

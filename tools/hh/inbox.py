@@ -288,8 +288,9 @@ class Inbox:
     def _marker_issues(self, marker: str) -> list[int] | None:
         """Issue numbers of this label carrying the marker line; None = read failed.
 
-        Only this label is searched and only an EXACT body line matches, so
-        foreign text cannot confirm a delivery."""
+        Only this label is searched and only the LAST body line counts: the
+        drain puts the record's own marker there, so a marker inside the text
+        of another record cannot confirm a delivery."""
         endpoint = f"repos/{self.repo}/issues?labels={LABEL}&state=all&sort=created&direction=asc"
         page, size, numbers = 1, 100, set()
         while True:
@@ -306,7 +307,7 @@ class Inbox:
                 if not isinstance(item, dict) or "pull_request" in item:
                     continue
                 body = item.get("body")
-                if isinstance(body, str) and marker in body.splitlines():
+                if isinstance(body, str) and body.rstrip().splitlines()[-1:] == [marker]:
                     numbers.add(item.get("number"))
             if len(items) < size:
                 return sorted(n for n in numbers if isinstance(n, int))

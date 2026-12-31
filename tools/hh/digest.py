@@ -140,7 +140,8 @@ def in_hours(now: float, cfg: DigestConfig) -> bool:
 # --- the text ---------------------------------------------------------------------
 def _safe(text: object) -> str:
     """The model's one phrase can never become a Slack mention or a link."""
-    return str(text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\n", " ")
+    one_line = " ".join(str(text or "").split())  # any line break: the inbox keeps a limited number of lines
+    return one_line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def item_line(item: Mapping) -> str:
