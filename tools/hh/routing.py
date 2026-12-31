@@ -122,6 +122,24 @@ def lead_takes(store, routes, channel, thread_ts) -> bool:
     return row["external_action"] is None and case is not None and case["state"] == "closed"
 
 
+def lead_case_open(store, routes, channel, thread_ts) -> bool:
+    """A thread the lead handed off while its case is open (#1248): what staff
+    write there belongs to that task — a word for its case, never a fresh
+    loyalty-intake turn. Once the case closes, `lead_takes` gives the thread
+    back to the lead and this is False again. The case loop is what tells the
+    coordinator, so only its switch counts: a lead switched off later does not
+    take back a handoff already made."""
+    from tools.hh import sayd
+
+    if not sayd.case_settings(routes)["enabled"]:
+        return False
+    row = store.lead_run(channel, thread_ts)
+    if row is None or row["state"] != "handed_off":
+        return False
+    case = store.case(channel, thread_ts)
+    return case is not None and case["state"] == "open"
+
+
 def lead_wrote(row, message) -> bool:
     """A post of the lead itself in this round of the request, not a service answer of the bot."""
     return any(isinstance(block, dict) and str(block.get("block_id")).startswith(f"hh-lead-{row['session_id']}-")

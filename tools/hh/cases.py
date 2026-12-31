@@ -27,7 +27,7 @@ from tools.hh import inbox as inbox_mod
 from tools.hh import roles, sayd
 from tools.hh.routing import lead_owns
 from tools.hh.safelog import log_exc
-from tools.hh.slack_ops import SlackPostRejected
+from tools.hh.slack_ops import ACK_REACTION, SlackError, SlackPostRejected
 
 logger = logging.getLogger("hh")
 
@@ -57,6 +57,13 @@ TAKEN_BACK_WHY = f"новый ответ не дошёл и отозван, в �
 AFTER_ANSWER_S = 14 * 86400.0
 AFTER_ANSWER_EVERY_S = 3600.0
 _POLL_MARK = "cases:last-poll"
+# #1248: the one line a staff word gets while its case is open — no question, no read-only
+# excuse, just that it reached the request. 👀 comes first; this is for when Slack refuses it.
+CASE_WORD_ACK = "Добавил к вашей просьбе."
+WORD_ACK_IN_FLIGHT_S = 60.0  # younger than this the listener may still be posting it
+WORD_ACK_GIVE_UP_S = 86400.0
+ACK_BUDGET_S = 20.0
+WORD_LINKS = 10
 
 
 def _epoch(value: object) -> float:
@@ -90,6 +97,20 @@ def _in_doubt(case: dict) -> bool:
     """sending holds the owed answer from its first sight until one arrives. lost: no post of it is under
     way. Without lost a post was started and the thread has not told yet whether it arrived."""
     return bool(case["sending"]) and not json.loads(case["sending"]).get("lost")
+
+
+def acknowledge_word(store, poster, channel: str, thread_ts: str, ts: str, *, now: float) -> bool:
+    """👀 on the word, or the line in its thread. False: Slack took neither, the ack stays owed."""
+    done = True
+    try:
+        poster.add_reaction(channel, ts, ACK_REACTION)
+    except SlackError:
+        try:
+            poster.post_thread(channel, thread_ts, CASE_WORD_ACK)
+        except SlackError:
+            done = False
+    store.case_word_ack(channel, ts, done=done, now=now)
+    return done
 
 
 def _is_owed(reply: dict | None, case: dict) -> bool:
@@ -126,6 +147,21 @@ class CaseLoop:
         self._pass(self._store.answered_case_keys(watch_s=AFTER_ANSWER_S, tried_before=now - AFTER_ANSWER_EVERY_S),
                    ANSWERED_BUDGET_S, waiting, now)
         self._store.close_settled_watch_rows()
+        self._repeat_word_acks(now)
+        for case, words in self._store.open_case_words():
+            # #1248: what staff wrote in a handed-off thread while its case was open. A case closed
+            # before the signal still owes it: nobody else was told.
+            # The links, never the text: the coordinator reads the messages in Slack.
+            words = words[:WORD_LINKS]  # the rest waits for the next pass
+            links = [sayd.message_link(case["channel"], ts) or f"{case['channel']}/{ts}" for ts in words]
+            reason = "новое сообщение сотрудника " + " ".join(links)
+            entries = waiting.setdefault(case["repo"], [])
+            for index, (other, why) in enumerate(entries):
+                if (other["channel"], other["thread_ts"]) == (case["channel"], case["thread_ts"]):
+                    entries[index] = ({**other, "words": words}, f"{why}; {reason}")  # one record, both facts
+                    break
+            else:
+                entries.append(({**case, "words": words}, reason))
         for channel, thread, trigger in self._store.stale_site_followups(before=now - TAKEN_S):
             case = self._store.case(channel, thread)
             link = sayd.message_link(channel, trigger)
@@ -449,7 +485,21 @@ class CaseLoop:
         for case, why in listed:
             if sent:
                 self._set(case, raised_at=now, raised_why=why)
+                if case.get("words"):
+                    self._store.settle_case_words(case["channel"], case["words"])
             self._record("case-raised" if sent else "case-raise-failed", case, why=why)
+
+    def _repeat_word_acks(self, now: float) -> None:
+        deadline = time.monotonic() + ACK_BUDGET_S
+        for channel, thread_ts, ts, received in self._store.case_word_acks_due():
+            if time.monotonic() > deadline:
+                return  # the next pass starts with the ones tried longest ago
+            if now - received < WORD_ACK_IN_FLIGHT_S:
+                continue
+            if not acknowledge_word(self._store, self._poster, channel, thread_ts, ts, now=now) \
+                    and now - received > WORD_ACK_GIVE_UP_S:
+                self._store.case_word_ack(channel, ts, done=True, now=now)
+                self._audit.record("case-word-ack-given-up", channel=channel, thread_ts=thread_ts)
 
     def _set(self, case: dict, **values) -> None:
         self._store.case_set(case["channel"], case["thread_ts"], **values)

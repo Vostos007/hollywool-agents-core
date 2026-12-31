@@ -441,6 +441,21 @@ CREATE TABLE IF NOT EXISTS cases (
 )
 """
 
+# #1248: one row per staff word in a thread handed off while its case was open. It stays until the
+# coordinator was told (raised) and staff saw the ack of its series (ack is not 'due').
+CASE_WORDS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS case_words (
+    channel     TEXT NOT NULL,
+    thread_ts   TEXT NOT NULL,
+    ts          TEXT NOT NULL,
+    received_at REAL NOT NULL,
+    raised      INTEGER NOT NULL DEFAULT 0,
+    ack         TEXT NOT NULL,               -- 'due', 'done', or 'series': another word of the series has it
+    ack_tried_at REAL NOT NULL,
+    PRIMARY KEY (channel, ts)
+)
+"""
+
 
 def normalize_question(text: str) -> str:
     return " ".join(text.split()).casefold()
@@ -536,6 +551,7 @@ class Store:
             self._migrate_tickets()
             self._migrate_work_items()
             self._db.execute(CASES_SCHEMA)
+            self._db.execute(CASE_WORDS_SCHEMA)
             self._migrate_lead_runs()
             heartbeat_columns = self._db.execute("PRAGMA table_info(heartbeat)").fetchall()
             if not any(column[1] == "busy_until" for column in heartbeat_columns):
@@ -1452,6 +1468,38 @@ class Store:
                 " ORDER BY COALESCE(tried_at, 0), created_at, thread_ts"
             ).fetchall()
 
+    def open_case_words(self) -> list[tuple[dict, list[str]]]:
+        """Each case with the staff words the coordinator has not been told about, oldest first.
+        A word survives a failed raise and the closing of its case."""
+        with self._lock:
+            rows = self._db.execute("SELECT channel, thread_ts, ts FROM case_words WHERE raised = 0"
+                                    " ORDER BY ts").fetchall()
+        words: dict[tuple[str, str], list[str]] = {}
+        for channel, thread_ts, ts in rows:
+            words.setdefault((channel, thread_ts), []).append(ts)
+        return [(case, found) for key, found in words.items() if (case := self.case(*key)) is not None]
+
+    def settle_case_words(self, channel: str, words: list[str]) -> None:
+        """The coordinator was told about these very words; any other one waits for its own raise."""
+        with self._lock:
+            self._db.executemany("UPDATE case_words SET raised = 1 WHERE channel = ? AND ts = ?",
+                                 [(channel, ts) for ts in words])
+            self._db.execute("DELETE FROM case_words WHERE raised = 1 AND ack != 'due'")
+            self._db.commit()
+
+    def case_word_acks_due(self) -> list[tuple[str, str, str, float]]:
+        """(channel, thread, word, received), the one tried longest ago first."""
+        with self._lock:
+            return self._db.execute("SELECT channel, thread_ts, ts, received_at FROM case_words"
+                                    " WHERE ack = 'due' ORDER BY ack_tried_at, ts").fetchall()
+
+    def case_word_ack(self, channel: str, ts: str, *, done: bool, now: float) -> None:
+        with self._lock:
+            self._db.execute("UPDATE case_words SET ack = ?, ack_tried_at = ? WHERE channel = ? AND ts = ?"
+                             " AND ack = 'due'", ("done" if done else "due", now, channel, ts))
+            self._db.execute("DELETE FROM case_words WHERE raised = 1 AND ack != 'due'")
+            self._db.commit()
+
     # ACK and digest delivery are independent of whether staff received a verified answer.
     # Share eligibility across polling, reminders and explicit follow-up receipts.
     _SITE_FOLLOWUP = """
@@ -2073,6 +2121,59 @@ class Store:
             except BaseException:
                 # BaseException, not Exception: a real process stop
                 # (SystemExit/KeyboardInterrupt) rolls the whole decision back.
+                self._db.rollback()
+                raise
+
+    def claim_case_word(self, event_key: str, channel: str, ts: str, thread_ts: str, *, seen_at: str = "",
+                        now: float) -> str:
+        """ONE transaction: the event claim, the channel+ts claim, the word's own row
+        and the inbox delete — a staff word of a thread handed off while its case is
+        open becomes durable the moment its inbox row goes (r7-A): after a crash the
+        case loop raises it, a crash before it leaves the inbox row for the restart.
+
+        A series is the words no sent raise has named yet. Returns "word-created" when
+        the caller owes staff its ack, "word-touched" when the series already has one,
+        "event"/"message" for a duplicate, "gone" when the handoff state ended between
+        the caller's check and this claim (nothing written: the ordinary admission path
+        decides the message).
+        """
+        with self._lock:
+            try:
+                row = self._db.execute(
+                    "SELECT 1 FROM cases WHERE channel = ? AND thread_ts = ? AND state = 'open'"
+                    " AND EXISTS (SELECT 1 FROM lead_runs l WHERE l.channel = cases.channel"
+                    " AND l.thread_ts = cases.thread_ts AND l.state = 'handed_off')",
+                    (channel, thread_ts)).fetchone()
+                if row is None:
+                    self._db.rollback()
+                    return "gone"
+                event_new = self._db.execute(
+                    "INSERT OR IGNORE INTO events (event_id, seen_at) VALUES (?, ?)", (event_key, seen_at)
+                ).rowcount == 1
+                if not event_new:
+                    self._db.execute("DELETE FROM inbox WHERE event_key = ?", (event_key,))
+                    self._db.commit()
+                    return "event"
+                message_new = self._db.execute(
+                    "INSERT OR IGNORE INTO messages (channel, ts, seen_at) VALUES (?, ?, ?)", (channel, ts, seen_at)
+                ).rowcount == 1
+                acked = self._db.execute("SELECT 1 FROM case_words WHERE channel = ? AND thread_ts = ? AND raised = 0"
+                                         " AND ack = 'done'", (channel, thread_ts)).fetchone() is not None
+                if message_new:
+                    if not acked:  # an ack Slack refused passes to this newer word of the same series
+                        self._db.execute("UPDATE case_words SET ack = 'series' WHERE channel = ? AND thread_ts = ?"
+                                         " AND raised = 0 AND ack = 'due'", (channel, thread_ts))
+                    self._db.execute("INSERT INTO case_words (channel, thread_ts, ts, received_at, ack, ack_tried_at)"
+                                     " VALUES (?, ?, ?, ?, ?, ?)",
+                                     (channel, thread_ts, ts, now, "series" if acked else "due", now))
+                self._db.execute("DELETE FROM inbox WHERE event_key = ?", (event_key,))
+                self._db.commit()
+                if not message_new:
+                    return "message"
+                return "word-touched" if acked else "word-created"
+            except BaseException:
+                # Same contract as claim_and_finish_inbox: a real process stop
+                # rolls the whole decision back, the row stays pending.
                 self._db.rollback()
                 raise
 

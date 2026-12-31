@@ -390,6 +390,11 @@ class Listener:
         channel, ts = event["channel"], event["ts"]
         thread_ts = event.get("thread_ts") or ts
         owned = channel in self._lead_channels and routing.lead_takes(self.store, self.routes, channel, thread_ts)
+        # #1248: a thread handed off while its case is open — a staff word
+        # there belongs to that task, not to a fresh intake turn (checked
+        # again inside the claim transaction; "gone" falls back to this path).
+        case_word = (not owned and ts != thread_ts
+                     and routing.lead_case_open(self.store, self.routes, channel, thread_ts))
         if not owned and self.watcher is not None:
             # Review #68 (B1): a thread with a route row belongs to the router,
             # before the bot-thread gate - the route's own posts are in it.
@@ -494,6 +499,30 @@ class Listener:
             self.store.finish_inbox(event_key)
             self.audit.record("prefiltered", event_id=event_key, profile=profile, authority=authority)
             return "prefiltered", None
+
+        if case_word:
+            outcome = self.store.claim_case_word(event_key, channel, ts, thread_ts, seen_at=self._day(),
+                                                 now=self._now())
+            if outcome in ("word-created", "word-touched"):
+                self.audit.record("case-word", event_id=event_key, channel=channel, thread_ts=thread_ts,
+                                  authority=authority)
+                if outcome != "word-created":
+                    return "case-word", None  # the series already has its ack
+
+                def acknowledge_word() -> None:
+                    # After the outcome transaction: the word and the ack it is owed are
+                    # durable, so the case loop repeats an ack Slack refused.
+                    from tools.hh import cases
+
+                    if not cases.acknowledge_word(self.store, self.poster, channel, thread_ts, ts, now=self._now()):
+                        self.audit.record("ack-failed", event_id=event_key, authority=authority)
+
+                return "case-word", acknowledge_word
+            if outcome is not None and outcome != "gone":
+                self.audit.record("duplicate", event_id=event_key, retry_attempt=retry_attempt, key=outcome)
+                return "duplicate", None
+            # "gone": the handoff state ended between the check and the claim —
+            # the ordinary admission below decides this message.
 
         # ONE transaction (r7-A): the event claim, the channel+ts claim, the
         # queue row, the inbox delete — and the immutable admission

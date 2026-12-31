@@ -337,6 +337,8 @@ class Slack:
         try:
             self.web.reactions_add(channel=channel, timestamp=ts, name=name)
         except Exception as exc:  # noqa: BLE001 - Slack client may raise anything
+            if _api_error_code(exc) == "already_reacted":
+                return  # an earlier try did arrive
             log_exc(logger, "reactions.add", exc)
             raise SlackError() from None
 
