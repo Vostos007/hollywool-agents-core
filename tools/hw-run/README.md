@@ -187,6 +187,17 @@ env не выделены в поля журнала. Класс проблем�
 ok) по агентам и моделям, медиана и p95 `elapsed_s` (выборка-резервуар,
 память ограничена).
 
+`hw-run events timing --agent sol-pi --model gpt-6.2-sol --mode implementation --kind bugfix
+[--hours 168] [--json]` reports p50/p90 wall time for recent successful runs matching all
+four journal fields. It includes slow successes and excludes attempts with recorded
+model switches or incomplete switch history. Older events may attribute a mixed
+attempt to its final model. The total matching events also include notifications
+and failures. At least ten valid measurements are needed to report
+percentiles. Text uses minutes and JSON uses seconds. The recorded attempt time
+includes runner preparation and any provider-slot wait during that attempt. Earlier
+attempts, post-run checks, independent review and delivery are outside that measurement.
+Use it as input to the [ECC forecast policy](https://github.com/Vostos007/TruthSource/blob/main/policies/common/docs/model-runtime-forecasts.md).
+
 Журнал задачи и ожидания слота (аудит П7): в `status.json`/`result.json`
 задания есть `head_start`, `head_end` и `branch` (HEAD рабочей папки до и
 после задания; снимок — фоновый поток параллельно со стартом и с финализацией,

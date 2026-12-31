@@ -327,6 +327,8 @@ def append_event(result: dict) -> bool:
             "mode": _field(result.get("mode")),
             **{key: _field(result[key]) for key in ("school", "preset") if key in result},
             "work_kind": _field(result.get("work_kind")),
+            **({"model_switch_recorded": True}
+               if result.get("model_switches") or result.get("model_switch_incomplete") else {}),
             "status": _field(result.get("status")),
             "reason": reason,
             "rc": _number(result.get("rc"), -RC_LIMIT, RC_LIMIT),
@@ -599,6 +601,48 @@ def summary(hours: float = 24.0, limit: int = 10) -> dict:
             "samples": len(values),
         },
     }
+
+
+def timing(*, agent: str, model: str, mode: str, kind: str, hours: float) -> dict:
+    """Historical wall time through the runner verdict for a comparable cohort."""
+    filters = {"agent": agent, "model": model, "mode": mode, "work_kind": kind}
+    elapsed = _Reservoir()
+    matching = 0
+    for record in iter_events(hours=hours):
+        if any(record.get(key) != value for key, value in filters.items()):
+            continue
+        matching += 1
+        if record.get("status") != "ok" or record.get("class") not in ("ok", "slow"):
+            continue
+        if record.get("model_switch_recorded"):
+            continue
+        duration = record.get("elapsed_s")
+        if type(duration) in (int, float) and 0 < duration <= CLAMPS["slow_s"][1]:
+            elapsed.add(duration)
+
+    values = sorted(elapsed.values())
+    minimum = 10
+    return {
+        **filters,
+        "hours": hours,
+        "matching_events": matching,
+        "observations": elapsed.n,
+        "samples": len(values),
+        "minimum_observations": minimum,
+        "p50_s": median(values) if len(values) >= minimum else None,
+        "p90_s": values[math.ceil(0.90 * len(values)) - 1] if len(values) >= minimum else None,
+    }
+
+
+def format_timing(data: dict) -> str:
+    cohort = " / ".join(data[key] for key in ("agent", "model", "mode", "work_kind"))
+    count = (f"{data['observations']} измерений успешных запусков "
+             f"из {data['matching_events']} событий")
+    header = f"{cohort}, последние {data['hours']:g} ч, {count}"
+    if data["p50_s"] is None:
+        return f"{header}. Для диапазона нужно хотя бы {data['minimum_observations']} измерений."
+    return (f"{header}. До вердикта запуска: p50 {data['p50_s'] / 60:.1f} мин, "
+            f"p90 {data['p90_s'] / 60:.1f} мин. Проверки после запуска и приёмка отдельно.")
 
 
 def _with_share(store: dict) -> dict:

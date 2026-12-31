@@ -9696,6 +9696,13 @@ def build_parser() -> argparse.ArgumentParser:
     ev_summary = events_sub.add_parser("summary", help="сводка по журналу за окно часов")
     ev_summary.add_argument("--hours", type=float, default=24.0)
     ev_summary.add_argument("--json", action="store_true", help="машиночитаемый JSON (иначе краткий текст)")
+    ev_timing = events_sub.add_parser("timing", help="время сопоставимых успешных запусков")
+    ev_timing.add_argument("--agent", required=True, help="id агента в журнале")
+    ev_timing.add_argument("--model", required=True, help="ключ модели в журнале")
+    ev_timing.add_argument("--mode", required=True, choices=("implementation", "review"))
+    ev_timing.add_argument("--kind", required=True, choices=hw_scores.WORK_KINDS)
+    ev_timing.add_argument("--hours", type=float, default=168.0)
+    ev_timing.add_argument("--json", action="store_true")
     night_cmd = sub.add_parser("night", help="ночной цикл улучшения (дедлайн 06:00 Europe/Paris)")
     night_cmd.add_argument("--deadline-in", help="дедлайн через N s/m/h/d вместо 06:00 Paris, например 15m")
     night_cmd.add_argument("--worker-cmd", help="подменный исполнитель для учений: строка команды, cwd — worktree")
@@ -9969,7 +9976,10 @@ def main(argv: list[str] | None = None) -> int:
         # Тот же приём: разбор и контракт вывода живут в самом модуле ящика замечаний.
         import review_inbox  # лениво: ящик нужен только по команде
         return review_inbox.main(rest[1:])
-    args = build_parser().parse_args(rest)
+    parser = build_parser()
+    args = parser.parse_args(rest)
+    if args.cmd == "events" and args.events_cmd == "timing" and not 0 < args.hours < float("inf"):
+        parser.error("--hours must be finite and positive for events timing")
     if args.cmd != "handoff":
         return _run_command(args)
     interrupted = False
@@ -10239,11 +10249,17 @@ def _run_command(args: argparse.Namespace, *, check_interrupt=None) -> int:
                 print(f"hw-run review-pick: ревьюер={agent or route} ({route}) — {reason}")
             out = None  # подсказка напечатана сама
         elif args.cmd == "events":
-            data = hw_events.summary(hours=args.hours)
+            if args.events_cmd == "timing":
+                data = hw_events.timing(agent=args.agent, model=args.model, mode=args.mode,
+                                        kind=args.kind, hours=args.hours)
+                format_events = hw_events.format_timing
+            else:
+                data = hw_events.summary(hours=args.hours)
+                format_events = hw_events.format_summary
             if args.json:
                 out = data
             else:
-                print(hw_events.format_summary(data))
+                print(format_events(data))
                 out = None
         elif args.cmd == "prune":
             import hw_prune  # лениво, как hw_night: чистка нужна только по команде

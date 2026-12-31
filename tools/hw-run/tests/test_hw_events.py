@@ -626,3 +626,58 @@ def test_hw_run_events_summary_dispatch(capsys):
     rc = hw_run.main(["events", "summary", "--hours", "24"])
     assert rc == 0
     assert "Журнал" in capsys.readouterr().out
+
+
+TIMING_ARGS = [
+    "events", "timing", "--agent", "glm-pi", "--model", "mdl",
+    "--mode", "implementation", "--kind", "bugfix",
+]
+
+
+def test_timing_uses_comparable_completed_runs(capsys, monkeypatch):
+    import hw_run
+
+    clock = fake_clock(monkeypatch)
+    success = make_result(status="ok", reason=None, complete=True, rc=0, work_kind="bugfix")
+    assert hw_events.append_event({**success, "elapsed_s": 1})
+    clock["t"] += 7200
+    write_config(slow_s=8)
+    for duration in range(1, 11):
+        assert hw_events.append_event({**success, "elapsed_s": duration})
+    for override in (
+        {"agent": "other"}, {"model_key": "other"}, {"mode": "review"},
+        {"work_kind": "feature"}, {"work_kind": None}, {"complete": False},
+        {"status": "failed"}, {"reason": "cancelled"}, {"elapsed_s": 0},
+        {"elapsed_s": None}, {"model_switches": [{"from": "other", "to": "mdl"}]},
+        {"model_switch_incomplete": True},
+    ):
+        assert hw_events.append_event({**success, **override})
+
+    assert hw_run.main([*TIMING_ARGS, "--hours", "1", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["matching_events"] == 17
+    assert data["observations"] == data["samples"] == 10
+    assert (data["p50_s"], data["p90_s"]) == (5.5, 9)
+
+
+def test_timing_with_sparse_history_omits_forecast(capsys):
+    import hw_run
+
+    assert hw_events.append_event(make_result(
+        status="ok", reason=None, complete=True, rc=0, work_kind="bugfix",
+    ))
+    assert hw_run.main([*TIMING_ARGS, "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["observations"] == 1
+    assert data["p50_s"] is data["p90_s"] is None
+    assert hw_run.main(TIMING_ARGS) == 0
+    assert "хотя бы 10 измерений" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("hours", ["0", "-1", "inf", "nan"])
+def test_timing_rejects_invalid_window(hours):
+    import hw_run
+
+    with pytest.raises(SystemExit) as exc:
+        hw_run.main([*TIMING_ARGS, "--hours", hours])
+    assert exc.value.code == 2
