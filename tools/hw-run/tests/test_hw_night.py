@@ -28,6 +28,45 @@ import hw_run  # noqa: E402
 PARIS = ZoneInfo("Europe/Paris")
 T0 = datetime(2026, 1, 15, 0, 30, tzinfo=PARIS).timestamp()
 REAL_MODELS_STEP = hw_night._run_models_step  # до подмен автouse-фикстурой: шаг моделей тестируется отдельно
+REAL_PRUNE_RECORDS = hw_night._prune_records
+
+
+def test_night_prune_budget_is_600_seconds(monkeypatch):
+    import hw_prune
+
+    calls = []
+    monkeypatch.setattr(hw_prune, "prune_jobs", lambda now, **kwargs: calls.append(kwargs))
+    REAL_PRUNE_RECORDS()
+    assert calls == [{"budget_s": 600}]
+
+
+@pytest.mark.parametrize("remote, expected", [
+    ("https://github.com/owner/repo.git", "owner/repo"),
+    ("git@github.com:owner/repo.git", "owner/repo"),
+    ("/local/other/repo", None),
+    ("https://other.invalid/owner/repo", None),
+])
+def test_origin_repo_accepts_only_github_remotes(tmp_path, monkeypatch, remote, expected):
+    monkeypatch.setattr(hw_night, "_run", lambda *a, **k: (0, remote, ""))
+    assert hw_night._origin_repo(tmp_path) == expected
+
+
+def test_pr_refused_when_origin_unknown(tmp_path, monkeypatch):
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        if "get-url" in argv:
+            return 1, "", "no origin"
+        return 0, "", ""
+
+    monkeypatch.setattr(hw_night, "_run", run)
+    monkeypatch.setattr(hw_night, "_now", lambda: T0)
+    created, reason = hw_night._push_and_pr(
+        tmp_path, "night-branch", {"sig": "test"}, tmp_path, 1, [], tmp_path, T0 + 10000)
+    assert not created
+    assert "origin" in reason
+    assert not any(argv[0] == "gh" for argv in calls)
 
 
 # --- вспомогательные сущности -------------------------------------------------------------------
@@ -57,6 +96,7 @@ def repo(tmp_path):
     git("add", "-A")
     git("commit", "-m", "init")
     git("branch", "origin/main")
+    git("remote", "add", "origin", "https://github.com/test/repo.git")
     return path
 
 
@@ -1728,6 +1768,21 @@ def test_pr_created_and_never_main_push_or_merge(workroot, repo, monkeypatch):
     assert all(b != "main" for b in [p[-1] for p in pushes])
     # URL PR сохранён из вывода, не выдуман
     assert read_iterations()[-1]["reason"] == "PR создан: https://gh.invalid/pr/1"
+
+
+def test_missing_origin_is_in_night_report(workroot, repo, monkeypatch):
+    night_setup(monkeypatch, repo)
+    fake_clock(monkeypatch)
+    subprocess.run(["git", "-C", str(repo), "remote", "remove", "origin"], check=True)
+    calls = make_executor(monkeypatch, repo, worker={"good-edit": {"files": {
+        "tools/hw-run/tests/test_nightfix.py": "def test_new():\n    assert True\n"}}})
+    add_problem_events("trouble one")
+    out = hw_night.run_night(deadline_in="6h", worker_cmd="good-edit", dry_run=False, repo=str(repo))
+    assert out["accepted"] == 0
+    assert "origin" in read_iterations()[-1]["reason"]
+    assert not any(argv[0] == "gh" and argv[1:3] == ["pr", "create"] for argv in calls)
+    report = Path(out["report"]).read_text(encoding="utf-8")
+    assert "origin" in report
 
 
 def test_pr_failure_reported_not_claimed(workroot, repo, monkeypatch):

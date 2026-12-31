@@ -282,6 +282,9 @@ def _is_live_worktree_at(start: str) -> bool:
             try:
                 if not stat.S_ISDIR(os.stat(current).st_mode):
                     return True
+            except FileNotFoundError:
+                # папки уже нет: защитить запись может только живой worktree выше по пути
+                pass
             except OSError:
                 return True
             parent = os.path.dirname(current)
@@ -529,20 +532,55 @@ def _consider(job_fd: int, *, now: float, cfg: dict, deadline: float) -> tuple[s
     workdir, trusted = _workdir_and_trusted(job_fd)
     if workdir is not None and _is_live_worktree(workdir):
         return None  # живой связанный worktree: запись нужна открытому PR
+    gone = workdir is not None and not os.path.exists(workdir)
     if not has_status and not has_result:
         # Запись без квитанций (пустая или только request): тот же замок и та же
         # проверка worktree, что у остальных; нечитаемый workdir запрещает удаление.
-        if not trusted:
+        if not trusted or gone:
             return None
         return ("delete", age_days) if age_days >= cfg["retention_days"] else None
     if age_days < cfg["compact_days"]:
         return None
     if not _finished(job_fd):
         return None
-    if not trusted:
-        # workdir не читается: удалить нельзя, свёртка допустима
+    if not trusted or gone:
+        # workdir не читается или его уже нет: удалить нельзя, свёртка допустима
         return ("compact", age_days)
     return ("delete" if age_days >= cfg["retention_days"] else "compact", age_days)
+
+
+def _overlay_expired(job_fd: int, *, now: float, cfg: dict) -> bool:
+    """Задание завершено, и его итог старше срока свёртки."""
+    if not _is_regular_at(job_fd, "status.json") or not _is_regular_at(job_fd, "result.json"):
+        return False
+    if not _finished(job_fd):
+        return False
+    receipt = _lstat_at(job_fd, "result.json")
+    return receipt is not None and now - receipt.st_mtime >= cfg["compact_days"] * DAY_S
+
+
+def _drop_overlay(job_fd: int, deadline: float) -> int:
+    """Слои ревью (`overlay`), которые потерянный или отменённый запуск не убрал за
+    собой: в записи завершённого задания они не нужны. overlayfs оставляет в них
+    каталог без прав `work/work` — без этого шага возраст записи не читается и она
+    не чистится никогда. Симлинк снаружи и внутри не раскрывается."""
+    st = _lstat_at(job_fd, "overlay")
+    if st is None or not stat.S_ISDIR(st.st_mode):
+        return 0
+    size = 0
+    try:
+        for _here, dirs, files, dir_fd in os.fwalk("overlay", dir_fd=job_fd):
+            for name in dirs + files:
+                _budget_check(deadline)
+                item = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                if not stat.S_ISDIR(item.st_mode):
+                    size += item.st_size
+                elif item.st_mode & 0o700 != 0o700:
+                    os.chmod(name, 0o700, dir_fd=dir_fd)
+        shutil.rmtree("overlay", dir_fd=job_fd)
+    except OSError:
+        return 0
+    return size
 
 
 def _compact_record(job_fd: int, deadline: float) -> int:
@@ -893,6 +931,8 @@ def _handle_record(root_fd: int, name: str, dev: int, ino: int, *, now: float, c
         with _job_lock(job_fd) as locked:
             if not locked:
                 return  # замок занят или подозрителен: запись «неизвестно»
+            if not dry_run and _overlay_expired(job_fd, now=now, cfg=cfg):
+                stats["freed_bytes"] += _drop_overlay(job_fd, deadline)
             decision = _consider(job_fd, now=now, cfg=cfg, deadline=deadline)
             if decision is None:
                 return

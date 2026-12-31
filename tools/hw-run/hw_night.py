@@ -1318,7 +1318,7 @@ def _prune_records() -> dict | None:
     без суточной отметки. Сбой чистки не влияет на цикл."""
     try:
         import hw_prune  # лениво: тот же каталог
-        return hw_prune.prune_jobs(_now())
+        return hw_prune.prune_jobs(_now(), budget_s=600)
     except Exception:
         return None
 
@@ -1875,6 +1875,9 @@ def _push_and_pr(worktree: Path, branch: str, candidate: dict, day_dir: Path, n:
     не откатывает — ветка остаётся, пометка в отчёте; остывание за такую итерацию
     не ставится: его даёт только созданный PR.
     Merge и push в main исключены."""
+    origin = _origin_repo(repo)
+    if not origin:
+        return False, "PR не создан: не удалось определить origin"
     timeout = _step_timeout(deadline, PUSH_ESTIMATE_S)
     if timeout is None:
         return False, "push не выполнен: не успел до дедлайна"
@@ -1889,7 +1892,7 @@ def _push_and_pr(worktree: Path, branch: str, candidate: dict, day_dir: Path, n:
     body_path.write_text("\n".join(lines + [f"Сигнатура: {candidate['sig']}"]), encoding="utf-8")
     rc_pr, out_pr, err_pr = _run([
         "gh", "pr", "create",
-        "--repo", _origin_repo(repo),
+        "--repo", origin,
         "--base", "main",
         "--head", branch,
         "--title", f"night: {candidate['sig']} {candidate.get('reason')}",
@@ -1902,11 +1905,11 @@ def _push_and_pr(worktree: Path, branch: str, candidate: dict, day_dir: Path, n:
     return True, f"PR создан: {url}" if url else "PR создан"
 
 
-def _origin_repo(repo: Path) -> str:
+def _origin_repo(repo: Path) -> str | None:
     """owner/name из origin удалённого репозитория — для `gh pr create --repo`."""
     rc, out, _err = _run(["git", "-C", str(repo), "remote", "get-url", "origin"], timeout=30)
     text = (out or "").strip()
-    m = re.search(r"[:/]([\w.-]+/[\w.-]+?)(?:\.git)?$", text)
+    m = re.fullmatch(r"(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)([\w.-]+/[\w.-]+?)(?:\.git)?/?", text, re.IGNORECASE)
     if rc == 0 and m:
         return m.group(1)
-    return "earendil-works/hollywool-agents"
+    return None

@@ -88,6 +88,56 @@ def write_config(values: dict) -> None:
     (d / "jobs.json").write_text(json.dumps(values), encoding="utf-8")
 
 
+def test_leftover_review_layers_are_removed_from_finished_job(prune_env, tmp_path):
+    """overlayfs оставляет каталог без прав: запись с ним всё равно чистится."""
+    job = make_job(prune_env)
+    layer = job / "overlay" / "0"
+    (layer / "work" / "work").mkdir(parents=True)
+    (layer / "upper").mkdir()
+    (layer / "upper" / "data").write_text("x" * 100)
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "keep").write_text("safe")
+    victim.chmod(0o500)
+    (layer / "upper" / "external").symlink_to(victim, target_is_directory=True)
+    age_job(job, 8)
+    (layer / "work" / "work").chmod(0)
+    stats = hw_prune.prune_jobs(time.time())
+    assert stats["compacted"] == 1 and stats["freed_bytes"] >= 100
+    assert not (job / "overlay").exists() and not (job / "stdout.txt").exists()
+    assert (victim / "keep").read_text() == "safe" and victim.stat().st_mode & 0o777 == 0o500
+    assert all((job / n).exists() for n in ("result.json", "status.json", "request.json", "stderr.txt"))
+
+
+@pytest.mark.parametrize("case", ["running", "fresh", "dry_run", "symlink"])
+def test_review_layers_kept(prune_env, tmp_path, case):
+    job = make_job(prune_env, **({"state": "running", "runner_pid": os.getpid()} if case == "running" else {}))
+    real = tmp_path / "layers" if case == "symlink" else job / "overlay"
+    real.mkdir()
+    (real / "keep").write_text("safe")
+    if case == "symlink":
+        (job / "overlay").symlink_to(real, target_is_directory=True)
+    age_job(job, 1 if case == "fresh" else 8)
+    hw_prune.prune_jobs(time.time(), dry_run=case == "dry_run")
+    assert (real / "keep").read_text() == "safe"
+
+
+def test_removed_workdir_does_not_protect_the_record(prune_env, tmp_path):
+    """Рабочая папка удалена: запись чистится; под живым worktree — остаётся."""
+    job = make_job(prune_env, request_workdir=str(tmp_path / "gone" / "sub"))
+    age_job(job, 8)
+    gitdir = tmp_path / "gitdir"
+    gitdir.mkdir()
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    (wt / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
+    inside = make_job(prune_env, request_workdir=str(wt / "gone"))
+    age_job(inside, 8)
+    stats = hw_prune.prune_jobs(time.time())
+    assert stats["compacted"] == 1
+    assert not (job / "stdout.txt").exists() and (inside / "stdout.txt").exists()
+
+
 # --- две ступени ----------------------------------------------------------------------------------
 
 
@@ -799,7 +849,9 @@ def test_review_missing_workdir_kept(prune_env, tmp_path):
     job = make_job(prune_env, request_workdir=str(tmp_path / 'missing' / 'subdir'))
     age_job(job, 31)
     hw_prune.prune_jobs(time.time())
-    assert job.exists() and (job / 'stdout.txt').exists()
+    # запись и квитанции остаются, журнал вывода сворачивается
+    assert (job / 'result.json').exists() and (job / 'request.json').exists()
+    assert not (job / 'stdout.txt').exists()
 
 
 def test_review_daily_claim_precedes_processing(prune_env, monkeypatch):
