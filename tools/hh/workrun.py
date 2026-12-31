@@ -1133,7 +1133,12 @@ def open_worker_file(path: Path):
             parent_fd = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent_fd)
             opened.callback(os.close, parent_fd)
         fd = os.open(path.name, flags, dir_fd=parent_fd)
-        with os.fdopen(fd, "rb") as stream:
+        try:
+            stream = os.fdopen(fd, "rb")
+        except BaseException:  # a directory: fdopen refuses it and leaves the descriptor open
+            os.close(fd)
+            raise
+        with stream:
             yield stream, os.fstat(stream.fileno())
 
 
