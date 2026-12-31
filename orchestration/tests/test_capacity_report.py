@@ -215,3 +215,26 @@ def test_deeply_nested_broken_tail_does_not_crash_report(tmp_path):
     (state / "samples-20261127.jsonl").write_text(good + "\n" + "[" * 100000 + "\n", encoding="utf-8")
     window = cr.load_samples(state, days=7, now=now)
     assert window.broken >= 1 and len(window.samples) == 1
+
+
+# --- поле mcp (issue #1367) ---------------------------------------------------------
+
+
+def test_mcp_line_absent_for_old_series_without_field(tmp_path):
+    """Старый ряд без поля mcp — строки о MCP-помощниках нет."""
+    state = _write(tmp_path, [_at(T0 + timedelta(minutes=5 * i)) for i in range(30)])
+    report = cr.build_report(cr.load_samples(state, days=7, now=T0 + timedelta(days=1)))
+    assert "MCP-помощники" not in report
+
+
+def test_mcp_line_median_and_max(tmp_path):
+    samples = [_at(T0 + timedelta(minutes=5 * i)) for i in range(30)]
+    for i, sample in enumerate(samples):
+        sample["mcp"] = {"count": 2 + i % 2, "rss_anon_kib": 512 * (i + 1), "swap_kib": 0,
+                         "by_owner": {"claude": 2}}
+    state = _write(tmp_path, samples)
+    report = cr.build_report(cr.load_samples(state, days=7, now=T0 + timedelta(days=1)))
+    line = next(line for line in report.splitlines() if line.startswith("MCP-помощники"))
+    assert "2.5 / 3.0" in line  # медиана / максимум числа помощников
+    assert "7.75 / 15.00" in line  # RssAnon, MiB: медиана 512*15.5/1024, максимум 512*30/1024
+    assert "0.00 / 0.00" in line and "30 снимков с полем" in line

@@ -4,8 +4,10 @@ hw-permit решает по мгновенному снимку, историч�
 тяжёлых исполнителей, которое хост выдерживает, ничем не установлено. Этот скрипт
 раз в 5 минут пишет ряд: PSI хоста, доступная память и swap, нагрузка и ядра,
 счётчики групп cgroup (orca-worker.service, hw-run-jobs.slice, ci-night-shift,
-раннеры CI) с разницей против прошлого снимка, число идущих заданий hw-run и
-сколько записей удержания hw-permit видно. Отчёт по ряду — capacity_report.py.
+раннеры CI) с разницей против прошлого снимка, число идущих заданий hw-run,
+сколько записей удержания hw-permit видно и сколько сейчас процессов
+MCP-помощников с их памятью (по владельцам — только числа и comm предков из
+известного списка, без командных строк и окружения). Отчёт по ряду — capacity_report.py.
 
 Числа рядом с null: разница счётчиков известна только для той же группы (по
 inode каталога cgroup) и пока счётчики не сбрасывались; задание hw-run живое
@@ -88,6 +90,7 @@ DELTA_FIELDS = (("memory_events_high", "d_memory_events_high"),
                 ("cpu_nr_throttled", "d_cpu_nr_throttled"),
                 ("cpu_throttled_usec", "d_cpu_throttled_usec"))
 VMSTAT_KEYS = ("pswpin", "pswpout")
+MCP_OWNERS = ("claude", "codex", "pi", "opencode", "agy", "cursor-agent", "grok", "hermes", "orca")  # comm предка-владельца
 # поле pid и поле времени старта в status.json задания по состоянию (как пишет hw_run)
 JOB_PID_KEYS = {"running": ("pid", "pid_start"), "starting": ("runner_pid", "runner_start")}
 JOB_ACTIVE_TTL_S = 7 * 86400  # каталог, где ничего не менялось неделю, не читается
@@ -220,6 +223,105 @@ def _loadavg(proc: Path) -> list[float] | None:
         return [float(parts[i]) for i in range(3)]
     except (IndexError, ValueError):
         return None
+
+
+def _mcp_args(argv: list[str]) -> bool:
+    """Аргументы процесса-помощника: среди первых 6 есть слово mcp в имени файла
+    аргумента (последняя часть пути, без регистра; разделители слова - _ . @
+    и края строки: gbrain-mcp, mcp-server-github, mcp_server.py, context7-mcp)
+    или аргумент ровно mcp/--mcp (codegraph serve --mcp). Прочие параметры и путь
+    после --mcp-config — настройка запускающей программы, не признак помощника."""
+    for before, arg in zip([""] + argv, argv[:6]):
+        if arg in ("mcp", "--mcp"):
+            return True
+        if arg.startswith("-") or before == "--mcp-config":
+            continue
+        if "mcp" in re.split("[-_.@]", arg.rsplit("/", 1)[-1].lower()):
+            return True
+    return False
+
+
+def _mcp_memory(status_text: str | None) -> tuple[int, int] | None:
+    """(RssAnon, VmSwap) в KiB из /proc/PID/status: только анонимные страницы,
+    общие (RssFile, RssShmem) не считаются дважды; RssAnon нет — процесс нечитаем."""
+    values: dict[str, int] = {}
+    for line in (status_text or "").splitlines():
+        name, sep, rest = line.partition(":")
+        if sep and name.strip() in ("RssAnon", "VmSwap") and rest.split():
+            values[name.strip()] = _int(rest.split()[0]) or 0
+    return (values["RssAnon"], values.get("VmSwap", 0)) if "RssAnon" in values else None
+
+
+def _mcp_owner(parent: int, ppids: dict[int, int], comms: dict[int, str]) -> str:
+    """Владелец помощника: comm первого предка из MCP_OWNERS; родитель pid 1 — «orphan»;
+    предка из списка нет (цепочка оборвалась или дошла до низа) — «other»."""
+    if parent == 1:
+        return "orphan"
+    pid, seen = parent, set()
+    while pid not in seen and pid in comms:
+        seen.add(pid)
+        if comms[pid] in MCP_OWNERS:
+            return comms[pid]
+        pid = ppids[pid]
+    return "other"
+
+
+def _mcp_wrapped(pid: int, helpers: dict, ppids: dict[int, int], comms: dict[int, str]) -> bool:
+    """Выше по цепочке до владельца есть другой помощник (npx → sh → node)."""
+    pid, seen = ppids[pid], set()
+    while pid not in seen and pid in comms and comms[pid] not in MCP_OWNERS:
+        if pid in helpers:
+            return True
+        seen.add(pid)
+        pid = ppids[pid]
+    return False
+
+
+def _mcp(proc: Path = PROC) -> dict | None:
+    """MCP-помощники сейчас: сколько их и памяти (RssAnon + VmSwap), по владельцам.
+
+    Один проход по каталогам-числам /proc: cmdline (первые 6 аргументов — по слову
+    mcp), stat (comm и ppid) и для помощников status (память). Обёртка и её
+    потомки (npx → sh → node) — один помощник: в count только верхний, память общая. Исчезнувший или нечитаемый процесс пропускается; /proc целиком
+    не читается — None. В замер идут только числа и comm предков из списка —
+    никаких аргументов и путей. Функция не бросает исключений.
+    """
+    try:
+        names = [entry.name for entry in os.scandir(proc) if entry.name.isdigit()]
+    except OSError:
+        return None
+    ppids: dict[int, int] = {}
+    comms: dict[int, str] = {}
+    helpers: dict[int, tuple[int, int]] = {}  # pid → (RssAnon, VmSwap), KiB
+    for name in names:
+        pid = int(name)
+        argv_text = _read(proc / name / "cmdline", errors="replace")
+        stat_text = _read(proc / name / "stat", errors="replace")
+        if argv_text is None or stat_text is None:
+            continue
+        open_i, close_i = stat_text.find("("), stat_text.rfind(")")
+        fields = stat_text[close_i + 1:].split() if close_i >= 0 else []
+        try:
+            ppid = int(fields[1])
+        except (IndexError, ValueError):
+            continue
+        if open_i < 0 or close_i < open_i:
+            continue
+        argv, comm = argv_text.split("\0"), stat_text[open_i + 1:close_i]
+        program = argv[0].rsplit("/", 1)[-1]  # comm у Claude Code бывает номером версии
+        ppids[pid], comms[pid] = ppid, program if program in MCP_OWNERS else comm
+        if comms[pid] not in MCP_OWNERS and _mcp_args(argv):
+            memory = _mcp_memory(_read(proc / name / "status", errors="replace"))
+            if memory is not None:
+                helpers[pid] = memory
+    owners: dict[str, int] = {}
+    for pid in helpers:
+        if not _mcp_wrapped(pid, helpers, ppids, comms):  # потомок обёртки: память учтена, count — нет
+            owner = _mcp_owner(ppids[pid], ppids, comms)
+            owners[owner] = owners.get(owner, 0) + 1
+    return {"count": sum(owners.values()), "rss_anon_kib": sum(m[0] for m in helpers.values()),
+            "swap_kib": sum(m[1] for m in helpers.values()),
+            "by_owner": {owner: owners[owner] for owner in sorted(owners)}}
 
 
 # --- группы cgroup --------------------------------------------------------------
@@ -525,6 +627,7 @@ def take_sample(proc: Path = PROC, cgroup_root: Path = CGROUP_ROOT, user_slice: 
         "vmstat": _vmstat(proc, prev),
         "loadavg": _loadavg(proc),
         "nproc": nproc if nproc is not None else os.cpu_count(),
+        "mcp": _mcp(proc),
         "groups": {name: _group(name, cgroup_root, user_slice, prev) for name in GROUPS},
         "ancestors": _ancestors(cgroup_root, user_slice, prev),
         "hw_run": hw_run_summary,

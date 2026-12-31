@@ -260,6 +260,29 @@ def _jobs(sample: dict) -> int | None:
     return value if type(value) is int else None
 
 
+def _mcp_line(samples: list[dict]) -> list[str]:
+    """Одна строка о MCP-помощниках за окно (медиана / максимум числа и памяти);
+    поля mcp нет ни в одном снимке — строки нет (старый ряд)."""
+    rows = [sample["mcp"] for sample in samples if isinstance(sample.get("mcp"), dict)]
+    if not rows:
+        return []
+
+    def series(key: str) -> list[float]:
+        return [float(row[key]) for row in rows if type(row.get(key)) is int]
+
+    def pair(values: list[float], mib: bool = False, digits: int = 2) -> str:
+        if not values:
+            return "— / —"
+        lo, hi = _median(values), max(values)
+        if mib:
+            lo, hi = _mib(lo), _mib(hi)
+        return f"{_fmt(lo, digits)} / {_fmt(hi, digits)}"
+
+    counts, rss, swap = series("count"), series("rss_anon_kib"), series("swap_kib")
+    return [f"MCP-помощники: число {pair(counts, digits=1)} (медиана / максимум), "
+            f"RssAnon {pair(rss, mib=True)} MiB, swap {pair(swap, mib=True)} MiB — {len(rows)} снимков с полем."]
+
+
 # --- разделы отчёта -------------------------------------------------------------
 
 METRICS: tuple[tuple[str, Callable[[dict], object]], ...] = (
@@ -396,6 +419,7 @@ def build_report(window: Window, days: int | None = None) -> str:
         head += ["Переходы времени Europe/Paris в окне:"] + transitions
     psi_known = sum(1 for s in samples if _cpu(s) is not None)
     head.append(f"PSI хоста известен в {psi_known} из {window.count} снимках.")
+    head += _mcp_line(samples)
     body = ["", "## Профиль по часу Europe/Paris", ""] + _hourly_table(samples)
     body += ["", "## Группы cgroup", ""] + _groups_section(samples)[2:]
     body += ["", "## Задания hw-run и PSI", ""] + _jobs_section(samples)[2:]
