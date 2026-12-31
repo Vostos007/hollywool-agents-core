@@ -265,6 +265,15 @@ hooks:
     version: "1"
     sha256: "66322513d59bf7beedec2029e6976594c4271d943695e8e29a2ff2ef9785f908"
 
+  # Реестр всех файлов hooks/ и их установщиков (issue #576): тест
+  # orchestration/tests/test_hooks_registry.py сверяет его с файлами и установщиками.
+  - name: hooks-registry
+    path: hooks/registry.json
+    kind: own
+    source: hollywool-agents
+    version: "1"
+    sha256: "fe7b2760e7e358259b26e7ee3b74736945e60350b63a43922b0308c2eaaf77fb"
+
   - name: board-guard
     path: tools/decision-board/board_guard.py
     kind: own

@@ -1,0 +1,199 @@
+[
+  {
+    "file": "background_exit_guard.py",
+    "kind": "hook",
+    "protects": "фоновая команда с хвостом `; echo rc=$?` прячет код отказа — отказ выглядит успехом",
+    "layer": "any-agent",
+    "installer": "install/register_hook.py",
+    "programs": ["claude"],
+    "test": "orchestration/tests/test_background_exit_guard.py"
+  },
+  {
+    "file": "block_heavy_tests_daytime.py",
+    "kind": "hook",
+    "protects": "полные прогоны тестов запрещены в дневное окно [07:00, 23:00) Europe/Paris",
+    "layer": "any-agent",
+    "installer": "install/wire_heavy_test_guard.py",
+    "programs": ["claude", "codex", "agy"],
+    "test": "tests/test_block_heavy_tests_daytime.py"
+  },
+  {
+    "file": "chat_headsup_hook.py",
+    "kind": "hook",
+    "protects": "напоминание Heads up о непрочитанном прогрессе долгого хода",
+    "layer": "any-agent",
+    "installer": "install/wire_chat_assist.py",
+    "programs": ["codex", "agy"],
+    "test": "tests/test_chat_headsup_hook.py"
+  },
+  {
+    "file": "claim_dispatch_gate.py",
+    "kind": "hook",
+    "protects": "раздача по сущности с чужой живой заявкой hw-board отклоняется",
+    "layer": "coordinator",
+    "installer": "install/wire_claim_gate.py",
+    "programs": ["claude", "codex", "agy"],
+    "test": "tests/test_claim_dispatch_gate.py"
+  },
+  {
+    "file": "compact_after_dispatch.py",
+    "kind": "hook",
+    "protects": "автосжатие откладывается, пока поставленная работа не роздана исполнителям",
+    "layer": "coordinator",
+    "installer": "install/register_hook.py",
+    "programs": ["claude"],
+    "test": "orchestration/tests/test_compact_after_dispatch.py"
+  },
+  {
+    "file": "coordinator_budget.py",
+    "kind": "hook",
+    "protects": "бюджет инструментов координатора: четвёртый counted-вызов за ход уезжает субагенту",
+    "layer": "coordinator",
+    "installer": null,
+    "reason": "установщика нет: регистрируется вручную после слияния, фрагмент — в описании PR (.agent/artifacts/tokens-agents-1010); живые настройки хук не трогает",
+    "programs": ["claude"],
+    "test": "orchestration/tests/test_coordinator_budget.py"
+  },
+  {
+    "file": "dangerous-patterns.txt",
+    "kind": "data"
+  },
+  {
+    "file": "deny-dangerous.sh",
+    "kind": "hook",
+    "protects": "блокирует катастрофичные shell-команды по списку опасных паттернов",
+    "layer": "any-agent",
+    "installer": "install/register_hook.py",
+    "programs": ["claude", "codex", "agy"],
+    "test": "tests/test_deny_dangerous.py"
+  },
+  {
+    "file": "gh_watch_hint.py",
+    "kind": "hook",
+    "protects": "подсказка hw-ci wait на циклы sleep+gh — лимит GitHub 5000 в час не выбирается в ноль",
+    "layer": "any-agent",
+    "installer": "install/register_hook.py",
+    "programs": ["claude", "codex", "agy"],
+    "test": "tests/test_gh_watch_hint.py"
+  },
+  {
+    "file": "hook_command_text.py",
+    "kind": "library"
+  },
+  {
+    "file": "instructions_check.py",
+    "kind": "hook",
+    "protects": "тихий contour instructions check: журнал и SHA доверия загруженных инструкций",
+    "layer": "any-agent",
+    "installer": "install/register_hook.py",
+    "programs": ["claude", "agy"],
+    "test": "orchestration/tests/test_hooks_contract.py"
+  },
+  {
+    "file": "no_hidden_agents.py",
+    "kind": "hook",
+    "protects": "запрет сторонних агентных сессий в обход канона и защита GUARD_POLICY.*",
+    "layer": "any-agent",
+    "installer": "install/register_hook.py",
+    "programs": ["claude", "codex", "agy"],
+    "plugins": {"pi": "orchestration/jev/pi_jev.ts"},
+    "test": "orchestration/tests/test_no_bypass.py"
+  },
+  {
+    "file": "no_named_subagents.py",
+    "kind": "hook",
+    "protects": "отказ Agent с непустым name: teammate висит idle до ручной остановки",
+    "layer": "any-agent",
+    "installer": "install/register_hook.py",
+    "programs": ["claude"],
+    "test": "orchestration/tests/test_no_named_subagents.py"
+  },
+  {
+    "file": "noise_rewrite.py",
+    "kind": "hook",
+    "protects": "переписывание шумных bash-команд: единственный переписывающий хук, идемпотентно",
+    "layer": "any-agent",
+    "installer": "install/register_hook.py",
+    "programs": ["claude", "agy"],
+    "test": "tests/test_wave_a_agy.py"
+  },
+  {
+    "file": "orchestrator_role_guard.py",
+    "kind": "hook",
+    "protects": "предупреждение оркестратору о прямых правках продукта, без блокировки",
+    "layer": "coordinator",
+    "installer": "install/register_hook.py",
+    "programs": ["claude", "codex", "agy"],
+    "test": "tests/test_orchestrator_role_guard.py"
+  },
+  {
+    "file": "owner_question_gate.py",
+    "kind": "hook",
+    "protects": "вопрос владельцу: ночью deny, днём только доска решений и маркер «Владелец:»",
+    "layer": "coordinator",
+    "installer": "install/register_hook.py",
+    "programs": ["claude", "codex", "agy"],
+    "test": "orchestration/tests/test_owner_question_gate.py"
+  },
+  {
+    "file": "peers_radar_hook.py",
+    "kind": "hook",
+    "protects": "радар живых сессий соседних оркестраторов и заявок в начале хода",
+    "layer": "coordinator",
+    "installer": "install/wire_peers_radar.py",
+    "programs": ["claude", "codex", "agy"],
+    "test": "tests/test_hw_peers.py"
+  },
+  {
+    "file": "prompt_enhancer_hook.py",
+    "kind": "hook",
+    "protects": "усиление промпта по триггеру ++ (кроме кода, URL и diff)",
+    "layer": "any-agent",
+    "installer": "install/wire_chat_assist.py",
+    "programs": ["codex", "agy"],
+    "test": "tests/test_prompt_enhancer_hook.py"
+  },
+  {
+    "file": "session_cron_guard.py",
+    "kind": "hook",
+    "protects": "отказ CronCreate, который не сработает в пределах 2 часов",
+    "layer": "any-agent",
+    "installer": "install/register_hook.py",
+    "programs": ["claude"],
+    "test": "orchestration/tests/test_session_cron_guard.py"
+  },
+  {
+    "file": "subagent_code_cap.py",
+    "kind": "hook",
+    "protects": "потолок кода субагента: предупреждение после 10 изменённых строк",
+    "layer": "any-agent",
+    "installer": null,
+    "reason": "установщика нет: регистрацию в настройках после слияния делает координатор (фрагмент — в описании PR); живые настройки хук не трогает",
+    "programs": ["claude"],
+    "test": "orchestration/tests/test_subagent_code_cap.py"
+  },
+  {
+    "file": "subagent_model_gate.py",
+    "kind": "hook",
+    "protects": "дорогая модель субагента (opus/fable) — только по допуску",
+    "layer": "any-agent",
+    "installer": null,
+    "reason": "установщика нет: регистрируется вручную после слияния, фрагмент — в описании PR; живые настройки хук не трогает",
+    "programs": ["claude"],
+    "test": "orchestration/tests/test_subagent_model_gate.py"
+  },
+  {
+    "file": "subagent_size_journal.py",
+    "kind": "hook",
+    "protects": "журнал замера длинных ответов субагентов (~2 КБ / 10 строк) для перевода на дешёвые модели",
+    "layer": "coordinator",
+    "installer": null,
+    "reason": "установщика нет: регистрируется вручную после слияния, фрагмент — в описании PR; живые настройки хук не трогает",
+    "programs": ["claude"],
+    "test": "orchestration/tests/test_subagent_size_journal.py"
+  },
+  {
+    "file": "tool_payload.py",
+    "kind": "library"
+  }
+]
