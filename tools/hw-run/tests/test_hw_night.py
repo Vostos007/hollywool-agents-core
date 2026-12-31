@@ -1119,12 +1119,13 @@ def test_green_tests_abandoned_when_time_run_out_mid_iteration(workroot, repo, m
 # --- откат плохих правок ------------------------------------------------------------------------
 
 
-def test_edit_outside_tools_reverted(workroot, repo, monkeypatch):
+@pytest.mark.parametrize("filename", ["README.md", "report-refusal.md"])
+def test_edit_outside_tools_reverted(workroot, repo, monkeypatch, filename):
     night_setup(monkeypatch, repo)
     fake_clock(monkeypatch)
     make_executor(monkeypatch, repo, worker={"bad-edit": "мусор"})
     add_problem_events("trouble one")
-    out = hw_night.run_night(deadline_in="6h", worker_cmd="bad-edit README.md", dry_run=True, repo=str(repo))
+    out = hw_night.run_night(deadline_in="6h", worker_cmd=f"bad-edit {filename}", dry_run=True, repo=str(repo))
     assert out["reverted"] == 1 and out["accepted"] == 0
     assert worktrees(workroot) == []  # worktree удалён
     line = read_iterations()[-1]
@@ -1776,6 +1777,18 @@ def test_brief_forbids_publish_and_branch_switch():
     assert "gh (любые команды)" in brief
     assert "переключать ветку" in brief
     assert "коммит, push и PR делает драйвер" in brief
+
+
+def test_brief_reports_in_final_response_only():
+    # A worker previously wrote its refusal report at the checkout root.
+    brief = hw_night._brief_text({"sig": "abc123def456", "sample": "permission denied"})
+    instructions = brief.split("permission denied", 1)[1]
+    assert "diagnostics and reports in the final response only" in instructions
+    assert "Never create report files or artifacts at the checkout root" in instructions
+    assert "Keep all edits inside tools/hw-run/" in instructions
+    assert "reproduce the issue safely offline" in instructions
+    assert "Never change access or bypass a refusal" in instructions
+    assert "leave the checkout clean and state the blocker" in instructions
 
 
 def test_max_iterations_respected(workroot, repo, monkeypatch):

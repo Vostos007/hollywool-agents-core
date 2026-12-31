@@ -623,6 +623,10 @@ def _brief_text(candidate: dict) -> str:
         "Запрещено исполнителю: git commit, git stash, git push, gh (любые команды), "
         "переключать ветку. Только правки файлов tools/hw-run/ и прогон тестов; "
         "коммит, push и PR делает драйвер после проверки.\n\n"
+        "Put diagnostics and reports in the final response only. Never create report files "
+        "or artifacts at the checkout root. Keep all edits inside tools/hw-run/. "
+        "Never change access or bypass a refusal. If you cannot reproduce the issue safely "
+        "offline, leave the checkout clean and state the blocker in the final response.\n\n"
         "## Готовые решения\n"
         "не применимо: ошибка нашего собственного кода из журнала запусков, внешнего готового решения нет.\n"
     )
