@@ -1807,8 +1807,8 @@ class Store:
     def _lead_admit(self, channel, thread_ts, ts, author, message_ts, risk, now):
         if ts == thread_ts and self._db.execute(
                 "INSERT OR IGNORE INTO lead_runs"
-                " (channel, thread_ts, author, risk, state, session_id, created_at, updated_at, latest_human_ts)"
-                " SELECT ?, ?, ?, ?, 'queued', ?, ?, ?, ? WHERE NOT EXISTS"
+                " (channel, thread_ts, author, risk, state, session_id, created_at, updated_at, latest_human_ts, result)"
+                " SELECT ?, ?, ?, ?, 'queued', ?, ?, ?, ?, '{\"untouched\": true}' WHERE NOT EXISTS"
                 " (SELECT 1 FROM tickets WHERE channel = ? AND thread_ts = ?)",
                 (channel, thread_ts, author, risk, str(uuid.uuid4()), now, now, message_ts, channel, thread_ts),
         ).rowcount:
@@ -1830,9 +1830,12 @@ class Store:
         if self._db.execute(
                 "UPDATE lead_runs SET latest_human_ts = MAX(latest_human_ts, ?), risk = MIN(risk, ?),"
                 " state = CASE WHEN state IN ('waiting_staff', 'waiting_svetlana', 'done')"
-                " AND ? > last_human_ts THEN 'queued' ELSE state END"
+                " AND ? > last_human_ts THEN 'queued' ELSE state END,"
+                # Written to again after the answer: as after a closed case, nothing is claimed about the site.
+                " result = CASE WHEN state = 'done' AND ? > last_human_ts"
+                " THEN json_remove(result, '$.untouched') ELSE result END"
                 " WHERE channel = ? AND thread_ts = ? AND (state != 'handed_off' OR ? <= last_human_ts)",
-                (message_ts, risk, message_ts, channel, thread_ts, message_ts),
+                (message_ts, risk, message_ts, message_ts, channel, thread_ts, message_ts),
         ).rowcount:
             return "lead-touched"
         return None
