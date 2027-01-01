@@ -2543,7 +2543,8 @@ class WorkDispatcher:
             first=True, handoff=handoff, deadline=self._row_deadline(item),
         )
 
-    def run_isolated_turn(self, prompt, session_id, *, first, handoff, deadline, file_only=False, on_launch=None):
+    def run_isolated_turn(self, prompt, session_id, *, first, handoff, deadline, file_only=False,
+                          on_launch=None, wording=False):
         worker_user = work_worker_user(self._routes)
         try:
             entry = pwd.getpwnam(worker_user)
@@ -2572,6 +2573,8 @@ class WorkDispatcher:
             argv = orchestrator.build_argv(
                 prompt, session_id, first=first, authority="work", settings_path=str(settings_path),
                 binary=str(claude), file_only=file_only,
+                # Keep the work UID, authority and hook even for inexpensive text fixes.
+                model=orchestrator.REPORT_MODEL if wording is True and first and file_only else None,
             )
             env = {
                 "HOME": entry.pw_dir,
