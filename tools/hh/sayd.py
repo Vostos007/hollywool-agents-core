@@ -159,8 +159,9 @@ _OWNER_MENTION_TAIL = r"(?:\|[^>\r\n]+)?>"
 CASE_LIMIT = 1500
 # A registered issue proves neither assignment nor work in progress.
 SITE_DIGEST_ACK = "Задача зарегистрирована."
-# A failed call can leave the outcome of issue creation unknown.
-SITE_PENDING_ACK = "Обращение записал. Пока не удалось подтвердить регистрацию задачи."
+# A failed call can leave the outcome of issue creation unknown, and the thread's one issue may still
+# go to another complaint (#1178 п.5): only what is already true is said, no task is hinted at.
+SITE_PENDING_ACK = "Обращение записал."
 SITE_QUEUED_ACK = "Добавил обращение в очередь."
 # An issue comment starting with this is the answer for staff (tools/hh/cases.py).
 REPLY_PREFIX = "hh-reply:"
@@ -871,10 +872,13 @@ def _ticket_title(row: dict) -> str:
 
 def _ticket_body(row: dict, *, cases: bool) -> str:
     """The bot knows its own issue by this very text: after a change here a ticket whose create
-    is still unconfirmed gets a second issue."""
+    is still unconfirmed gets a second issue.
+
+    The "Ссылка" line points at the complaint the case answers (row's trigger_ts, #1178 п.1):
+    a case filed for the second complaint of a thread links it, not the thread's first one."""
     channel, thread_ts = row["channel"], row["thread_ts"]
     lines = [f"Репозиторий: {row['repo']}", f"Класс: {row['cls']}"]
-    link = message_link(channel, thread_ts)
+    link = message_link(channel, row.get("trigger_ts") or thread_ts)
     if link:
         lines.append(f"Ссылка: {link}")
     if cases:
@@ -886,7 +890,9 @@ def _ticket_body(row: dict, *, cases: bool) -> str:
 def _page_matches(items: list, row: dict) -> list[int] | None:
     """Issues whose title and description are, to the letter, what the code writes for this thread.
     Anything else is a person's text, and whose complaint it is about is not guessed."""
-    title, bodies = _ticket_title(row), {_ticket_body(row, cases=on) for on in (True, False)}
+    # An issue filed before #1178 links the thread root whichever complaint it answers.
+    title, bodies = _ticket_title(row), {_ticket_body(linked, cases=on) for on in (True, False)
+                                         for linked in (row, {**row, "trigger_ts": None})}
     numbers = []
     for item in items:
         if not isinstance(item, dict):
@@ -1025,11 +1031,19 @@ def _create_ticket(store, gh, row, audit, routes, *, again=False) -> dict:
 
 def _settle_ticket(store, gh, row, routes, audit, poster) -> dict:
     """Under the thread lock, only a fresh claim can create."""
+    row = {**row, "trigger_ts": _case_trigger(store, row)}  # the issue links and is matched by the complaint it answers
     if row["state"] == "claimed":
         outcome = _create_ticket(store, gh, row, audit, routes)
     else:
         outcome = _adopt_ticket(store, gh, row, routes, audit, poster)
     return outcome
+
+
+def _case_trigger(store, row: dict) -> str | None:
+    """The complaint the thread's case answers; None: not known (hh-ticket, older rows) —
+    the issue then links the thread root as before."""
+    case = store.case(row["channel"], row["thread_ts"])
+    return case["trigger_ts"] if case else None
 
 
 def _work_decision(store, routes, channel, thread_ts, repo, cls) -> dict | None:
@@ -1234,9 +1248,9 @@ def open_site_case(store, gh, routes, audit, poster, channel, thread_ts, trigger
     if carry:
         try:
             store.watch_carry(channel, trigger_ts, outcome != "off", now=time.time())
-        except Exception as exc:  # noqa: BLE001 - the issue is filed: a bookkeeping failure must not deny it
-            if outcome == "off":
-                raise
+        except Exception as exc:  # noqa: BLE001 - the row is the digest's either way (#1178 п.2):
+            # on "off" another complaint's claim already released it in the same transaction
+            # that took the case, and "pending" here would promise a task that will not exist.
             log_exc(logger, "site case carry", exc)
     return outcome
 

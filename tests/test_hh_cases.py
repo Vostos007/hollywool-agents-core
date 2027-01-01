@@ -176,7 +176,7 @@ def world(tmp_path):
 def test_site_ack_names_only_the_confirmed_step():
     assert sayd.site_handoff_ack("created") == "Задача зарегистрирована."
     assert cases.ACK_LATE_TEXT == "Задача зарегистрирована."
-    assert sayd.site_handoff_ack("pending") == "Обращение записал. Пока не удалось подтвердить регистрацию задачи."
+    assert sayd.site_handoff_ack("pending") == "Обращение записал."
     assert sayd.site_handoff_ack("off") == "Добавил обращение в очередь."
 
 
@@ -1041,6 +1041,77 @@ def test_a_late_ack_whose_mark_was_not_saved_is_not_said_again(world, monkeypatc
     assert world.store.case(SITE, ROOT)["ack_due"] == 1
     world.tick()
     assert world.slack.texts == [cases.ACK_LATE_TEXT] and world.store.case(SITE, ROOT)["ack_due"] == 0
+
+
+def _claim_falls(monkeypatch, store):
+    monkeypatch.setattr(store, "claim_ticket", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("db busy")))
+
+
+def test_an_issue_filed_for_the_second_complaint_links_that_complaint(world, monkeypatch):
+    with monkeypatch.context() as broken:
+        _claim_falls(broken, world.store)
+        assert world.complain() == {"ok": True}  # the first complaint's claim falls: no case yet
+    assert world.complain(LATER, turn="T2") == {"ok": True}  # the second complaint files the case
+    assert f"Ссылка: {sayd.message_link(SITE, LATER)}" in world.issue["body"]
+    assert sayd.message_link(SITE, ROOT) not in world.issue["body"]  # not the thread's first complaint
+
+
+def test_an_issue_filed_for_the_second_complaint_is_still_adopted(world, monkeypatch):
+    with monkeypatch.context() as broken:
+        _claim_falls(broken, world.store)
+        world.complain()
+    monkeypatch.setattr(sayd, "_issue_number_from_create", lambda _out: None)  # the create answer was lost
+    assert world.complain(LATER, turn="T2") == {"ok": True}
+    for _ in range(2):
+        world.tick()
+    row = world.store.ticket_row(SITE, ROOT)
+    assert row["state"] == "created" and row["issue"] is not None  # adopted by the body it was written with
+
+
+def test_a_second_complaint_is_not_promised_a_task_filed_for_the_first(world, monkeypatch):
+    # The adoption timer files the first complaint's case between the second complaint's queue row
+    # and its case opening; the second's watch_carry write then fails.
+    with monkeypatch.context() as broken:
+        _claim_falls(broken, world.store)
+        assert world.complain() == {"ok": True}
+        assert world.store.ticket_row(SITE, ROOT) is None
+    real_open, real_carry = sayd.open_site_case, world.store.watch_carry
+
+    def carry_breaks(channel, ts, carried, *, now):
+        if ts == LATER and not carried:
+            raise sqlite3.OperationalError("db busy")
+        return real_carry(channel, ts, carried, now=now)
+
+    def timer_first(store, gh, routes, audit, poster, channel, thread_ts, trigger_ts, **kw):
+        if trigger_ts == LATER:  # the timer: the first complaint's row gets its case
+            real_open(store, gh, routes, audit, poster, channel, thread_ts, ROOT)
+            monkeypatch.setattr(store, "watch_carry", carry_breaks)
+        return real_open(store, gh, routes, audit, poster, channel, thread_ts, trigger_ts, **kw)
+
+    monkeypatch.setattr(sayd, "open_site_case", timer_first)
+    assert world.complain(LATER, turn="T2") == {"ok": True}
+    assert world.slack.texts[-1] == sayd.SITE_QUEUED_ACK  # no promise of a task filed for the first complaint
+    assert world.slack.texts.count(sayd.SITE_PENDING_ACK) == 1  # only the first complaint's own, kept by its case
+    assert [r["ts"] for r in world.store.watch_unsent_items(max_attempts=5)] == [LATER]  # the coordinator's own row
+
+
+def test_a_first_complaint_whose_place_the_next_takes_was_promised_no_task(world, monkeypatch):
+    with monkeypatch.context() as broken:
+        _claim_falls(broken, world.store)
+        assert world.complain() == {"ok": True}
+        assert "адач" not in world.slack.texts[-1]  # the claim fell: whether a task follows is not known
+    assert world.complain(LATER, turn="T2") == {"ok": True}  # the next complaint takes the slot
+    assert world.slack.texts == [sayd.SITE_PENDING_ACK, sayd.SITE_DIGEST_ACK]
+    world.tick(cases.IN_FLIGHT_S + 1)
+    assert [r["ts"] for r in world.store.watch_unsent_items(max_attempts=5)] == [ROOT]  # the coordinator's own row
+
+
+def test_an_issue_filed_with_the_old_link_is_found_and_not_filed_again():
+    row = {**OURS_ROW, "trigger_ts": LATER}
+    old = {"number": 7, "title": sayd._ticket_title(row), "body": sayd._ticket_body(OURS_ROW, cases=True)}
+    new = {**old, "number": 8, "body": sayd._ticket_body(row, cases=True)}
+    assert old["body"] != new["body"]
+    assert sayd._page_matches([old], row) == [7] and sayd._page_matches([new], row) == [8]
 
 
 def test_a_complaint_recorded_without_its_thread_is_not_closed_by_another_answer(world):

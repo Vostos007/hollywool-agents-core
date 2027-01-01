@@ -256,6 +256,14 @@ def test_item_format_and_grouping():
     assert text.index("*orca-bus*") < text.index("*Решить на месте*")
 
 
+def test_item_line_collapses_model_whitespace_to_one_space():
+    item = {"channel": WORK, "ts": "1000.000001", "who": STAFF,
+            "summary": "Вопрос\r\nс \tпереносом\rи хвостом", "route": "owner", "urgency": "today"}
+    line = digest.item_line(item)
+    assert "\r" not in line and "\t" not in line and "\n" not in line
+    assert "Вопрос с переносом и хвостом" in line
+
+
 def test_routes_reader_picks_up_mode_none_without_restart(tmp_path):
     import os
     path = tmp_path / "routes.toml"
