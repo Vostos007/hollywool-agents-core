@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import fcntl
 import importlib.util
@@ -88,7 +89,7 @@ def write_config(values: dict) -> None:
     (d / "jobs.json").write_text(json.dumps(values), encoding="utf-8")
 
 
-def test_leftover_review_layers_are_removed_from_finished_job(prune_env, tmp_path):
+def test_leftover_review_layers_are_removed_from_finished_job(prune_env, tmp_path, request):
     """overlayfs оставляет каталог без прав: запись с ним всё равно чистится."""
     job = make_job(prune_env)
     layer = job / "overlay" / "0"
@@ -98,6 +99,13 @@ def test_leftover_review_layers_are_removed_from_finished_job(prune_env, tmp_pat
     victim = tmp_path / "victim"
     victim.mkdir()
     (victim / "keep").write_text("safe")
+
+    def restore():  # иначе уборка TMPDIR в CI падает
+        for path in (victim, layer / "work" / "work"):
+            with contextlib.suppress(FileNotFoundError):
+                path.chmod(0o700)
+
+    request.addfinalizer(restore)
     victim.chmod(0o500)
     (layer / "upper" / "external").symlink_to(victim, target_is_directory=True)
     age_job(job, 8)
@@ -105,6 +113,7 @@ def test_leftover_review_layers_are_removed_from_finished_job(prune_env, tmp_pat
     stats = hw_prune.prune_jobs(time.time())
     assert stats["compacted"] == 1 and stats["freed_bytes"] >= 100
     assert not (job / "overlay").exists() and not (job / "stdout.txt").exists()
+    assert os.listdir(victim) == ["keep"]
     assert (victim / "keep").read_text() == "safe" and victim.stat().st_mode & 0o777 == 0o500
     assert all((job / n).exists() for n in ("result.json", "status.json", "request.json", "stderr.txt"))
 
