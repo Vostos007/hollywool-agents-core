@@ -762,6 +762,10 @@ def _site_checkout(store, turn_id: str, spec: dict, audit=None) -> dict:
         if audit is not None:
             audit.record("ops-site-checkout", reason="not-configured", turn_id=turn_id, site=site)
         return {"ok": False, "error": "not-configured"}
+    if site_checkout.probe_running():  # before the daily cap: a refusal must not spend a run
+        if audit is not None:
+            audit.record("ops-site-checkout", reason="probe-busy", turn_id=turn_id, site=site, city=city)
+        return {"ok": False, "error": "probe-busy"}
     if not store.site_checkout_take(site_checkout.today_day(), cfg["daily_cap"]):
         if audit is not None:
             audit.record("ops-site-checkout", reason="cap-reached", turn_id=turn_id, site=site, city=city)

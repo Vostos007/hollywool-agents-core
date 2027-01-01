@@ -39,6 +39,7 @@ FAILURE_NOTES = {
     "probe-unavailable": "hh-ops site-checkout: зонд недоступен: на слушателе нет playwright",
     "probe-failed": "hh-ops site-checkout: зонд не смог проверить оформление заказа",
     "probe-timeout": "hh-ops site-checkout: зонд не уложился в свой таймаут",
+    "probe-busy": "hh-ops site-checkout: зонд уже запущен, дождись его ответа",
 }
 
 

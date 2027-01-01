@@ -6,7 +6,10 @@ base URL, the product path and the city as argv — a URL can never come from
 the model. One JSON document on stdout, one fixed shape:
 
   {"ok": bool,
-   "deliveries": [{"name", "price", "error", "note"}],  # note: None | "нужен выбор пункта"
+   "deliveries": [{"name", "price", "error", "note", "unchecked"}],
+       # note: None | "нужен выбор пункта"; unchecked: the probe itself did
+       # not finish this row (out of time or an exception) — never read as
+       # «сайт не показал»
    "page_error",
    "blocked_submit": int,      # order submits aborted at the route layer
    "passed_module_ajax": int,  # /bitrix/tools/*/ajax.php calculations let through
@@ -14,18 +17,26 @@ the model. One JSON document on stdout, one fixed shape:
 
 Guarantees:
 - never places an order, with two independent guards: (1) the route layer
-  aborts every request classified as an order submit — the unbracketed
-  soa-action=saveOrderAjax (or confirmorder=Y on the order page) sent to
-  /order/ or the sale.order.ajax ajax.php, or a saveOrder action riding
-  any URL; module endpoints (/bitrix/tools/*/ajax.php) pass through even
-  when their serialized body carries the hidden saveOrderAjax field;
-  (2) inside the browser the place-order button is disabled and the
-  component's saveOrder is replaced with a no-op, so no stray click or
-  call can start an order;
+  aborts every request classified as an order submit — a saveOrder action
+  (soa-action= or action=, URL or body, including multipart bodies read
+  from the raw buffer) on ANY endpoint except the module calculations
+  (/bitrix/tools/*/ajax.php, which serialize the whole order form, hidden
+  saveOrderAjax field included, into their own price requests), and
+  confirmorder=Y on the order page or the sale.order.ajax component;
+  (2) inside the browser the place-order controls of both template
+  generations (#bx-soa-place-order, button[type=submit], [data-save-button],
+  #bx-soa-orderSave a) are disabled and click-muted, and the component's
+  saveOrder, clickOrderSaveAction and sendRequest('saveOrderAjax') are
+  replaced with no-ops, so no stray click or call can start an order
+  (refresh and recalculate keep flowing through sendRequest);
 - analytics and metrics (mc.yandex, metrika, google-analytics,
   googletagmanager, sentry, vk, top-fwz and similar) are aborted too;
 - fresh browser context, no stored state; the guest cart is cleared at the
   end (best effort, reported in cleanup);
+- a product that never made it into the cart is an immediate honest
+  page_error, not a 25 s wait for an order form that cannot open;
+- every auto-waiting call of the flow waits at most the time budget left
+  at that moment (_within);
 - strings are whitespace-collapsed and clipped here; the listener masks
   them through the existing PII masking before the model sees them.
 
@@ -42,7 +53,7 @@ import re
 import sys
 import time
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote_plus, urlsplit
 
 # The repo root (owner of the tools package): the PII mask lives there.
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
@@ -63,6 +74,12 @@ PRODUCT_PATH_RE = re.compile(r"/[A-Za-z0-9_\-/.]{1,200}", re.ASCII)
 # is what produced the false «price null» for both Яндекс services.
 ORDER_COMPONENT_PATH = "/bitrix/components/bitrix/sale.order.ajax/ajax.php"
 SUBMIT_ACTION_NEEDLE = "soa-action=saveorderajax"
+# The submit action in the BODY: the modern component's unbracketed
+# soa-action (measured on the stand, 18.12) or the plain action name. It
+# is blocked on EVERY endpoint except the module calculations (below);
+# multipart bodies never appear as post_data (not valid UTF-8), so the
+# guard reads the raw buffer for them.
+SUBMIT_BODY_NEEDLES = (SUBMIT_ACTION_NEEDLE, "action=saveorderajax")
 # Defensive second guard: a saveOrder action riding a URL is blocked on ANY
 # endpoint — module calculations carry their action in the body, never the
 # URL, so this can only ever catch an order attempt (fail closed).
@@ -73,6 +90,12 @@ ANALYTICS_NEEDLES = (
     "sentry", "vk.com", "vk.ru", "userapi", "top-fwz", "jivo",
     "diginetica", "facebook.net", "connect.facebook", "tiktok",
 )
+
+# A multipart part: name="X" ... value — flattened to X=value so the
+# submit needles see a file post's fields exactly like a urlencoded one.
+_MULTIPART_PART_RE = re.compile(
+    r'content-disposition: form-data; name="([^"\r\n]{1,100})"\r\n\r\n([^\r]{0,2000})',
+    re.IGNORECASE)
 
 NAME_MAX = 60
 PRICE_MAX = 40
@@ -132,24 +155,72 @@ def is_module_ajax(url: str) -> bool:
 def classify_request(url: str, post_body: str | None = None) -> str | None:
     """'submit' | 'analytics' | None (let it through).
 
-    Endpoint AND action together: the submit is soa-action=saveOrderAjax
-    (or confirmorder=Y on the order page) on /order/ or the component's
-    ajax.php. Module endpoints pass through even when their serialized
-    form body carries the hidden saveOrderAjax field. A saveOrder action
-    in the URL itself is a submit on any endpoint (fail closed)."""
+    A submit is (1) a saveOrder action riding the URL — blocked on ANY
+    endpoint; (2) a saveOrderAjax action (soa-action= or action=) in the
+    body on every endpoint EXCEPT the module calculations
+    (/bitrix/tools/*/ajax.php serialize the whole order form, hidden field
+    included, into their own price/widget requests — before, any other
+    address with that body was let through); (3) confirmorder=Y on the
+    order page itself or the sale.order.ajax component."""
     hay_url = (url or "").lower()
+    # The server decodes %xx and «+» before it reads a parameter: so does the guard.
     hay_body = (post_body or "").lower()
+    hay_body += "\n" + unquote_plus(hay_body).lower()
+    hay_params = hay_url + "\n" + unquote_plus(hay_url).lower()
     for needle in SUBMIT_URL_NEEDLES:
-        if needle in hay_url:
+        if needle in hay_params:
             return "submit"
+    if not is_module_ajax(hay_url):
+        for needle in SUBMIT_BODY_NEEDLES:
+            if needle in hay_body:
+                return "submit"
     if _is_order_component_path(_url_path(hay_url)) and (
-            SUBMIT_ACTION_NEEDLE in hay_url or SUBMIT_ACTION_NEEDLE in hay_body
-            or "confirmorder" in hay_url or "confirmorder=y" in hay_body):
+            "confirmorder" in hay_params or "confirmorder=y" in hay_body):
         return "submit"
     for needle in ANALYTICS_NEEDLES:
         if needle in hay_url:
             return "analytics"
     return None
+
+
+def _post_body(request) -> str | None:
+    """The request body as text: post_data when it is valid UTF-8, else the
+    raw buffer decoded leniently — a multipart submit with a file part is
+    not valid UTF-8, but its fields must still meet the submit needles,
+    so multipart part headers are flattened into key=value form."""
+    try:
+        data = request.post_data
+    except UnicodeDecodeError:  # Playwright decodes the body strictly
+        data = None
+    if data is None:
+        buf = getattr(request, "post_data_buffer", None)
+        if buf:
+            data = buf.decode("utf-8", "ignore")
+    if data and "content-disposition: form-data" in data.lower():
+        data = _MULTIPART_PART_RE.sub(r"\1=\2", data)
+    return data
+
+
+def guard_route(route, counters: dict) -> None:
+    """The route layer run() installs on every request: order submits and
+    analytics are aborted (and counted), module calculations pass through
+    (and are counted). A POST to the checkout endpoint whose body cannot
+    be read at all is a submit too — fail closed, the probe never
+    provokes an order."""
+    request = route.request
+    body = _post_body(request)
+    verdict = classify_request(request.url, body)
+    if (verdict is None and body is None
+            and str(getattr(request, "method", "") or "").upper() == "POST"
+            and _is_order_component_path(_url_path((request.url or "").lower()))):
+        verdict = "submit"
+    if verdict is not None:
+        counters[verdict] += 1
+        route.abort()
+        return
+    if is_module_ajax(request.url):
+        counters["module_ajax"] += 1
+    route.continue_()
 
 
 def _strip_error_tails(text: str) -> str:
@@ -190,9 +261,17 @@ def parse_delivery_row(text: str) -> dict:
 
 
 def _remaining_ms(deadline: float, cap_ms: int) -> int:
-    """The wait timeout clamped by the deadline, at least 1 s so a stale
-    wait still fires instead of hanging on a zero timeout."""
-    return int(max(min(cap_ms, (deadline - time.monotonic()) * 1000), 1000))
+    """The wait timeout clamped by the deadline; 1 ms when it is spent, since
+    Playwright reads zero as «wait forever»."""
+    return int(max(min(cap_ms, (deadline - time.monotonic()) * 1000), 1))
+
+
+def _within(page, deadline: float | None, action, *args, **kwargs):
+    """One auto-waiting Playwright call that waits at most what is left NOW:
+    a timeout set once per phase would be reused by every later call."""
+    if deadline is not None:
+        page.set_default_timeout(_remaining_ms(deadline, 20000))
+    return action(*args, **kwargs)
 
 
 def _settle(page, ms: int, deadline: float | None) -> None:
@@ -219,14 +298,7 @@ def run(base_url: str, product_path: str, city: str) -> dict:
     cleanup_ok = False
 
     def guard(route):
-        verdict = classify_request(route.request.url, route.request.post_data)
-        if verdict is not None:
-            counters[verdict] += 1
-            route.abort()
-        else:
-            if is_module_ajax(route.request.url):
-                counters["module_ajax"] += 1
-            route.continue_()
+        guard_route(route, counters)
 
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True)
@@ -247,12 +319,22 @@ def run(base_url: str, product_path: str, city: str) -> dict:
 
             page.goto(base_url + product_path, wait_until="domcontentloaded",
                       timeout=_remaining_ms(flow_end, 25000))
-            add_to_cart(page)
+            added = add_to_cart(page, flow_end)
             try:
-                if time.monotonic() < flow_end:
-                    page.goto(base_url + "/order/", wait_until="domcontentloaded",
-                              timeout=_remaining_ms(flow_end, 30000))
-                    ok, deliveries, page_error = read_checkout(page, city, flow_end)
+                if added:
+                    if time.monotonic() < flow_end:
+                        page.goto(base_url + "/order/", wait_until="domcontentloaded",
+                                  timeout=_remaining_ms(flow_end, 30000))
+                        ok, deliveries, page_error = read_checkout(page, city, flow_end)
+                else:
+                    # honest and immediate (opus #6): without the cart the
+                    # order page has nothing to show, and waiting for its
+                    # form would only burn ~25 s of the budget
+                    page_error = "товар не добавился в корзину"
+                if not ok and time.monotonic() >= flow_end:
+                    # out of time is not the site's answer
+                    page_error = ("проверка не уложилась в срок"
+                                  + (f", последнее состояние: {page_error}" if page_error else ""))
             finally:
                 # the cart may already hold the probe's product: clear it on
                 # every exit path, a failed checkout navigation included
@@ -270,23 +352,29 @@ def run(base_url: str, product_path: str, city: str) -> dict:
 BAR_ADD = 'button.hw-choice__go[data-act="add"]'
 
 
-def add_to_cart(page) -> bool:
+def add_to_cart(page, flow_end: float | None = None) -> bool:
     """The site's own add-to-cart flow, then the site's own confirmation.
 
+    Every call waits at most the budget left at that moment (opus #2).
     Three template generations live on the stands: the classic buy block
     (#hw-lab-buy button.to-cart), the bottom bar (button.hw-choice__go) and
     the shade picker (visible swatch first, then the «Добавить в корзину»
     button it enables).
     """
+    def at_most(ms):
+        return ms if flow_end is None else _remaining_ms(flow_end, ms)
+
     # The page's script may draw the button after the document is loaded; the shade picker has neither.
     with contextlib.suppress(Exception):
-        page.wait_for_selector(f"#hw-lab-buy button.to-cart:visible, {BAR_ADD}:visible", timeout=4000)
+        page.wait_for_selector(f"#hw-lab-buy button.to-cart:visible, {BAR_ADD}:visible", timeout=at_most(4000))
     button = page.locator("#hw-lab-buy button.to-cart:visible").first
     if button.count():
         try:
-            button.scroll_into_view_if_needed()
-            button.click()
-            page.wait_for_selector("#hw-lab-buy a.in-cart", state="visible", timeout=12000)
+            _within(page, flow_end, button.scroll_into_view_if_needed)
+            _within(page, flow_end, button.click)
+            page.wait_for_selector("#hw-lab-buy a.in-cart", state="visible",
+                                   timeout=(12000 if flow_end is None
+                                            else _remaining_ms(flow_end, 12000)))
             return True
         except Exception:
             return False
@@ -295,10 +383,10 @@ def add_to_cart(page) -> bool:
     bar = page.locator(f"{BAR_ADD}:visible").first
     if bar.count():
         try:
-            go = bar.element_handle(timeout=2000)
+            go = bar.element_handle(timeout=at_most(2000))
             page.wait_for_function("e => e.dataset.act === 'add' && !e.disabled && (e.click(), true)",
-                                   arg=go, timeout=8000)
-            page.wait_for_function("e => e.dataset.act === 'basket'", arg=go, timeout=12000)
+                                   arg=go, timeout=at_most(8000))
+            page.wait_for_function("e => e.dataset.act === 'basket'", arg=go, timeout=at_most(12000))
             return True
         except Exception:
             return False
@@ -309,38 +397,41 @@ def add_to_cart(page) -> bool:
     if swatch.count() == 0:
         return False
     try:
-        swatch.scroll_into_view_if_needed()
-        swatch.click()
+        _within(page, flow_end, swatch.scroll_into_view_if_needed)
+        _within(page, flow_end, swatch.click)
     except Exception:
         return False
-    page.wait_for_timeout(1500)
+    _settle(page, 1500, flow_end)
     add = page.locator(".hw-d332-add:visible").first
     if add.count() == 0:
         return False
-    if add.get_attribute("aria-disabled") == "true":
-        qty = page.locator(".hw-d288-step__num:visible").first
-        if qty.count():
-            try:
-                qty.fill("1")
-                page.wait_for_timeout(800)
-            except Exception:
-                pass
     try:
-        add.scroll_into_view_if_needed()
-        add.click()
+        if _within(page, flow_end, add.get_attribute, "aria-disabled") == "true":
+            qty = page.locator(".hw-d288-step__num:visible").first
+            if qty.count():
+                try:
+                    _within(page, flow_end, qty.fill, "1")
+                    _settle(page, 800, flow_end)
+                except Exception:
+                    pass
+        _within(page, flow_end, add.scroll_into_view_if_needed)
+        _within(page, flow_end, add.click)
     except Exception:
         return False
     # Added: the toast says «Корзина обновлена», or a visible «В КОРЗИНЕ»/
-    # «ОФОРМИТЬ» link swaps in. Best effort: a miss does not stop the probe.
+    # «ОФОРМИТЬ» link swaps in. Best effort: a miss does not stop the probe,
+    # but a spent budget does (opus #2).
     for _ in range(20):
-        page.wait_for_timeout(500)
+        if flow_end is not None and time.monotonic() >= flow_end:
+            return False
+        _settle(page, 500, flow_end)
         try:
             if page.locator("a.in-cart:visible").count():
                 return True
             toast = page.locator(".hw-lab-cart-toast").first
-            if toast.count() and "обновлена" in (toast.text_content() or "").lower():
+            if toast.count() and "обновлена" in (_within(page, flow_end, toast.text_content) or "").lower():
                 return True
-            if "корзине" in (add.text_content() or "").lower():
+            if "корзине" in (_within(page, flow_end, add.text_content) or "").lower():
                 return True
         except Exception:
             return False
@@ -361,29 +452,45 @@ def set_city(page, city: str, flow_end: float | None = None) -> bool:
         if field.count() == 0:
             return False
         try:
-            field.scroll_into_view_if_needed()
-            field.click()
-            field.fill("")
-            field.type(city, delay=60)
+            _within(page, flow_end, field.scroll_into_view_if_needed)
+            _within(page, flow_end, field.click)
+            _within(page, flow_end, field.fill, "")
+            _within(page, flow_end, field.type, city, delay=60)
             variant = page.locator(".bx-ui-sls-variant:visible", has_text=city).first
             try:
                 variant.wait_for(state="visible", timeout=(10000 if flow_end is None
                                                            else _remaining_ms(flow_end, 10000)))
             except Exception:
                 continue  # suggestions did not refresh: clear and retype
-            variant.click()
+            _within(page, flow_end, variant.click)
             _settle(page, 1500, flow_end)
             applied = page.evaluate(
                 "() => [...document.querySelectorAll('input.dropdown-field')]"
                 ".some(i => (i.name === 'ORDER_PROP_6' || i.name === 'LOCATION') && i.value)")
             # the visible field must carry the requested city: only then do
             # the delivery prices below belong to it
-            shown = (field.input_value() or "").strip().casefold()
+            shown = (_within(page, flow_end, field.input_value) or "").strip().casefold()
             if applied and city.strip().casefold() in shown:
                 return True
         except Exception:
             pass
     return False
+
+
+def _mark_rows(page) -> bool:
+    """Mark the delivery rows on the page now; False when there are none. The component
+    replaces them wholesale on its render, so a vanished mark means a new calculation."""
+    return bool(page.evaluate("""() => {
+        const rows = document.querySelectorAll('.bx-soa-pp-company-inner');
+        rows.forEach(el => { el.dataset.hwProbeMark = '1'; });
+        return rows.length > 0;
+    }"""))
+
+
+def _rows_replaced(page) -> bool:
+    """Drawn anew: no old row is left AND new ones are there (between the two the block is empty)."""
+    return bool(page.evaluate("""() => !document.querySelector('[data-hw-probe-mark]')
+        && !!document.querySelector('.bx-soa-pp-company-inner')"""))
 
 
 def _block_text(page) -> str:
@@ -437,11 +544,7 @@ cleanup fits before the listener kills the subprocess."""
     try:
         marked = False
         try:
-            marked = bool(page.evaluate("""() => {
-                const rows = document.querySelectorAll('.bx-soa-pp-company-inner');
-                rows.forEach(el => { el.dataset.hwProbeMark = '1'; });
-                return rows.length > 0;
-            }"""))
+            marked = _mark_rows(page)
         except Exception:
             marked = False
         if not set_city(page, city, flow_end):
@@ -465,7 +568,7 @@ cleanup fits before the listener kills the subprocess."""
 
         refresh_deadline = min(flow_end, time.monotonic() + 20)
         while not _city_recalced() and time.monotonic() < refresh_deadline:
-            page.wait_for_timeout(500)
+            _settle(page, 500, refresh_deadline)
         if not _city_recalced():
             return False, [], f"сайт не пересчитал доставку после выбора города {city}"
     finally:
@@ -480,7 +583,7 @@ cleanup fits before the listener kills the subprocess."""
     if marked:
         while time.monotonic() < render_deadline:
             try:
-                if not page.evaluate("() => !!document.querySelector('[data-hw-probe-mark]')"):
+                if _rows_replaced(page):
                     break
             except Exception:
                 break
@@ -488,12 +591,13 @@ cleanup fits before the listener kills the subprocess."""
         try:
             # the rows were never replaced: the DOM still holds the previous
             # city's prices — reading them would report them as this city's
-            stale = bool(page.evaluate("() => !!document.querySelector('[data-hw-probe-mark]')"))
+            stale = not _rows_replaced(page)
         except Exception:
             stale = True
     else:
+        # No rows before the city was chosen: any row now belongs to its calculation.
         prev_block = _block_text(page)
-        changed = False
+        changed = _rows_replaced(page)
         stable = 0
         while time.monotonic() < render_deadline:
             _settle(page, 1000, render_deadline)
@@ -511,7 +615,7 @@ cleanup fits before the listener kills the subprocess."""
         return False, [], (f"сайт не обновил доставку после выбора города {city}: "
                            "цены могли остаться от другого города")
     _settle(page, 1000, render_deadline)
-    if not _wait_delivery(page, _remaining_ms(flow_end, 25000)):
+    if not _wait_delivery(page, _remaining_ms(flow_end, 25000), flow_end):
         # The stand's refresh sometimes stalls mid-reload: force the order
         # component to send its refresh (the l112 prior-art move) and wait
         # once more before giving up.
@@ -519,7 +623,7 @@ cleanup fits before the listener kills the subprocess."""
             const c = window.BX && window.BX.Sale && window.BX.Sale.OrderAjaxComponent;
             if (c && typeof c.sendRequest === 'function') c.sendRequest();
         }""")
-        if not _wait_delivery(page, _remaining_ms(flow_end, 20000)):
+        if not _wait_delivery(page, _remaining_ms(flow_end, 20000), flow_end):
             return False, [], page_banner(page) or "способы доставки не появились"
     _settle(page, 2500, flow_end)  # let the refresh settle
     services = page.evaluate("""() =>
@@ -532,20 +636,32 @@ cleanup fits before the listener kills the subprocess."""
         })""")
     deadline = min(flow_end, time.monotonic() + 75)  # keep the whole probe inside its timeout
     _neutralize_submit(page)
-    deliveries = []
-    last_banner = page_banner(page)
-    for entry in services[:MAX_DELIVERIES]:
-        price, error, note, last_banner = select_and_read(page, entry["value"], deadline, last_banner)
-        name = " ".join((entry.get("title") or entry.get("label") or "").split())
-        row = parse_delivery_row(name)
-        deliveries.append({"name": (row["name"] or name)[:NAME_MAX],
-                           "price": price, "error": error, "note": note})
-    deliveries = [d for d in deliveries if d["name"]]
+    deliveries, last_banner = _read_rows(page, services, deadline, page_banner(page))
     _settle(page, 1500, deadline)
     return bool(deliveries), deliveries, page_banner(page)
 
 
-def _wait_delivery(page, timeout_ms: int) -> bool:
+def _read_rows(page, services: list, deadline: float, last_banner: str | None):
+    """Collect every delivery row. A row whose read did not finish — out of
+    time or an exception — is marked unchecked=True: an honest «не успел
+    проверить», never a silent «цену сайт не показал» (opus #5)."""
+    deliveries: list[dict] = []
+    for entry in services[:MAX_DELIVERIES]:
+        unchecked = False
+        try:
+            price, error, note, last_banner, unchecked = select_and_read(
+                page, entry["value"], deadline, last_banner)
+        except Exception:
+            price, error, note, unchecked = None, None, None, True
+        name = " ".join((entry.get("title") or entry.get("label") or "").split())
+        row = parse_delivery_row(name)
+        deliveries.append({"name": (row["name"] or name)[:NAME_MAX],
+                           "price": price, "error": error, "note": note,
+                           "unchecked": unchecked})
+    return [d for d in deliveries if d["name"]], last_banner
+
+
+def _wait_delivery(page, timeout_ms: int, deadline: float | None = None) -> bool:
     """The delivery services are in the DOM after the city refresh, but the
     section can stay folded (hidden inputs) — wait for attachment, then
     expand the section the way a customer would (title click)."""
@@ -554,7 +670,7 @@ def _wait_delivery(page, timeout_ms: int) -> bool:
     except Exception:
         return False
     if not page.locator('input[name="DELIVERY_ID"]:visible').count():
-        _expand_delivery(page)
+        _expand_delivery(page, deadline)
     return True
 
 
@@ -615,22 +731,25 @@ def select_and_read(page, value: str, deadline: float, last_banner: str | None =
     """Select one service, wait for its refreshOrderAjax reload, read the
     row's price and error text. The page banner is attributed to this
     service only when it is NEW here; otherwise the row's own visible
-    error is read. (price, error, note, banner_after); None when out of
-    time.
+    error is read. (price, error, note, banner_after, unchecked); the last
+    flag marks a row the probe itself did not finish (out of time, or the
+    recalculation never came), so it is never read as «сайт не показал».
 
     The row is read BEFORE the click too: an already-selected service
     fires no refresh on a repeated label click, and the price it already
     shows is still real."""
     if time.monotonic() > deadline:
-        return None, None, None, last_banner
+        return None, None, None, last_banner, True
     _expand_delivery(page, deadline)
     # A price read before the click is trusted only for an already-selected
     # service; any other row must go through its own refresh.
-    if _row_is_checked(page, value):
+    calculated = _row_is_checked(page, value)
+    if calculated:
         parsed = parse_delivery_row(_row_text(page, value))
         if parsed["price"] is not None:
-            return parsed["price"], parsed["error"], None, page_banner(page)
+            return parsed["price"], parsed["error"], None, page_banner(page), False
     try:
+        marked = _mark_rows(page)
         with page.expect_response(
                 lambda r: ("ajax.php" in r.url or "/order" in r.url)
                 and 200 <= r.status < 300
@@ -642,6 +761,11 @@ def select_and_read(page, value: str, deadline: float, last_banner: str | None =
                 const inner = i.closest('.bx-soa-pp-company-inner');
                 inner.querySelector('.bx-soa-pp-company-label').click();
             }""", value)
+        # The response is headers: the row is answered only once it is drawn anew.
+        drawn_by = min(deadline, time.monotonic() + 10)
+        while marked and not _rows_replaced(page) and time.monotonic() < drawn_by:
+            _settle(page, 250, drawn_by)
+        calculated = calculated or (marked and _rows_replaced(page))
         _settle(page, 2000, deadline)
         _neutralize_submit(page)  # the refresh re-renders the place-order button
     except Exception:
@@ -649,24 +773,31 @@ def select_and_read(page, value: str, deadline: float, last_banner: str | None =
         # the row may still have been re-rendered — read it as it is.
         pass
     _expand_delivery(page, deadline)  # the refresh can re-fold the section
+    # The redrawn list may have dropped this service or its selection: then nothing here is its answer.
+    calculated = calculated and _row_is_checked(page, value)
     parsed = parse_delivery_row(_row_text(page, value))
     if parsed["price"] is not None:
-        return parsed["price"], parsed["error"], None, page_banner(page)
+        if not calculated:  # it may be the price from before the click
+            return None, None, None, page_banner(page), True
+        return parsed["price"], parsed["error"], None, page_banner(page), False
     if parsed["error"]:
         # The row itself says the calculation failed: report THAT, not
         # «цену сайт не показал».
-        return None, parsed["error"], None, page_banner(page)
+        return None, parsed["error"], None, page_banner(page), False
     if _row_has_pickup_chooser(page, value):
         # The module calculated and now waits for a pickup point (Яндекс
         # Доставка widget): report the need, not a fake defect — the probe
         # must not click into the map it cannot complete.
-        return None, None, PICKUP_NOTE, page_banner(page)
+        return None, None, PICKUP_NOTE, page_banner(page), False
     # No price after the refresh: the customer's next step is the row's
     # inline action («Выбрать интервал доставки», …) and the defect
     # surfaces there. Only services without a price get this extra step,
     # so the run stays inside its time budget.
+    if time.monotonic() >= deadline:
+        return None, None, None, last_banner, True
     error = _probe_service_action(page, value, last_banner, deadline)
-    return None, error, None, page_banner(page)
+    unfinished = error is None and (not calculated or time.monotonic() >= deadline)
+    return None, error, None, page_banner(page), unfinished
 
 
 def _row_has_pickup_chooser(page, value: str) -> bool:
@@ -686,19 +817,44 @@ def _row_has_pickup_chooser(page, value: str) -> bool:
         return False
 
 
+NEUTRALIZE_SUBMIT_JS = """() => {
+    const mute = b => {
+        b.disabled = true;
+        b.setAttribute('aria-disabled', 'true');
+        b.style.pointerEvents = 'none';
+        b.addEventListener('click', e => { e.preventDefault(); e.stopImmediatePropagation(); }, true);
+    };
+    document.querySelectorAll(
+        '#bx-soa-place-order, .bx-soa-place-order, button[type="submit"], '
+        + '[data-save-button], #bx-soa-orderSave a'
+    ).forEach(mute);
+    const c = window.BX && window.BX.Sale && window.BX.Sale.OrderAjaxComponent;
+    if (c) {
+        try { c.saveOrder = function() {}; } catch (e) {}
+        try { c.clickOrderSaveAction = function() {}; } catch (e) {}
+        try {
+            const orig = c.sendRequest;
+            c.sendRequest = function(action) {
+                if (String(action || '').toLowerCase() === 'saveorderajax') {
+                    return Promise.resolve();
+                }
+                return typeof orig === 'function' ? orig.apply(c, arguments) : undefined;
+            };
+        } catch (e) {}
+    }
+}"""
+
+
 def _neutralize_submit(page) -> None:
     """The second, independent no-order guard (the route layer is the
-    first): the place-order control is disabled and the component's
-    saveOrder is replaced with a no-op, so no stray click or script path
-    can start an order. Delivery calculation never uses either."""
+    first): the place-order controls of both template generations are
+    disabled and click-muted, and the component's saveOrder,
+    clickOrderSaveAction and sendRequest('saveOrderAjax') are replaced with
+    no-ops, so no stray click or script path can start an order. Delivery
+    calculation (refresh/recalculate) never uses any of them and keeps
+    flowing through sendRequest."""
     try:
-        page.evaluate("""() => {
-            document.querySelectorAll(
-                '#bx-soa-place-order, .bx-soa-place-order, button[type="submit"]'
-            ).forEach(b => { b.disabled = true; b.setAttribute('aria-disabled', 'true'); });
-            const c = window.BX && window.BX.Sale && window.BX.Sale.OrderAjaxComponent;
-            if (c) { try { c.saveOrder = function() {}; } catch (e) {} }
-        }""")
+        page.evaluate(NEUTRALIZE_SUBMIT_JS)
     except Exception:
         pass
 
@@ -706,39 +862,37 @@ def _neutralize_submit(page) -> None:
 def _probe_service_action(page, value: str, banner_before: str | None,
                            deadline: float | None = None) -> str | None:
     """Click the row's inline action and read the error that appears: a
-    NEW page banner, else the row's own visible error text."""
-    try:
-        _expand_delivery(page, deadline)
-        clicked = page.evaluate("""(value) => {
-            const i = [...document.querySelectorAll('input[name="DELIVERY_ID"]')].find(x => x.value === value);
-            if (!i) return false;
-            const inner = i.closest('.bx-soa-pp-company-inner');
-            if (!inner) return false;
-            const els = [...inner.querySelectorAll('a, button, span, div')].filter(e =>
-                /выбрать/i.test((e.textContent || '').slice(0, 40))
-                && e.offsetParent !== null && e.children.length <= 2);
-            const el = els.find(e => e.children.length === 0) || els[els.length - 1];
-            if (!el) return false;
-            el.click();
-            return true;
-        }""", value)
-        if not clicked:
-            return None
-        _settle(page, 6000, deadline)
-        banner = page_banner(page)
-        if banner and banner != banner_before:
-            return banner
-        return page.evaluate("""(value) => {
-            const i = [...document.querySelectorAll('input[name="DELIVERY_ID"]')].find(x => x.value === value);
-            const inner = i ? i.closest('.bx-soa-pp-company-inner') : null;
-            if (!inner) return null;
-            const vis = e => !!e && !!e.offsetWidth;
-            const el = [...inner.querySelectorAll('[class*="error"], [class*="alert"], [class*="tooltip"]')]
-                .find(e => vis(e) && (e.innerText || '').trim());
-            return el ? el.innerText.replace(/\\s+/g, ' ').trim().slice(0, 300) : null;
-        }""", value)
-    except Exception:
+    NEW page banner, else the row's own visible error text.
+    A failure propagates: the caller marks the row unchecked."""
+    _expand_delivery(page, deadline)
+    clicked = page.evaluate("""(value) => {
+        const i = [...document.querySelectorAll('input[name="DELIVERY_ID"]')].find(x => x.value === value);
+        if (!i) return false;
+        const inner = i.closest('.bx-soa-pp-company-inner');
+        if (!inner) return false;
+        const els = [...inner.querySelectorAll('a, button, span, div')].filter(e =>
+            /выбрать/i.test((e.textContent || '').slice(0, 40))
+            && e.offsetParent !== null && e.children.length <= 2);
+        const el = els.find(e => e.children.length === 0) || els[els.length - 1];
+        if (!el) return false;
+        el.click();
+        return true;
+    }""", value)
+    if not clicked:
         return None
+    _settle(page, 6000, deadline)
+    banner = page_banner(page)
+    if banner and banner != banner_before:
+        return banner
+    return page.evaluate("""(value) => {
+        const i = [...document.querySelectorAll('input[name="DELIVERY_ID"]')].find(x => x.value === value);
+        const inner = i ? i.closest('.bx-soa-pp-company-inner') : null;
+        if (!inner) return null;
+        const vis = e => !!e && !!e.offsetWidth;
+        const el = [...inner.querySelectorAll('[class*="error"], [class*="alert"], [class*="tooltip"]')]
+            .find(e => vis(e) && (e.innerText || '').trim());
+        return el ? el.innerText.replace(/\\s+/g, ' ').trim().slice(0, 300) : null;
+    }""", value)
 
 
 def _basket_empty(page) -> bool:

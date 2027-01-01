@@ -13,9 +13,16 @@ change only.
 The subprocess contract lives in site_checkout_probe.py: it receives ONLY
 the resolved base URL, the product path and the city as argv, prints one
 JSON document on stdout, never places an order and clears the guest cart.
+The subprocess runs in its own session and a timeout kills its process
+group (workrun.CommandRunner, the site_shots move). Playwright starts the
+browser in a session of its own, outside that group, so every run gets its
+own temporary folder: whatever still refers to it is killed, and the folder
+with the browser profile removed, before the slot is freed. One probe at a time: a second
+concurrent call refuses fast ("probe-busy") instead of stacking a second
+browser behind the socket's four connection slots.
 compose() is the last border before the model: it enforces the fixed
-result shape (rows name/price/error/note, plus blocked_submit and
-passed_module_ajax counters), clips every string (name 60, price 40,
+result shape (rows name/price/error/note/unchecked, plus blocked_submit
+and passed_module_ajax counters), clips every string (name 60, price 40,
 errors and notes 200), collapses whitespace and passes the page text
 through the existing PII masking — page text is data, like every other
 ops payload.
@@ -24,10 +31,17 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 import re
-import subprocess
+import shutil
+import signal
+import tempfile
+import threading
+import time
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
+from tools.hh import workrun
 
 DEFAULT_ROUTES_PATH = Path(__file__).resolve().parent / "routes.toml"
 DEFAULT_PROBE_SCRIPT = Path(__file__).resolve().parent / "site_checkout_probe.py"
@@ -46,14 +60,59 @@ PRICE_MAX = 40
 ERROR_MAX = 200
 MAX_DELIVERIES = 20
 
-ROW_KEYS = frozenset({"name", "price", "error", "note"})
+ROW_KEYS = frozenset({"name", "price", "error", "note", "unchecked"})
 PAYLOAD_KEYS = frozenset({"ok", "deliveries", "page_error", "blocked_submit",
                           "passed_module_ajax", "cleanup", "elapsed_s"})
 
 # The subprocess errors, one fixed kind each (the client translates them).
-PROBE_ERRORS = ("probe-unavailable", "probe-failed", "probe-timeout", "cap-reached")
+PROBE_ERRORS = ("probe-unavailable", "probe-busy", "probe-failed", "probe-timeout",
+                "cap-reached")
 
 IMPORT_CHECK_TIMEOUT_S = 20.0
+# The probe's stdout is one small JSON document; anything past this is a
+# wedged probe, and the bounded runner stops reading and kills the group.
+STDOUT_MAX_BYTES = 1 << 20
+
+# One probe at a time (opus review #8): the socket serves four connections,
+# but every probe runs a browser; a second concurrent call refuses fast
+# instead of queueing a second browser behind the first one's minutes.
+_PROBE_SLOT = threading.Lock()
+
+
+_SWEEP_S = 5.0
+
+
+def _leftover_groups(run_dir: str) -> set[int]:
+    """Process groups with a member started for run_dir. The browser wipes its environment
+    but keeps the profile path, inside run_dir, on its command line; the others keep TMPDIR."""
+    needle = os.fsencode(run_dir)
+    groups = set()
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            if needle in (entry / "cmdline").read_bytes() or needle in (entry / "environ").read_bytes():
+                groups.add(os.getpgid(int(entry.name)))
+        except OSError:  # gone, or another user's
+            continue
+    return groups - {os.getpgrp()}
+
+
+def _kill_leftovers(run_dir: str) -> None:
+    """Kill what a finished run left behind; a zombie has neither file and drops out by itself."""
+    deadline = time.monotonic() + _SWEEP_S
+    while (groups := _leftover_groups(run_dir)) and time.monotonic() < deadline:
+        for group in groups:
+            try:
+                os.killpg(group, signal.SIGKILL)
+            except OSError:
+                pass
+        time.sleep(0.05)
+
+
+def probe_running() -> bool:
+    """A probe is under way: a call now would only be refused."""
+    return _PROBE_SLOT.locked()
 
 
 def today_day() -> str:
@@ -127,51 +186,54 @@ def load_config(path: Path = DEFAULT_ROUTES_PATH) -> dict | None:
             "timeout_s": timeout_s, "daily_cap": daily_cap}
 
 
-def _run_bounded(argv: list[str], timeout_s: float, run=subprocess.run) -> dict:
-    """One bounded subprocess: {"returncode", "stdout", "stderr", "timeout"}."""
-    try:
-        proc = run(argv, capture_output=True, timeout=timeout_s, check=False)
-    except subprocess.TimeoutExpired as exc:
-        return {"returncode": None,
-                "stdout": exc.stdout or b"", "stderr": exc.stderr or b"",
-                "timeout": True}
-    except (OSError, subprocess.SubprocessError):
-        return {"returncode": None, "stdout": b"", "stderr": b"", "timeout": False}
-    return {"returncode": proc.returncode,
-            "stdout": proc.stdout or b"", "stderr": proc.stderr or b"",
-            "timeout": False}
-
-
-def run_probe(cfg: dict, site: str, city: str, *, run=subprocess.run,
-              script_path: Path = DEFAULT_PROBE_SCRIPT) -> dict:
+def run_probe(cfg: dict, site: str, city: str, *, runner=None,
+              script_path: Path | None = None) -> dict:
     """One probe run: interpreter check, then the script under its timeout.
 
     {"ok": True, "result": <fixed shape>} or {"ok": False, "error": kind} —
-    probe-unavailable (no playwright in the interpreter), probe-timeout,
-    probe-failed (non-zero exit, garbage or a wrong-shape payload).
+    probe-unavailable (no playwright in the interpreter), probe-busy (a
+    probe is already running: one browser at a time), probe-timeout,
+    probe-failed (non-zero exit, garbage or a wrong-shape payload). The
+    subprocess runs in its own session and every failure path (timeout,
+    output cap) kills its process group (workrun.CommandRunner); the
+    detached browser is then found by the run's temporary folder.
     """
-    base = (cfg.get("sites") or {}).get(site)
-    if not base or not _path_ok(cfg.get("product_path")):
-        return {"ok": False, "error": "probe-failed"}
-    argv = [cfg["python"], "-B", "-c", "import playwright"]
-    check = _run_bounded(argv, IMPORT_CHECK_TIMEOUT_S, run=run)
-    if check["timeout"] or check["returncode"] != 0:
-        return {"ok": False, "error": "probe-unavailable"}
-    outcome = _run_bounded(
-        [cfg["python"], "-B", str(script_path), base, cfg["product_path"], city],
-        float(cfg["timeout_s"]), run=run)
-    if outcome["timeout"]:
-        return {"ok": False, "error": "probe-timeout"}
-    if outcome["returncode"] != 0:
-        return {"ok": False, "error": "probe-failed"}
+    if not _PROBE_SLOT.acquire(blocking=False):
+        return {"ok": False, "error": "probe-busy"}
+    run_dir = None
     try:
-        payload = json.loads(outcome["stdout"].decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        return {"ok": False, "error": "probe-failed"}
-    result = compose(site, city, payload)
-    if result is None:
-        return {"ok": False, "error": "probe-failed"}
-    return {"ok": True, "result": result}
+        base = (cfg.get("sites") or {}).get(site)
+        if not base or not _path_ok(cfg.get("product_path")):
+            return {"ok": False, "error": "probe-failed"}
+        run = runner or workrun.CommandRunner().run
+        script = DEFAULT_PROBE_SCRIPT if script_path is None else script_path
+        check = run([cfg["python"], "-B", "-c", "import playwright"],
+                    timeout=IMPORT_CHECK_TIMEOUT_S)
+        if check.get("timeout") or check.get("exit") != 0:
+            return {"ok": False, "error": "probe-unavailable"}
+        run_dir = tempfile.mkdtemp(prefix="hh-checkout-")
+        outcome = run([cfg["python"], "-B", str(script), base, cfg["product_path"], city],
+                      timeout=float(cfg["timeout_s"]), output_limit=STDOUT_MAX_BYTES,
+                      env={**os.environ, "TMPDIR": run_dir})
+        if outcome.get("timeout"):
+            return {"ok": False, "error": "probe-timeout"}
+        if outcome.get("exit") != 0:
+            return {"ok": False, "error": "probe-failed"}
+        try:
+            payload = json.loads(outcome.get("stdout", b"").decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return {"ok": False, "error": "probe-failed"}
+        result = compose(site, city, payload)
+        if result is None:
+            return {"ok": False, "error": "probe-failed"}
+        return {"ok": True, "result": result}
+    finally:
+        try:
+            if run_dir is not None:
+                _kill_leftovers(run_dir)
+                shutil.rmtree(run_dir, ignore_errors=True)
+        finally:
+            _PROBE_SLOT.release()
 
 
 def _clean(value: str, limit: int) -> str:
@@ -186,7 +248,10 @@ def compose(site: str, city: str, payload: object) -> dict | None:
     """The fixed-shape result from the probe's JSON document, or None.
 
     The exact key set is enforced on every level: a wrong-shape payload is
-    a failed probe, never a partially trusted document.
+    a failed probe, never a partially trusted document. A row's unchecked
+    flag (the probe itself did not finish that row: out of time or an
+    exception) passes through as a bool, so «не успел проверить» never
+    reads as «сайт не показал».
     """
     if not isinstance(payload, dict) or set(payload) != PAYLOAD_KEYS:
         return None
@@ -213,6 +278,8 @@ def compose(site: str, city: str, payload: object) -> dict | None:
             return None
         if not isinstance(row["name"], str):
             return None
+        if not isinstance(row["unchecked"], bool):
+            return None
         name = _clean(row["name"], NAME_MAX)
         if not name:
             return None
@@ -224,6 +291,7 @@ def compose(site: str, city: str, payload: object) -> dict | None:
             "price": _clean(row["price"], PRICE_MAX) if row["price"] else None,
             "error": _clean(row["error"], ERROR_MAX) if row["error"] else None,
             "note": _clean(row["note"], ERROR_MAX) if row["note"] else None,
+            "unchecked": row["unchecked"],
         })
     page_error = payload["page_error"]
     if page_error is not None and not isinstance(page_error, str):
