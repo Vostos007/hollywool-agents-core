@@ -319,6 +319,16 @@ class Inbox:
         match = _ISSUE_URL_RE.fullmatch(result.get("stdout", b"").strip())
         return int(match[1]) if match else None
 
+    def _record(self, kind: str, **fields: object) -> None:
+        """Audit is auxiliary: a broken audit file must not turn a durable notice
+        into a failed one (that would re-page the same incident every tick)."""
+        if self.audit is None:
+            return
+        try:
+            self.audit.record(kind, **fields)
+        except OSError:
+            pass
+
     # -- the one entry point ---------------------------------------------------------
     def submit(self, key: str, title: str, body_lines: list[str], *, drain_now: bool = True,
                blocking: bool = True) -> bool:
@@ -354,8 +364,7 @@ class Inbox:
                 # race that drain's read-rewrite cycle and could be lost with
                 # the snapshot. Honest "not durable": the caller audits and
                 # retries next tick.
-                if self.audit is not None:
-                    self.audit.record("inbox-lock-busy", key=record["key"])
+                self._record("inbox-lock-busy", key=record["key"])
                 return False
             # Heal a torn tail first: an append onto a line without its
             # trailing newline would glue two records into one invalid line.
@@ -374,8 +383,7 @@ class Inbox:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.chmod(self.path, 0o600)
-            if self.audit is not None:
-                self.audit.record("inbox-recorded", key=record["key"], title=record["title"][:80])
+            self._record("inbox-recorded", key=record["key"], title=record["title"][:80])
             if drain_now:
                 self._drain_locked()
         return True
@@ -410,8 +418,7 @@ class Inbox:
             except Exception:  # noqa: BLE001 - gh misbehaves in any way; the file keeps the record
                 existing = None
             if existing is None:
-                if self.audit is not None:
-                    self.audit.record("inbox-drain-failed", key=key)
+                self._record("inbox-drain-failed", key=key)
                 continue  # gh read failed: retry next drain
             if not existing:
                 # The mask runs here too, blob-wise like submit: a record
@@ -424,11 +431,13 @@ class Inbox:
                                        "--body", "\n".join([*safe_body, key]), "--label", LABEL])
                 number = self._issue_number(result)
                 if number is None:
-                    if self.audit is not None:
-                        self.audit.record("inbox-drain-failed", key=key)
+                    self._record("inbox-drain-failed", key=key)
                     continue
-                if self.audit is not None:
-                    self.audit.record("inbox-issue", repo=self.repo, issue=number, key=key)
+            else:
+                # The issue survived an interrupted create: still emit the
+                # audit event the relay relies on for its status delivery.
+                number = existing[0]
+            self._record("inbox-issue", repo=self.repo, issue=number, key=key)
             delivered.add(key)
         if delivered:
             remaining, broken = self._read_records()

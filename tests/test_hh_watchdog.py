@@ -662,3 +662,20 @@ def test_failed_unit_emits_relay_event(fake_inbox, tmp_path):
     [event] = [row for row in rows if row["kind"] == "inbox-issue"]
     assert event["issue"] == 1
     assert event["key"].startswith("hh-coordinator-key: failure:hh-listener.service:")
+
+
+def test_watchdog_pages_once_when_audit_file_is_unwritable(tmp_path, monkeypatch, fake_inbox):
+    from tools.hh import audit as audit_mod
+
+    created, _fail = fake_inbox
+    state_dir = tmp_path / ".local" / "state" / "hh"
+    store = Store(state_dir / "state.db", now=NOW)
+    store.record_heartbeat(now=NOW - 301)
+
+    def broken(self, kind, **fields):
+        raise OSError("audit file is not writable")
+
+    monkeypatch.setattr(audit_mod.Audit, "record", broken)
+    assert watchdog.main(clock=lambda: NOW) == 0
+    assert watchdog.main(clock=lambda: NOW + 300) == 0
+    assert len(created) == 1 and STALE in created[0]

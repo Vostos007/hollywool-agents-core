@@ -390,3 +390,33 @@ def test_given_same_wrapup_words_when_another_day_then_another_record(tmp_path, 
 def test_given_line_breaks_in_an_item_when_composed_then_one_line():
     line = digest.item_line({"channel": "C1", "summary": "один\rдва\u2028три\n\nчетыре"})
     assert line == "• <#C1> · один два три четыре"
+
+
+def test_existing_issue_after_interrupted_create_is_audited(tmp_path):
+    gh = FakeGh()
+    audit, records = audit_recorder()
+    box = inbox_mod.Inbox(state_dir=tmp_path, gh=gh)
+    box.submit("case:existing", "заголовок", ["тело"], drain_now=False)
+    marker = box.marker("case:existing")
+    gh.created.append(("заголовок", "тело\n" + marker, inbox_mod.LABEL))
+    box2 = inbox_mod.Inbox(state_dir=tmp_path, gh=gh, audit=audit)
+    assert box2.drain() == 1
+    assert len(gh.created) == 1
+    assert any(kind == "inbox-issue" and fields.get("issue") == 1 and fields.get("key") == marker
+               for kind, fields in records)
+    assert box2.pending() == 0
+
+
+def test_audit_failure_does_not_fail_submit_or_drain(tmp_path):
+    class BrokenAudit:
+        def record(self, kind, **fields):
+            raise OSError("audit file is not writable")
+
+    gh = FakeGh(fail_times=10 ** 6)
+    box = inbox_mod.Inbox(state_dir=tmp_path, gh=gh, audit=BrokenAudit())
+    assert box.submit("case:broken-audit", "t", ["b"])
+    gh.fail_times = 0
+    box2 = inbox_mod.Inbox(state_dir=tmp_path, gh=gh, audit=BrokenAudit())
+    assert box2.drain() == 1
+    assert len(gh.created) == 1
+    assert box2.pending() == 0
