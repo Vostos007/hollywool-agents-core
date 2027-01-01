@@ -65,6 +65,7 @@ store.
 from __future__ import annotations
 
 import argparse
+import ast
 from collections import Counter
 import contextlib
 import contextvars
@@ -4857,24 +4858,26 @@ def _journal_label() -> str | None:
     return value if TASK_ID_RE.fullmatch(value) else None
 
 
-def _git_snapshot(cwd: Path) -> dict | None:
-    """Снимок HEAD и содержимого грязных не-тестовых путей; при ошибке git детектор выключен."""
+def _git_snapshot(cwd: Path, *, include_tests: bool = False) -> dict | None:
+    """Снимок HEAD и содержимого грязных путей; при ошибке git детектор выключен.
+    Тестовые пути — только с include_tests (пометки после задания, #1373)."""
     head = _git_read(cwd, "rev-parse", "HEAD")
-    dirty = _dirty_hashes(cwd)
+    dirty = _dirty_hashes(cwd, include_tests=include_tests)
     if head is None or dirty is None:
         return None
     return {"head": head.strip(), "dirty": dirty}
 
 
-def _dirty_hashes(cwd: Path) -> dict[str, str | None] | None:
-    """Содержимое изменённых и неотслеживаемых файлов, без тестов."""
+def _dirty_hashes(cwd: Path, *, include_tests: bool = False) -> dict[str, str | None] | None:
+    """Содержимое изменённых и неотслеживаемых файлов, без тестов; с include_tests —
+    и тесты (пометки после задания сравнивают и их, детектор пустого завершения — нет)."""
     tracked = _git_read(cwd, "diff", "HEAD", "--name-only", "--no-renames", "-z")
     untracked = _git_read(cwd, "ls-files", "-o", "--exclude-standard", "-z")
     if tracked is None or untracked is None:
         return None
     hashes = {}
     for path in (tracked + untracked).split("\0"):
-        if path and not _is_test_path(path):
+        if path and (include_tests or not _is_test_path(path)):
             if not (cwd / path).exists():
                 hashes[path] = None
             else:
@@ -4890,6 +4893,338 @@ def _is_test_path(path: str) -> bool:
     parts = path.replace("\\", "/").lstrip("./").split("/")
     name = parts[-1]
     return any(part in PREMATURE_TEST_PARTS for part in parts[:-1]) or bool(PREMATURE_TEST_NAME_RE.match(name))
+
+
+# --- Пометки после задания-правки (#1373): удалённые тесты и похожие на секрет строки ---
+
+MARKS_FILE_MAX_BYTES = 1 << 20        # файл правки больше — «слишком большой diff»
+MARKS_TOTAL_MAX_CHARS = 8 << 20       # снимок содержимого до запуска; больше — то же
+MARKS_FILE_MAX_LINES = 5000           # строк на сравнение; больше — то же
+MARKS_MAX_PATHS = 500                 # изменённых путей; больше — то же
+MARKS_MAX_ITEMS = 50                  # пометок в итоге, дальше обрезка с флагом
+
+_SKIP_NAMES = frozenset({
+    "pytest.skip", "pytest.xfail", "pytest.importorskip", "pytest.skip.Exception", "pytest.xfail.Exception",
+    "pytest.mark.skip", "pytest.mark.skipif", "pytest.mark.xfail",
+    "unittest.skip", "unittest.skipIf", "unittest.skipUnless", "unittest.expectedFailure", "unittest.SkipTest",
+    "self.skipTest", "cls.skipTest"})
+
+
+def _secret_patterns():
+    """Образцы секретов — один источник .github/checks/no_secrets.py: модуль образцов
+    импортируется без запуска самого сканера (установленный hw-run ищет его от REPO_ROOT,
+    в папке выпуска он есть — INCLUDE в .github/repo-split.conf). Нет файла или битый
+    модуль — None: пометка честно «не проверено», список во второе место не копируется."""
+    import importlib.util
+    path = REPO_ROOT / ".github" / "checks" / "no_secrets.py"
+    try:
+        spec = importlib.util.spec_from_file_location("_hw_no_secrets", path)
+        if spec is None or spec.loader is None:
+            return None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return tuple(module.PREFIX_PATTERNS), tuple(module.KEY_PATTERNS), module.CONTEXT_RE
+    except Exception:  # noqa: BLE001 — источник образцов недоступен: пометка, не задание
+        return None
+
+
+def _read_text_limited(path: Path, limit: int) -> tuple[str | None, str | None]:
+    """Текст файла до limit байт: (текст, None) либо (None, причина) — «слишком большой
+    diff» или «файл не читается». Декодирование с заменой: бинарный файл не роняет
+    пометку, текстовых строк в нём просто нет. Ссылка и не файл — пусто: по ссылке не
+    читаем (чужой файл вне папки), а открытие FIFO повисло бы."""
+    if path.is_symlink() or not path.is_file():
+        return "", None
+    try:
+        with open(path, "rb") as stream:
+            data = stream.read(limit + 1)
+    except OSError:
+        return None, "файл не читается"
+    if len(data) > limit:
+        return None, "слишком большой diff"
+    return data.decode("utf-8", errors="replace"), None
+
+
+def _repo_root(cwd: Path) -> Path | None:
+    """Корень рабочей копии: git отдаёт пути то от корня, то от папки задания; сравнение ведём
+    от корня, иначе из подпапки правка теряется. Сбой git — None."""
+    top = _git_read(cwd, "rev-parse", "--show-toplevel")
+    return Path(top.removesuffix("\n")) if top and top.strip() else None
+
+
+def _marks_before(cwd: Path) -> dict | None:
+    """Снимок для пометок после задания: HEAD и содержимое изменённых и неотслеживаемых
+    файлов НА СТАРТЕ, включая тесты (механизм тот же, что у детектора пустого
+    завершения, — тот снимок тесты не видит). Сбой git — None; потолок размера —
+    причина в why. То, что лежало до старта, заданию потом не приписывается."""
+    cwd = _repo_root(cwd)
+    snapshot = _git_snapshot(cwd, include_tests=True) if cwd is not None else None
+    if snapshot is None:
+        return None
+    files: dict[str, str | None] = {}
+    unread: dict[str, tuple[str, str]] = {}  # не прочитан на старте: хэш и причина
+    total = 0
+    for path, digest in snapshot["dirty"].items():
+        if digest is None or not (cwd / path).exists():  # удалён до старта или исчез между ls-files и снимком
+            files[path] = None
+            continue
+        text, why = _read_text_limited(cwd / path, MARKS_FILE_MAX_BYTES)
+        if why is not None:
+            unread[path] = (digest, why)
+            continue
+        total += len(text)
+        if total > MARKS_TOTAL_MAX_CHARS:
+            return {"why": "слишком большой diff"}
+        files[path] = text
+    return {"head": snapshot["head"], "root": str(cwd), "files": files, "unread": unread}
+
+
+def _ls_tree_sizes(raw: str) -> dict[str, int]:
+    """Пути и размеры блобов из `git ls-tree -r -l -z` (одно чтение на всё дерево старта):
+    путь → размер в байтах; не-блоб («-») — 0."""
+    sizes: dict[str, int] = {}
+    for entry in raw.split("\0"):
+        if not entry:
+            continue
+        meta, tab, path = entry.partition("\t")
+        parts = meta.split()
+        if tab and path and len(parts) >= 4:
+            sizes[path] = int(parts[-1]) if parts[-1].isdigit() else 0
+    return sizes
+
+
+def _test_map(text: str | None) -> dict[tuple[str, str, int], dict]:
+    """Функции тестов файла (имя на `test`, как собирают pytest и unittest): (класс, имя, номер
+    повтора) → {def_line, skip, skip_line}. Skip берётся с самой функции, её класса или модуля.
+    Неразбираемый файл — SyntaxError."""
+    tree = ast.parse(text or "")
+    names = {}  # имя в файле → полное имя: import pytest as pt, from unittest import SkipTest
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.update({item.asname: item.name for item in node.names if item.asname})
+        elif isinstance(node, ast.ImportFrom):
+            names.update({item.asname or item.name: f"{node.module}.{item.name}" for item in node.names})
+    aliases: set[str] = set()  # имена, которым в модуле присвоен маркер
+
+    def skip_line(nodes) -> int | None:
+        for top in nodes:
+            for node in ast.walk(top):
+                if not isinstance(node, (ast.Name, ast.Attribute)):
+                    continue
+                root, dot, rest = ast.unparse(node).partition(".")
+                if root in aliases and not dot or names.get(root, root) + dot + rest in _SKIP_NAMES:
+                    return node.lineno
+        return None
+
+    def assigned(node) -> list[str]:
+        targets = node.targets if isinstance(node, ast.Assign) else [getattr(node, "target", None)]
+        return [target.id for target in targets if isinstance(target, ast.Name)]
+
+    def flat(body):
+        """Операторы тела вместе с ветками if/try/with/for, без входа в функции и классы."""
+        for node in body:
+            yield node
+            if not isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                for field in ("body", "orelse", "finalbody"):
+                    yield from flat(getattr(node, field, None) or [])
+                for part in [*getattr(node, "handlers", []), *getattr(node, "cases", [])]:
+                    yield from flat(part.body)
+
+    def acts(nodes) -> list:
+        """Вызовы и raise: упоминание маркера без них тест не пропускает."""
+        return [node.func if isinstance(node, ast.Call) else node for node in nodes
+                if isinstance(node, (ast.Call, ast.Raise))]
+
+    def own(body) -> list:
+        """Что в теле модуля или класса пропускает все его тесты: pytestmark, вызов или raise."""
+        found = []
+        for node in flat(body):
+            if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                found += [node] if "pytestmark" in assigned(node) else \
+                    [] if skip_line([node]) is None else \
+                    [call for call in acts(ast.walk(node)) if ast.unparse(call).endswith("importorskip")]
+            elif isinstance(node, (ast.Expr, ast.Raise)):
+                found += [node] if "pytestmark" in ast.unparse(node) else acts(ast.walk(node))
+        return found
+
+    for node in flat(tree.body):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None and skip_line([node.value]):
+            aliases.update(assigned(node))
+
+    out: dict[tuple[str, str, int], dict] = {}
+    repeats: Counter = Counter()
+
+    def visit(body, owner: str, outer: int | None) -> None:
+        for node in flat(body):
+            if isinstance(node, ast.ClassDef):
+                visit(node.body, node.name, skip_line([*node.decorator_list, *own(node.body)]) or outer)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
+                inner = acts(part for stmt in node.body for part in ast.walk(stmt))
+                line = skip_line([*node.decorator_list, *inner]) or outer
+                out[owner, node.name, repeats[owner, node.name]] = {
+                    "def_line": node.lineno, "skip": line is not None, "skip_line": line}
+                repeats[owner, node.name] += 1
+
+    visit(tree.body, "", skip_line(own(tree.body)))
+    return out
+
+
+def _test_items(changed: dict[str, tuple[str | None, str | None]], unchecked: list[str]) -> list[dict]:
+    """Пометки о тестах. Тест, пропавший из одного места, ищет себе пару среди ПОЯВИВШИХСЯ в
+    правке с тем же именем, один к одному: пара — перенос (skip сравнивается с исходным местом),
+    без пары — удаление. Одноимённый тест, который и раньше был в другом файле, парой не служит.
+    Неразбираемый файл уходит в unchecked и остальным не мешает."""
+    maps = {}
+    for path, (start, end) in changed.items():
+        if _is_test_path(path):
+            try:
+                maps[path] = (_test_map(start), _test_map(end)) if path.endswith(".py") else ({}, {})
+            except (SyntaxError, ValueError, RecursionError, MemoryError):
+                unchecked.append(f"файл теста не разбирается: {path}")
+    fresh: dict[str, list[tuple[str, dict]]] = {}
+    pairs: list[tuple[dict, str, dict]] = []  # (было, путь в конце, стало)
+    for path, (was, now) in maps.items():
+        for key, info in now.items():
+            if key in was:
+                pairs.append((was[key], path, info))
+            else:
+                fresh.setdefault(key[1], []).append((path, info))
+    items: list[dict] = []
+    for path, (was, now) in maps.items():
+        gone = []
+        for key, info in was.items():
+            if key in now:
+                continue
+            if fresh.get(key[1]):
+                pairs.append((info, *fresh[key[1]].pop(0)))
+            else:
+                gone.append(info["def_line"])
+        start, end = changed[path]
+        if end is None and start is not None:
+            if gone or not was:
+                items.append({"path": path, "line": None, "kind": "test_file_deleted"})
+        else:
+            items += [{"path": path, "line": line, "kind": "test_removed"} for line in gone]
+    items += [{"path": path, "line": now["skip_line"], "kind": "test_skip"}
+              for was, path, now in pairs if now["skip"] and not was["skip"]]
+    return items
+
+
+def _added_lines(start: str | None, end: str) -> tuple[list[tuple[int, str]], str | None]:
+    """Добавленные строки правки (номер — в файле после задания); новый файл — все его
+    строки. difflib по строкам, и строка, что уже лежала в файле до правки (переставленная
+    местами), добавленной не считается: лежавшее до старта заданию не приписывается;
+    больше MARKS_FILE_MAX_LINES — «слишком большой diff»."""
+    import difflib
+    new_lines = end.splitlines()
+    if start is None:
+        return list(enumerate(new_lines, 1)), None
+    old_lines = start.splitlines()
+    if max(len(old_lines), len(new_lines)) > MARKS_FILE_MAX_LINES:
+        return [], "слишком большой diff"
+    matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+    existed = set(old_lines)
+    added = [(j + 1, new_lines[j])
+             for tag, _i1, _i2, j1, j2 in matcher.get_opcodes()
+             if tag in ("insert", "replace") for j in range(j1, j2)
+             if new_lines[j] not in existed]
+    return added, None
+
+
+def _task_marks(before: dict | None, cwd: Path) -> dict | None:
+    """Пометки после задания-правки (#1373): удалён тестовый файл, из него пропали
+    функции тестов, тест получил skip/xfail, в добавленных строках есть похожее на
+    секрет по образцам no_secrets. Сравнение — со снимком на старте, включая
+    незакоммиченное и новые файлы; то, что лежало до старта, заданию не приписывается.
+    Перенос или переименование теста в другой файл той же правки удалением не
+    считается: имя живо в конце. Исход задания и код выхода не меняются никогда; сбой
+    самой проверки (git, нечитаемый файл, слишком большой diff) — честное not_checked
+    с причиной. Найденное значение не пишется и не печатается: в пометке только путь,
+    номер строки и вид образца."""
+    if before is None:
+        return {"status": "not_checked", "why": "нет снимка до запуска (git)"}
+    if before.get("why"):
+        return {"status": "not_checked", "why": before["why"]}
+    # корень запомнен до запуска: исполнитель мог создать свой .git или сменить worktree
+    root = _repo_root(cwd)
+    if root is None or str(root) != before["root"]:
+        return {"status": "not_checked", "why": "git после задания" if root is None else "корень репозитория сменился"}
+    cwd = Path(before["root"])
+    head = _git_read(cwd, "rev-parse", "HEAD")
+    dirty = _dirty_hashes(cwd, include_tests=True)
+    if head is None or dirty is None:
+        return {"status": "not_checked", "why": "git после задания"}
+    head = head.strip()
+    committed = ""
+    if head != before["head"]:
+        committed = _git_read(cwd, "diff", "--name-only", "--no-renames", "-z", before["head"], head)
+        if committed is None:
+            return {"status": "not_checked", "why": "git после задания"}
+    tree = _git_read(cwd, "ls-tree", "-r", "-l", "-z", before["head"])
+    if tree is None:
+        return {"status": "not_checked", "why": "git после задания"}
+    sizes = _ls_tree_sizes(tree)
+    candidates = {path for path in committed.split("\0") if path}
+    candidates.update(before["files"])
+    candidates.update(dirty)
+    if len(candidates) > MARKS_MAX_PATHS:
+        return {"status": "not_checked", "why": "слишком большой diff"}
+    changed: dict[str, tuple[str | None, str | None]] = {}
+    unchecked: list[str] = []  # один непроверенный файл не отменяет проверку остальных
+    for path in sorted(candidates):
+        if path in before["unread"]:
+            digest, why = before["unread"][path]
+            if dirty.get(path) != digest:  # не тронут заданием — и проверять нечего
+                unchecked.append(f"{why}: {path}")
+            continue
+        if path in before["files"]:
+            start = before["files"][path]  # грязный на старте: с содержимым на старте
+        elif path in sizes:
+            if sizes[path] > MARKS_FILE_MAX_BYTES:
+                unchecked.append(f"слишком большой diff: {path}")
+                continue
+            blob = _git_read(cwd, "show", f"{before['head']}:{path}")
+            if blob is None:
+                unchecked.append(f"git после задания: {path}")
+                continue
+            start = blob
+        else:
+            start = None  # файла на старте не было
+        if (cwd / path).exists():
+            end, why = _read_text_limited(cwd / path, MARKS_FILE_MAX_BYTES)
+            if why is not None:
+                unchecked.append(f"{why}: {path}")
+                continue
+        else:
+            end = None  # удалён (в дереве, в коммитах или сразу)
+        if start != end:
+            changed[path] = (start, end)
+    items = _test_items(changed, unchecked)
+    # секреты: добавленные строки правки против образцов no_secrets
+    patterns = _secret_patterns()
+    if patterns is None:
+        unchecked.append("нет образцов секретов (no_secrets)")
+    prefixes, keys, context = patterns or ((), (), re.compile(r"(?!)"))
+    seen: set[tuple[str, int, str]] = set()
+    for path, (start, end) in changed.items():
+        if end is None:
+            continue  # удалённый файл добавленных строк не имеет
+        added, why = _added_lines(start, end)
+        if why is not None:
+            unchecked.append(f"{why}: {path}")
+        for no, line in added:
+            for kind, hit in (("secret_prefix", any(p in line for p in prefixes)),
+                              ("secret_key", any(k in line for k in keys)),
+                              ("secret_context", context.search(line) is not None)):
+                if hit and (path, no, kind) not in seen:
+                    seen.add((path, no, kind))
+                    items.append({"path": path, "line": no, "kind": kind})
+    why = {"why": "; ".join(unchecked[:5]) + (f"; ещё {len(unchecked) - 5}" if len(unchecked) > 5 else "")} \
+        if unchecked else {}
+    if not items:
+        return {"status": "not_checked", **why} if why else None  # обычная правка — пометок нет
+    return {"status": "hits", "items": items[:MARKS_MAX_ITEMS], **why,
+            **({"truncated": True} if len(items) > MARKS_MAX_ITEMS else {})}
 
 
 def _is_school_doc_path(path: str) -> bool:
@@ -6668,11 +7003,19 @@ def _run_task_once(
     # Снимок рабочей папки до запуска: только implementation и только git (детектор пустого
     # завершения). Ошибка git снимок делает None и выключает детектор, задание не ломая.
     snapshot_before = _git_snapshot(cwd) if task_mode == "implementation" else None
+    # Снимок для пометок после задания (#1373): содержимое на старте, включая тесты и
+    # незакоммиченное; один на задание — повтор получает снимок первой попытки через
+    # check_state, как и эталон объявленной проверки.
+    if check_state is None:
+        check_state = {}
+    if task_mode == "implementation" and "marks_pre" not in check_state:
+        try:
+            check_state["marks_pre"] = _marks_before(cwd)
+        except Exception:  # noqa: BLE001 — снимок пометок не может ломать запуск задания
+            check_state["marks_pre"] = None
     # Снимок объявленной проверки (текст объявления и эталон её файлов) — до запуска
     # исполнителя и только в памяти: после него git рабочей папки эталоном не служит.
     # Повтор получает снимок первой попытки через check_state.
-    if check_state is None:
-        check_state = {}
     if task_mode == "implementation" and post_check and "pre" not in check_state:
         try:
             check_state["pre"] = hw_check.snapshot(cwd, _git_read)
@@ -7363,6 +7706,15 @@ def _run_task_once(
                         key in check and check[key] is None
                         for key in ("declaration_changed", "checkers_changed")):
                     warnings.append("check_files_unverified")
+        # Пометки после задания-правки (#1373): удалённые тесты/функции, skip/xfail и
+        # похожие на секрет строки — сравнение со снимком на старте. Исход задания и код
+        # выхода не меняют никогда; сбой самой проверки — честное «не проверено» с причиной.
+        marks = None
+        if task_mode == "implementation":
+            try:
+                marks = _task_marks(check_state.get("marks_pre"), cwd)
+            except Exception as exc:  # noqa: BLE001 — пометка исход задания не меняет никогда
+                marks = {"status": "not_checked", "why": f"сбой проверки ({type(exc).__name__})"}
         # История попыток: при повторе первая живёт в attempt-1, свой итог дописывается,
         # если повтор тоже кончился отказом или блокером.
         attempts = list(prior_attempts) if prior_attempts else []
@@ -7464,6 +7816,7 @@ def _run_task_once(
             **({"notes": all_notes} if all_notes else {}),
             **({"warnings": warnings} if warnings else {}),
             **({"check": check} if check is not None else {}),
+            **({"marks": marks} if marks is not None else {}),
             **({"error": type(crash).__name__} if crash is not None else {}),
             **({"idle_s": idle_s} if kill_reason == "stalled" else {}),
             "stderr_tail": hw_events.scrub_secrets(sample_err.strip())[-300:],

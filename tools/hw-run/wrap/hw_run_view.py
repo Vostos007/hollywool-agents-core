@@ -1682,6 +1682,8 @@ def _job_command(sub: str, job: str, extra_answer: bool = False) -> int:
         out["answer_trust"] = ANSWER_TRUST
     if extra_answer and "check" in saved:  # итог проверки после задания-правки
         out["check"] = _check_out(saved["check"])
+    if extra_answer and "marks" in saved:  # пометки после задания: тесты и секреты (#1373)
+        out["marks"] = _marks_out(saved["marks"])
     _print(out)
     return rc
 
@@ -1695,6 +1697,10 @@ def cmd_result(args: argparse.Namespace) -> int:
 
 
 CHECK_STATUSES = frozenset({"none", "invalid", "green", "red", "timeout", "cancelled", "error", "skipped"})
+MARKS_STATUSES = frozenset({"hits", "not_checked"})
+MARKS_KIND_RE = re.compile(r"[a-z_]{1,40}")
+MARKS_ITEMS_LIMIT = 20                    # пометок в видимой части итога
+MARKS_PATH_CHARS = 200                    # путь в пометке, после redact
 _HEX_RE = re.compile(r"[0-9a-f]{7,64}")
 
 
@@ -1736,6 +1742,34 @@ def _check_out(value: object) -> dict:
     tail = value.get("tail")
     if isinstance(tail, str):
         out["tail"] = _clip_answer(redact(tail))  # те же redact и обрезка, что у answer
+    return out
+
+
+def _marks_out(value: object) -> dict:
+    """Пометки после задания-правки: только путь, номер строки и вид — как записал итог
+    hw-run (найденное значение туда и не пишут). Причина «не проверено» — теми же
+    redact и обрезкой, что остальной текст итога."""
+    out = {"status": None, "items": [], "why": None}
+    if not isinstance(value, dict):
+        return out
+    status = value.get("status")
+    if isinstance(status, str) and status in MARKS_STATUSES:
+        out["status"] = status
+    items = value.get("items")
+    if isinstance(items, list):
+        kept = []
+        for item in items[:MARKS_ITEMS_LIMIT]:
+            if not isinstance(item, dict):
+                continue
+            path, line, kind = item.get("path"), item.get("line"), item.get("kind")
+            if (isinstance(path, str) and isinstance(kind, str) and MARKS_KIND_RE.fullmatch(kind)
+                    and (line is None or (isinstance(line, int) and not isinstance(line, bool)))):
+                kept.append({"path": redact(path)[:MARKS_PATH_CHARS], "line": line, "kind": kind})
+        out["items"] = kept
+        out["truncated"] = value.get("truncated") is True or len(items) > MARKS_ITEMS_LIMIT
+    why = value.get("why")
+    if isinstance(why, str):
+        out["why"] = _bounded(why)
     return out
 
 

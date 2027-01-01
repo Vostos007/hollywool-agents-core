@@ -1101,6 +1101,57 @@ def test_result_check_checkers_files_filtered(fake_hw: Path) -> None:
     assert files[3:] == ["c.py", "d.py"]
 
 
+# --- marks: пометки после задания-правки (#1373) ------------------------------------
+
+
+def test_result_shows_marks_filtered(fake_hw: Path) -> None:
+    """Пометки после задания (тесты и секреты): только путь, строка и вид; чужие поля
+    и мусор отбрасываются; причина «не проверено» видна тем же redact/обрезкой."""
+    view = load_view_module()
+    long_secret_path = "Bearer " + "a" * 40
+    make_job(fake_hw, "job-20260101T000021-f6f6f6",
+             {"state": "done", "runner_pid": 1, "rc": 0},
+             result={"job_id": "job-20260101T000021-f6f6f6", "status": "ok", "rc": 0,
+                     "answer": "done",
+                     "marks": {"status": "hits", "truncated": True,
+                               "items": [{"path": "tests/test_work.py", "line": None,
+                                          "kind": "test_file_deleted"},
+                                         {"path": "app.py", "line": 3, "kind": "secret_prefix"},
+                                         {"path": long_secret_path, "line": 1, "kind": "test_removed"},
+                                         {"path": "x.py", "line": 1, "kind": "not a kind"},
+                                         {"path": 7, "line": "many", "kind": "test_skip"},
+                                         "junk"]}})
+    out = json.loads(run_view("result", "job-20260101T000021-f6f6f6").stdout)
+    marks = out["marks"]
+    assert marks["status"] == "hits" and marks["truncated"] is True
+    assert marks["items"] == [
+        {"path": "tests/test_work.py", "line": None, "kind": "test_file_deleted"},
+        {"path": "app.py", "line": 3, "kind": "secret_prefix"},
+        {"path": "Bearer " + view.REDACTED, "line": 1, "kind": "test_removed"},  # путь-секрет вычищен
+    ]
+    # статус того же задания пометок не показывает (как и check)
+    assert "marks" not in json.loads(run_view("status", "job-20260101T000021-f6f6f6").stdout)
+    # задание без пометок — ключа нет вовсе
+    plain = make_job(fake_hw, "job-20260101T000022-f7f7f7",
+                     {"state": "done", "runner_pid": 1, "rc": 0},
+                     result={"job_id": "job-20260101T000022-f7f7f7", "status": "ok", "rc": 0,
+                             "answer": "done"})
+    assert "marks" not in json.loads(run_view("result", plain.name).stdout)
+
+
+def test_result_marks_not_checked_keeps_reason(fake_hw: Path) -> None:
+    make_job(fake_hw, "job-20260101T000023-f8f8f8",
+             {"state": "done", "runner_pid": 1, "rc": 0},
+             result={"job_id": "job-20260101T000023-f8f8f8", "status": "ok", "rc": 0,
+                     "answer": "done",
+                     "marks": {"status": "not_checked", "why": "git после задания",
+                               "items": "junk"}})
+    marks = json.loads(run_view("result", "job-20260101T000023-f8f8f8").stdout)["marks"]
+    assert marks["status"] == "not_checked"
+    assert marks["why"] == "git после задания"
+    assert marks["items"] == []
+
+
 # --- redact --------------------------------------------------------------------
 
 
