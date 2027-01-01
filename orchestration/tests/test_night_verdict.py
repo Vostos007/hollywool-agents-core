@@ -1886,7 +1886,8 @@ def batch_env(monkeypatch, _batch_env_off):
 
 
 BATCH_TIMERS = ("hw-nightly-dispatch.timer", "hw-nightly-dispatch-ru.timer",
-                "hw-nightly-dispatch-shopware.timer", "hw-run-night.timer",
+                "hw-nightly-dispatch-shopware.timer", "hw-nightly-refresh.timer",
+                "hw-run-night.timer",
                 "ci-night-shift.timer", "hw-night-verdict.timer",
                 "hw-run-duties-check.timer", "hollywool-night-recovery.timer")
 BATCH_TIMERS_NAME = "ночные таймеры"

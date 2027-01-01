@@ -1,0 +1,11 @@
+[Unit]
+Description=Проверка каждые 20 минут ночью: main изменился после прогона этой ночи
+
+[Timer]
+# Новый запрос возможен до 05:30 Paris; последний заход фиксирует перенос.
+OnCalendar=*-*-* 01..05:10/20:00 Europe/Paris
+Persistent=false
+Unit=hw-nightly-refresh.service
+
+[Install]
+WantedBy=timers.target

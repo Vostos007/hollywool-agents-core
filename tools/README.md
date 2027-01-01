@@ -163,6 +163,7 @@ Markdown по-русски, простыми фразами. Читает тол
 | 23:30 | `ci-night-shift` | ночная смена shopware; итог — `$XDG_STATE_HOME/hw-morning/night.json` |
 | 00:00 | `hw-run-night` | ночной цикл улучшения hw-run; отчёт — `$XDG_STATE_HOME/hw-run/night/<дата>/REPORT.md` |
 | 01:00 Paris | `hw-nightly-dispatch` | Run both nightly shards and report independently of public CI |
+| 01:10–05:50, каждые 20 мин | `hw-nightly-refresh` | main ушёл вперёд после завершённого прогона ночи — ещё один полный прогон (до 3 за ночь, не позже 05:30); hollywool-agents, shopware, hollywool-ru |
 | 07:05 | `hw-run-duties-check` | доставка тревог сторожа регулярных дел, накопленных за ночь |
 | 07:10 | `hw-night-verdict` | утренняя строка итога последней закрывшейся ночи (GitHub, ci-night-shift, hw-run-night) в сток реестра дел |
 | 10:00 | `hw-night-verdict` | повтор той же строки: прогон, идущий в 07:10, к этому времени обычно завершён |

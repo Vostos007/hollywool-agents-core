@@ -23,6 +23,8 @@ install_unit hw-nightly-dispatch-shopware.service
 install_unit hw-nightly-dispatch-shopware.timer
 install_unit hw-nightly-dispatch-ru.service
 install_unit hw-nightly-dispatch-ru.timer
+install_unit hw-nightly-refresh.service
+install_unit hw-nightly-refresh.timer
 install_unit hw-night-verdict.service
 install_unit hw-night-verdict.timer
 systemctl --user daemon-reload
@@ -30,4 +32,5 @@ systemctl --user daemon-reload
 systemctl --user enable --now hw-nightly-dispatch.timer
 systemctl --user enable --now hw-nightly-dispatch-shopware.timer
 systemctl --user enable --now hw-nightly-dispatch-ru.timer
+systemctl --user enable --now hw-nightly-refresh.timer
 systemctl --user enable --now hw-night-verdict.timer

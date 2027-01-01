@@ -206,6 +206,7 @@ BATCH_TIMERS = (
     "hw-nightly-dispatch.timer",
     "hw-nightly-dispatch-ru.timer",
     "hw-nightly-dispatch-shopware.timer",
+    "hw-nightly-refresh.timer",
     "hw-run-night.timer",
     "ci-night-shift.timer",
     "hw-night-verdict.timer",

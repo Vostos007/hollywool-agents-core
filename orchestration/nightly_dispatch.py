@@ -44,6 +44,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -201,6 +202,31 @@ def _mkdir_durable(path: Path) -> None:
             os.close(dir_fd)
 
 
+def _prepare_state_dir(directory: Path) -> Path | None:
+    """Создать каталог состояния ночи с правами 0700. Возвращает небезопасный каталог
+    (симлинк, чужой владелец или запись группе/всем), если он есть: тогда ничего не создано."""
+    # Сначала проверка уже существующей части пути, и только потом mkdir и chmod:
+    # через симлинк в общий каталог ничего не создаётся и не меняется (ревью #805).
+    existing = directory
+    while not os.path.lexists(existing) and existing != existing.parent:
+        existing = existing.parent
+    unsafe = _unsafe_state_parent(existing)
+    if unsafe is None and existing != directory:
+        # existing станет родителем новых каталогов — его собственная запись тоже важна
+        mode = os.lstat(existing).st_mode
+        if mode & 0o022:
+            unsafe = existing
+    if unsafe is None:
+        _mkdir_durable(directory)
+        unsafe = _unsafe_state_parent(directory)
+    if unsafe is None and os.lstat(directory).st_mode & 0o022:
+        # в каталог квитанций уже мог писать посторонний (подложить замок или квитанцию)
+        unsafe = directory
+    if unsafe is None:
+        os.chmod(directory, 0o700)
+    return unsafe
+
+
 class ReceiptUnreadable(Exception):
     """Квитанция есть, но не читается: решать «отправлять ли» по ней нельзя."""
 
@@ -252,12 +278,12 @@ def _write_json_private(path: Path, value) -> None:
 
 
 @contextlib.contextmanager
-def _lock(path: Path):
-    """flock на файле блокировки; второй запуск ждёт освобождения."""
+def _lock(path: Path, *, wait: bool = True):
+    """flock на файле блокировки; второй запуск ждёт освобождения (wait=False — BlockingIOError)."""
     # O_NOFOLLOW: подложенный симлинк вместо файла замка — ошибка, а не чужой inode (ревью #805)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
         fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
@@ -547,28 +573,11 @@ def dispatch(now: datetime, repo: str = DEFAULT_REPO, *,
         return 1
     directory = _agents_dir(repo_id)
     repo_api = f"repositories/{repo_id}"   # POST и поиск — по id, как замок и квитанция
-    # Сначала проверка уже существующей части пути, и только потом mkdir и chmod:
-    # через симлинк в общий каталог ничего не создаётся и не меняется (ревью #805).
-    existing = directory
-    while not os.path.lexists(existing) and existing != existing.parent:
-        existing = existing.parent
-    unsafe = _unsafe_state_parent(existing)
-    if unsafe is None and existing != directory:
-        # existing станет родителем новых каталогов — его собственная запись тоже важна
-        mode = os.lstat(existing).st_mode
-        if mode & 0o022:
-            unsafe = existing
-    if unsafe is None:
-        _mkdir_durable(directory)
-        unsafe = _unsafe_state_parent(directory)
-    if unsafe is None and os.lstat(directory).st_mode & 0o022:
-        # в каталог квитанций уже мог писать посторонний (подложить замок или квитанцию)
-        unsafe = directory
+    unsafe = _prepare_state_dir(directory)
     if unsafe:
         print(f"dispatch: каталог состояния {unsafe} небезопасен (симлинк, чужой владелец "
               "или запись группе/всем) — отказ без запуска", file=sys.stderr)
         return 1
-    os.chmod(directory, 0o700)
     with _lock(directory / f"{night}.lock"):
         receipt_path = directory / f"{night}.json"
         try:
@@ -674,6 +683,133 @@ def dispatch(now: datetime, repo: str = DEFAULT_REPO, *,
         return 0
 
 
+MAX_REFRESHES = 3                       # свежих полных прогонов за ночь сверх первого
+REFRESH_LOST_AFTER = timedelta(minutes=30)   # столько ждём, пока отправленный запрос станет виден
+
+
+def _runs_tonight(repo_api: str, night: str) -> list | None:
+    """Прогоны main этой ночи от старых к новым; None — GitHub не ответил."""
+    rc, out, _err = _run(_run_list_argv(repo_api), timeout=GH_TIMEOUT_S)
+    runs = _parse_runs(out) if rc == 0 else None
+    if runs is None:
+        return None
+    start, end = _night_window(night)
+    return sorted((run for run in runs if _usable(run) and start <= _created_at(run) < end), key=_created_at)
+
+
+def _new_runs(runs: list, seen: list, sent_at: datetime) -> list:
+    """Прогоны, которые мог создать запрос sent_at: раньше не видели и созданы не до него."""
+    not_before = sent_at - timedelta(seconds=CLOCK_SKEW_S)
+    return [run for run in runs if run["databaseId"] not in seen and _created_at(run) >= not_before]
+
+
+def _refresh_state(path: Path) -> tuple[int, datetime | None, list]:
+    """Счётчик ночи, время неподтверждённого запроса и прогоны, видимые до него."""
+    state = _read_receipt(path) or {}
+    count, seen, sent_at = state.get("count", 0), state.get("seen", []), state.get("sent_at")
+    if type(count) is not int or count < 0 or not isinstance(seen, list):
+        raise ReceiptUnreadable("испорчен счётчик перепроверок")
+    return count, datetime.fromisoformat(sent_at) if sent_at else None, seen
+
+
+def refresh(now: datetime, repo: str = DEFAULT_REPO, *,
+            poll_budget_s: float = POLL_BUDGET_S,
+            poll_interval_s: float = POLL_INTERVAL_S, clock=None) -> int:
+    """Перепроверить main, если он ушёл вперёд после завершённого прогона этой ночи.
+
+    Первый прогон делает dispatch. Проверенным считается любой коммит, на котором этой ночью
+    был прогон (зелёный или красный), и коммит, чью прошлую зелёную проверку dispatch признал
+    действительной. Пока отправленный запрос не виден в GitHub, новый не уходит: какой коммит
+    он взял, решает GitHub. Не показался за REFRESH_LOST_AFTER — потерян. Отметка и счётчик
+    пишутся до отправки в отдельный файл; квитанция ночи меняется, только когда прогон найден."""
+    if not _in_window(now):
+        print(f"refresh {repo}: вне окна ночи — ничего не делаю")
+        return 0
+    night = night_key(now)
+    _check_repo_name(repo)
+    repo_id = _repo_id(repo)
+    if repo_id is None:
+        print(f"refresh: id репозитория {repo} не получен", file=sys.stderr)
+        return 1
+    directory, repo_api = _agents_dir(repo_id), f"repositories/{repo_id}"
+    unsafe = _prepare_state_dir(directory)
+    if unsafe:
+        print(f"refresh: каталог состояния {unsafe} небезопасен", file=sys.stderr)
+        return 1
+    with _lock(directory / f"{night}.lock", wait=False):
+        path, state_path = directory / f"{night}.json", directory / f"{night}.refresh.json"
+        try:
+            receipt = _read_receipt(path) or {}
+            count, sent_at, seen = _refresh_state(state_path)
+        except (ReceiptUnreadable, ValueError, TypeError) as exc:
+            print(f"refresh {repo}: состояние не читается ({exc})", file=sys.stderr)
+            return 1
+        runs = _runs_tonight(repo_api, night)
+        expected = _main_sha(repo) if runs is not None else None
+        if expected is None:
+            print(f"refresh {repo}: GitHub не ответил", file=sys.stderr)
+            return 1
+        reused = receipt.get("head_sha") if receipt.get("state") == "reused" else None
+        if not runs and reused is None:
+            print(f"refresh {repo}: прогона этой ночи нет — ничего не делаю")
+            return 0
+
+        def adopt(run):   # номера прогонов GitHub растут: неполный список не вернёт старую квитанцию
+            if run["databaseId"] > (receipt.get("run_id") or 0):
+                _write_json_private(path, _receipt_from_run(
+                    night, repo, run, run.get("headSha"), now, note="более поздний прогон этой ночи"))
+
+        if runs:
+            adopt(runs[-1])
+        busy = [run["databaseId"] for run in runs if run.get("status") != "completed"]
+        if busy:
+            print(f"refresh {repo}: прогон {busy[-1]} ещё идёт")
+            return 0
+        checked = {run.get("headSha"): run.get("conclusion") for run in runs}
+        if reused is not None:
+            checked.setdefault(reused, "success")
+        if expected in checked:
+            print(f"refresh {repo}: main {expected[:8]} уже проверен, итог {checked[expected]}")
+            return 0
+        fresh = (clock or (lambda: now))()
+        if sent_at is not None and fresh - sent_at < REFRESH_LOST_AFTER \
+                and not _new_runs(runs, seen, sent_at):
+            print(f"refresh {repo}: запрос от {sent_at:%H:%M} ещё не виден в GitHub — второй не шлю")
+            return 0
+        if count >= MAX_REFRESHES or not _may_send(fresh) or night_key(fresh) != night:
+            print(f"refresh {repo}: main {expected[:8]} не проверен, "
+                  "проверка переносится на следующую ночь")
+            return 0
+        seen = [run["databaseId"] for run in runs]
+        _write_json_private(state_path, {
+            "night": night, "repo": repo, "state": "refresh",
+            "count": count + 1, "sent_at": _to_paris(fresh).isoformat(), "seen": seen})
+        after = (clock or (lambda: now))()
+        if not _may_send(after) or night_key(after) != night:
+            print(f"refresh {repo}: окно закрылось до отправки, перенос на следующую ночь")
+            return 0
+        rc, _out, err = _run(["gh", "api", "--method", "POST",
+                              f"{repo_api}/actions/workflows/{WORKFLOW}/dispatches",
+                              "--raw-field", "ref=main"], timeout=GH_TIMEOUT_S)
+        if rc != 0:
+            print(f"refresh {repo}: запрос не подтверждён ({' '.join((err or '').split()[:20])})",
+                  file=sys.stderr)
+            return 1
+        deadline = time.monotonic() + poll_budget_s
+        while True:
+            new = _new_runs(_runs_tonight(repo_api, night) or [], seen, fresh)
+            if new:
+                adopt(new[-1])
+                print(f"refresh {repo}: main {str(new[-1].get('headSha'))[:8]} проверяется, "
+                      f"run {new[-1]['databaseId']}")
+                return 0
+            if time.monotonic() + poll_interval_s >= deadline:
+                print(f"refresh {repo}: новый запуск не виден, проверю в следующий заход",
+                      file=sys.stderr)
+                return 1
+            time.sleep(poll_interval_s)
+
+
 # --- CLI --------------------------------------------------------------------------------------------
 
 
@@ -686,10 +822,29 @@ def main(argv: list[str] | None = None) -> int:
         "dispatch", help="запустить nightly.yml на main в окне ночи (таймер 01:00 Paris)")
     dispatch_cmd.add_argument("--repo", default=DEFAULT_REPO,
                               help="OWNER/NAME (по умолчанию %(default)s)")
+    refresh_cmd = sub.add_parser(
+        "refresh", help="ещё один прогон, если main изменился после прогона этой ночи")
+    refresh_cmd.add_argument("--repo", action="append",
+                             help=f"OWNER/NAME, можно несколько (по умолчанию {DEFAULT_REPO})")
     args = parser.parse_args(argv)
     def clock():
         return datetime.now(TZ)
 
+    if args.command == "refresh":
+        def one(repo):
+            try:
+                return refresh(clock(), repo, clock=clock)
+            except BlockingIOError:
+                print(f"refresh {repo}: ночь занята другим запуском, проверю в следующий заход")
+                return 0
+            except Exception as exc:
+                print(f"{repo}: {type(exc).__name__}", file=sys.stderr)
+                return 1
+
+        # параллельно: медленный или сломанный проект не съедает окно остальных
+        repos = args.repo or [DEFAULT_REPO]
+        with ThreadPoolExecutor(max_workers=len(repos)) as pool:
+            return max(pool.map(one, repos))
     try:
         result = dispatch(clock(), args.repo, clock=clock)
     except Exception as exc:

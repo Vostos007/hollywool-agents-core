@@ -862,3 +862,216 @@ def test_no_hint_on_partial_listing_or_api_failure(monkeypatch):
                      (0, json.dumps({"total_count": 4, "runners": _heavy_pool() + _heavy_pool()[:1]}), "")]:
         monkeypatch.setattr(nd, "_run", lambda *a, **k: response)
         assert not nd._idle_pool_hint(nd.DEFAULT_REPO, "repositories/123", SHA_A)
+
+
+# --- refresh: main ушёл вперёд после прогона -------------------------------------------
+
+SHA_B = "b" * 40
+GREEN = {**RUN_IN_WINDOW, "status": "completed", "conclusion": "success"}
+NEWER = {**RUN_IN_WINDOW, "databaseId": 77777, "headSha": SHA_B, "createdAt": "2026-12-11T01:31:00Z"}
+NIGHT_0230 = datetime(2026, 12, 11, 2, 30, tzinfo=PARIS)
+
+
+def receipt_file():
+    return agents_dir() / f"{NIGHT}.json"
+
+
+def seed(monkeypatch, run=GREEN, main_sha=SHA_B, **kw):
+    r = make_runner(monkeypatch, runs=[run], main_sha=main_sha, **kw)
+    agents_dir().mkdir(parents=True, mode=0o700)
+    nd._write_json_private(receipt_file(), nd._receipt_from_run(NIGHT, REPO_NAME, run, SHA_A, NIGHT_0100))
+    return r
+
+
+def go(now=NIGHT_0230, **kw):
+    return nd.refresh(now, REPO_NAME, poll_budget_s=0, poll_interval_s=0, **kw)
+
+
+def done(run_id, letter, hhmm="01:30"):
+    return {**GREEN, "databaseId": run_id, "headSha": letter * 40, "createdAt": f"2026-12-11T{hhmm}:00Z"}
+
+
+def state_count():
+    return json.loads((agents_dir() / f"{NIGHT}.refresh.json").read_text())["count"]
+
+
+@pytest.mark.parametrize("conclusion", ["success", "failure"])
+def test_refresh_dispatches_once_for_a_moved_main(monkeypatch, conclusion):
+    r = seed(monkeypatch, {**GREEN, "conclusion": conclusion}, on_workflow_run=lambda runs: runs.append(NEWER))
+    assert go() == 0
+    saved = json.loads(receipt_file().read_text())
+    assert (saved["run_id"], saved["head_sha"], state_count()) == (77777, SHA_B, 1)
+    assert go() == 0   # новый прогон ещё идёт
+    assert r.counters["workflow_run"] == 1
+
+
+@pytest.mark.parametrize("change", [
+    {"main_sha": SHA_A},
+    {"main_sha": SHA_A, "run": {**GREEN, "conclusion": "failure"}},
+    {"run": RUN_IN_WINDOW},
+])
+def test_refresh_leaves_checked_red_and_running_nights_alone(monkeypatch, change):
+    r = seed(monkeypatch, **change)
+    before = receipt_file().read_bytes()
+    assert go() == 0
+    assert r.counters["workflow_run"] == 0 and receipt_file().read_bytes() == before
+
+
+@pytest.mark.parametrize("now", [datetime(2026, 12, 11, 5, 30, tzinfo=PARIS),
+                                 datetime(2026, 12, 11, 12, 0, tzinfo=PARIS)])
+def test_refresh_never_sends_late_or_by_day(monkeypatch, now):
+    r = seed(monkeypatch)
+    assert go(now) == 0 and r.counters["workflow_run"] == 0
+
+
+def test_refresh_reports_the_carry_over(monkeypatch, capsys):
+    seed(monkeypatch)
+    assert go(datetime(2026, 12, 11, 5, 30, tzinfo=PARIS)) == 0
+    assert "следующую ночь" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("rc", [0, 1])
+def test_refresh_sends_nothing_while_a_request_is_unseen(monkeypatch, rc):
+    """main ходит B → C → B, запуск не виден: уходит один запрос, прежняя квитанция цела."""
+    seed(monkeypatch)
+    before, sent = receipt_file().read_bytes(), 0
+    for letter in "bcb":
+        r = make_runner(monkeypatch, runs=[GREEN], main_sha=letter * 40, workflow_rc=rc)
+        go()
+        sent += r.counters["workflow_run"]
+    assert sent == 1 and receipt_file().read_bytes() == before
+
+
+def test_refresh_counts_the_commit_github_really_took(monkeypatch):
+    """Прочитали B, GitHub запустил C, ответ потерян: C второй раз не запускается."""
+    seed(monkeypatch, workflow_rc=1)
+    assert go() == 1
+    r = make_runner(monkeypatch, runs=[GREEN, done(77777, "c")], main_sha="c" * 40)
+    assert go() == 0 and r.counters["workflow_run"] == 0
+
+
+def test_refresh_is_bounded_when_every_answer_is_lost(monkeypatch):
+    r = seed(monkeypatch)
+    for step in range(8):
+        go(datetime(2026, 12, 11, 1, 0, tzinfo=PARIS) + step * nd.REFRESH_LOST_AFTER)
+    assert r.counters["workflow_run"] == nd.MAX_REFRESHES
+
+
+def test_refresh_older_run_does_not_confirm_the_request(monkeypatch):
+    seed(monkeypatch)
+    assert go() == 1
+    r = make_runner(monkeypatch, runs=[GREEN, done(12346, "d", "01:05")], main_sha=SHA_B)
+    assert go(datetime(2026, 12, 11, 2, 50, tzinfo=PARIS)) == 0 and r.counters["workflow_run"] == 0
+
+
+def test_refresh_partial_list_does_not_bring_back_an_old_receipt(monkeypatch):
+    seed(monkeypatch, main_sha="c" * 40, workflow_rc=1)
+    nd._write_json_private(receipt_file(), nd._receipt_from_run(NIGHT, REPO_NAME, done(777777, "b"), SHA_B, NIGHT_0100))
+    assert go() == 1 and json.loads(receipt_file().read_text())["run_id"] == 777777
+
+
+def test_refresh_does_not_repeat_an_older_checked_commit(monkeypatch):
+    r = seed(monkeypatch, main_sha=SHA_A)
+    r.runs.append(done(77777, "b"))
+    assert go() == 0 and r.counters["workflow_run"] == 0
+
+
+@pytest.mark.parametrize("receipt", [None, "unconfirmed"])
+def test_refresh_finds_the_first_run_without_a_good_receipt(monkeypatch, receipt):
+    r = seed(monkeypatch, on_workflow_run=lambda runs: runs.append(NEWER))
+    receipt_file().unlink()
+    if receipt:
+        nd._write_json_private(receipt_file(), nd._unconfirmed_receipt(NIGHT, REPO_NAME, SHA_A, NIGHT_0100, "x"))
+    assert go() == 0 and r.counters["workflow_run"] == 1
+    assert json.loads(receipt_file().read_text())["run_id"] == 77777
+
+
+def test_refresh_broken_state_sends_nothing(monkeypatch):
+    r = seed(monkeypatch)
+    nd._write_json_private(agents_dir() / f"{NIGHT}.refresh.json", {
+        "night": NIGHT, "repo": REPO_NAME, "state": "refresh", "count": "x"})
+    assert go() == 1 and r.counters["workflow_run"] == 0
+
+
+def test_refresh_does_not_wait_for_a_busy_night(monkeypatch, capsys):
+    r = seed(monkeypatch)
+    monkeypatch.setattr(nd, "_in_window", lambda now: True)
+    monkeypatch.setattr(nd, "night_key", lambda now: NIGHT)
+    with nd._lock(agents_dir() / f"{NIGHT}.lock"):
+        assert nd.main(["refresh", "--repo", REPO_NAME]) == 0
+    assert "занята" in capsys.readouterr().out and r.counters["workflow_run"] == 0
+
+
+def test_refresh_adopts_a_run_found_later(monkeypatch):
+    r = seed(monkeypatch)
+    assert go() == 1   # отправлено, но запуск не виден
+    r.runs.append(NEWER)
+    assert go() == 0
+    saved = json.loads(receipt_file().read_text())
+    assert (saved["run_id"], state_count(), r.counters["workflow_run"]) == (77777, 1, 1)
+
+
+def test_refresh_without_first_run_does_nothing(monkeypatch):
+    r = make_runner(monkeypatch, runs=[], main_sha=SHA_B)
+    assert go() == 0 and r.counters["workflow_run"] == 0
+
+
+def test_refresh_after_a_reused_night(monkeypatch):
+    r = seed(monkeypatch, on_workflow_run=lambda runs: runs.append(NEWER))
+    saved = json.loads(receipt_file().read_text())
+    nd._write_json_private(receipt_file(), {**saved, "state": "reused"})
+    r.runs.clear()
+    assert go() == 0 and json.loads(receipt_file().read_text())["run_id"] == 77777
+
+
+def test_refresh_one_failing_project_does_not_stop_the_rest(monkeypatch):
+    seen = []
+
+    def fake(now, repo, clock=None):
+        seen.append(repo)
+        if repo == "a/b":
+            raise OSError("x")
+        return 0
+
+    monkeypatch.setattr(nd, "refresh", fake)
+    assert nd.main(["refresh", "--repo", "a/b", "--repo", "c/d"]) == 1 and sorted(seen) == ["a/b", "c/d"]
+
+
+def test_refresh_slow_project_does_not_hold_the_others(monkeypatch):
+    import threading
+    second = threading.Event()
+
+    def fake(now, repo, clock=None):
+        if repo == "a/b":
+            return 0 if second.wait(10) else 1
+        second.set()
+        return 0
+
+    monkeypatch.setattr(nd, "refresh", fake)
+    assert nd.main(["refresh", "--repo", "a/b", "--repo", "c/d"]) == 0
+
+
+def test_refresh_defaults_to_the_agents_repo(monkeypatch):
+    seen = []
+    monkeypatch.setattr(nd, "refresh", lambda now, repo, clock=None: seen.append(repo) or 0)
+    assert nd.main(["refresh"]) == 0 and seen == [nd.DEFAULT_REPO]
+
+
+def test_refresh_unit_covers_the_three_projects(tmp_path):
+    units = REPO / "orchestration" / "systemd-user"
+    command = unit_argv(tmp_path, "hw-nightly-refresh.service")[2]
+    assert command.endswith("refresh --repo Vostos007/hollywool-agents --repo Vostos007/shopware "
+                            "--repo Vostos007/hollywool-ru")
+    installer = (units / "install_night_agents.sh").read_text(encoding="utf-8")
+    assert "enable --now hw-nightly-refresh.timer" in installer
+
+
+def test_refresh_creates_nothing_through_a_symlinked_base(monkeypatch, tmp_path):
+    runner = make_runner(monkeypatch, runs=[GREEN], main_sha=SHA_B)
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (nd._home() / ".local").mkdir()
+    (nd._home() / ".local" / "state").symlink_to(shared)
+    assert go() == 1
+    assert runner.counters["workflow_run"] == 0
+    assert list(shared.iterdir()) == []
