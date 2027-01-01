@@ -653,3 +653,12 @@ def test_effective_deadline_takes_the_max_of_both_windows():
     assert watchdog.effective_deadline(
         watchdog.Beat(beat_at=100.0, busy_until=100.0 + 30)) == stale_end
     assert watchdog.effective_deadline(watchdog.Beat(beat_at=100.0)) == stale_end
+
+
+def test_failed_unit_emits_relay_event(fake_inbox, tmp_path):
+    assert failure_notify.main(["hh-listener.service"]) == 0
+    root = tmp_path / ".local/state/hh"
+    rows = [json.loads(line) for path in root.glob("audit-*.jsonl") for line in path.read_text().splitlines()]
+    [event] = [row for row in rows if row["kind"] == "inbox-issue"]
+    assert event["issue"] == 1
+    assert event["key"].startswith("hh-coordinator-key: failure:hh-listener.service:")

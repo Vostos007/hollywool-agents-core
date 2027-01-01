@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 
 from tools.hh import config
+from tools.hh.audit import Audit
 from tools.hh.inbox import Inbox
 
 SEND_ERROR = "Не удалось отправить уведомление о сбое H_H."
@@ -39,9 +40,9 @@ def inbox_sender(state_dir: Path | None = None):
     def make() -> Inbox:
         root = state_dir or (Path.home() / ".local" / "state" / "hh")
         try:
-            return Inbox(state_dir=root, gh=_gh())
+            return Inbox(state_dir=root, audit=Audit(root), gh=_gh())
         except Exception:  # noqa: BLE001 - no gh: the fallback file still works
-            return Inbox(state_dir=root, gh=None)
+            return Inbox(state_dir=root, audit=Audit(root), gh=None)
 
     return make
 
