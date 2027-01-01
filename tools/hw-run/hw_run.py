@@ -447,6 +447,8 @@ def quota_reset_date(channel: str, today):
         now = datetime.datetime.combine(today, datetime.time(), tzinfo=datetime.timezone.utc)
     at = quota_reset_at(channel, now)
     return None if at is None else at.date()
+# opencode2 без экрана отклоняет запрос ввода у человека (например, Web Search) и завершается с кодом 1.
+INPUT_REFUSED_TEXT = "Cancelled a request for input this run cannot answer"
 AUTH_RE = re.compile(
     r"not logged in|(?<!\d:)(?<!\bline )\b401\b|unauthori[sz]ed|login required", re.I
 )
@@ -4490,6 +4492,18 @@ def _monthly_evidence(stdout: str, stderr: str) -> str:
     return stderr + ("\n" + json.dumps(event) if event else "")
 
 
+def _plain_values(value) -> list[str]:
+    """Значения полей без JSON-экранирования: кадр стека остаётся отдельной строкой."""
+    if isinstance(value, dict):
+        value = list(value.values())
+    if isinstance(value, list):
+        return [text for item in value for text in _plain_values(item)]
+    return [str(value)]
+
+
+CODEX_TRUST_RE = re.compile(r"^Not inside a trusted directory", re.M)
+
+
 def _error_channel(exe: str, events: list[dict], stderr: str) -> str:
     """Сообщения самой программы об ошибке: pi — stopReason=error и итог авто-повтора,
     opencode2 — события error, cursor-agent — терминальное событие, agy — последний ответ;
@@ -4705,12 +4719,25 @@ def classify(exe: str, rc: int, stdout: str, stderr: str, kill_reason: str | Non
     # они иначе тратят сотни мс (линейно, но близко к порогу ReDoS-теста).
     limit_hit = reset or (_limit_probe(limit_auth_evidence) and LIMIT_RE.search(limit_auth_evidence))
     auth_hit = _auth_probe(limit_auth_evidence) and AUTH_RE.search(limit_auth_evidence)
+    input_refused = False
+    if exe == "opencode2":
+        # Вывод инструментов лежит в том же stdout: «401» из прочитанного текста выглядел отказом
+        # входа (#1217). Есть событие ошибки — о входе и лимите судим по каналу ошибок программы.
+        # Событие берётся целиком: код 429 и тип отказа лежат рядом с message.
+        errors = [event for event in events if event.get("type") == "error"]
+        if errors:
+            refusal = _evidence_without_crash_lines("\n".join([stderr, *_plain_values(errors)]))
+            limit_hit = reset or (_limit_probe(refusal) and LIMIT_RE.search(refusal))
+            auth_hit = _auth_probe(refusal) and AUTH_RE.search(refusal)
+            input_refused = INPUT_REFUSED_TEXT in refusal and not auth_hit and not limit_hit
     if kill_reason:
         reason = kill_reason
     elif parsed["complete"] and rc == 0:
         reason = None
-    elif exe == "cursor-agent" and TRUST_RE.search(evidence):
+    elif (exe == "cursor-agent" and TRUST_RE.search(evidence)) or (exe == "codex" and CODEX_TRUST_RE.search(stderr)):
         reason = "workspace_untrusted"
+    elif input_refused:
+        reason = "input_refused"
     elif limit_hit:
         # Правка вычитанием (main): из прежнего класса limit вычитается предел частоты. Всё, что
         # следует из reason == "limit" (автоотметка, блок, замена агента), его не касается.
@@ -7301,7 +7328,7 @@ def _run_task_once(
                 and limit_head_before == _git_read(cwd, "rev-parse", "--revs-only", "HEAD")
                 and limit_status_before == _git_read(cwd, "status", "--porcelain", "--ignored")
             )
-        if verdict.get("reason") == "workspace_untrusted":
+        if verdict.get("reason") == "workspace_untrusted" and exe == "cursor-agent":
             verdict = {**verdict, "hint": cursor_trust_hint(cwd)}
         if verdict.get("reason") == "rate_limited":
             hint = (provider_slots.RATE_LIMIT_1302_JUNIOR_HINT if verdict.get("rate_limit_code") == "1302"

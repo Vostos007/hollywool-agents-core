@@ -444,6 +444,32 @@ def test_given_delivery_labels_when_parsed_then_name_price_error():
     # must not come back as the delivery cost
     row = site_checkout_probe.parse_delivery_row("Почта России — бесплатно при заказе от 5 000 ₽")
     assert row["price"] is None and "бесплатно" in row["name"] and "5 000" in row["name"]
+    for text, name in (
+        ("Самовывоз ул. Глеба Успенского Стоимость:бесплатноНа обработку", "Самовывоз ул. Глеба Успенского"),
+        ("Дозаказ ?Можно бесплатно оформить дозаказ.Стоимость: бесплатноМожно бесплатно", None),
+        ("Самовывоз Стоимость:бесплатноДо 3 рабочих дней", "Самовывоз"),
+        ("Самовывоз Стоимость: бесплатно", "Самовывоз"),
+        ("Самовывоз Стоимость: бесплатно3 дня", "Самовывоз"),
+    ):
+        row = site_checkout_probe.parse_delivery_row(text)
+        assert row["price"] == "бесплатно" and row["error"] is None
+        assert name is None or row["name"] == name
+    for text in ("Курьер Стоимость: бесплатно при заказе от 5 000 ₽", "Курьер Стоимость: бесплатно от 5 000 ₽",
+                 "Курьер Стоимость: бесплатно (при заказе от 5 000 ₽)", "Курьер Стоимость: бесплатно, если от 5 000 ₽",
+                 "Курьер Стоимость: бесплатно — от 5 000 ₽",
+                 "Дозаказ Можно бесплатно оформить дозаказ",
+                 "Курьер Стоимость: после звонка. Минимальная сумма заказа 5 000 ₽"):
+        assert site_checkout_probe.parse_delivery_row(text)["price"] is None
+    for field, price in (("398 ₽", "398 ₽"), ("бесплатно", "бесплатно")):
+        for description in ("", "Минимальная сумма заказа 5 000 ₽", "Бесплатно при заказе от 5 000 ₽. ",
+                            "Минимальная сумма заказа 5 000 ₽. Оплата наличными недоступна."):
+            row = site_checkout_probe.parse_delivery_row(f"СДЭК {description}Стоимость:{field}На обработку")
+            assert row["error"] is None
+            assert row["price"] == price and row["name"].startswith("СДЭК") and "тоимость" not in row["name"]
+    row = site_checkout_probe.parse_delivery_row("СДЭК Минимум 5 000 ₽. Не удалось рассчитать. Стоимость: уточняется")
+    assert row["price"] is None and row["error"].startswith("Не удалось рассчитать")
+    row = site_checkout_probe.parse_delivery_row("Курьер Стоимость: бесплатно недоступно для выбранного адреса")
+    assert row["price"] is None and row["error"] == "недоступно для выбранного адреса"
     assert site_checkout_probe.parse_delivery_row("") == {"name": "", "price": None, "error": None}
 
 

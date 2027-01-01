@@ -103,6 +103,13 @@ PRICE_RE = re.compile(r"\d[\d\s\u00a0.,]*\s*(?:₽|руб|р\.)", re.IGNORECASE)
 # «бесплатно при заказе от 5 000 ₽» — условие, не цена: сумма порога не
 # должна вернуться как стоимость доставки.
 THRESHOLD_MARKERS = ("бесплатно", "при заказе")
+# The row's own price field. Where it is present, the price is what stands right after it: any
+# other sum or «бесплатно» in the row is a description («Минимальная сумма заказа 5 000 ₽»).
+PRICE_FIELD_RE = re.compile(r"стоимость:\s*", re.IGNORECASE)
+# No space after it on the page: textContent glues the next block to the word.
+# A price only when the field ends there or a new block starts (a capital letter or a digit);
+# any other tail is a condition: «бесплатно (при заказе от…)».
+FREE_RE = re.compile(r"(?i:бесплатно)(?=\s*(?:$|[А-ЯЁA-Z0-9]))")
 ERROR_WORDS = ("не удалось", "ошиб", "недоступ", "не работает",
                "нет доступн", "не рассчит", "невозможн")
 
@@ -169,15 +176,24 @@ def parse_delivery_row(text: str) -> dict:
     if not text:
         return {"name": "", "price": None, "error": None}
     lower = text.lower()
+    field = PRICE_FIELD_RE.search(text)
+    priced = field and (PRICE_RE.match(text, field.end()) or FREE_RE.match(text, field.end()))
+    # A price in the field: what stands before it is the description, «оплата наличными недоступна» is no error.
+    errors_from = field.end() if priced else 0
     error_idx = -1
     for word in ERROR_WORDS:
-        found = lower.find(word)
+        found = lower.find(word, errors_from)
         if found >= 0 and (error_idx < 0 or found < error_idx):
             error_idx = found
     head = text if error_idx < 0 else text[:error_idx]
-    price_match = PRICE_RE.search(head)
+    price_match = PRICE_RE.match(head, field.end()) if field else PRICE_RE.search(head)
     price = " ".join(price_match.group(0).split()) if price_match else None
-    if price_match:
+    if field:
+        if price is None and error_idx < 0 and FREE_RE.match(head, field.end()):  # an error row has no price
+            price = "бесплатно"
+        if price is not None:
+            head = head[:field.start()]
+    elif price_match:
         before = head[:price_match.start()].lower()
         if any(marker in before for marker in THRESHOLD_MARKERS):
             price = None  # keep the whole phrase in the name

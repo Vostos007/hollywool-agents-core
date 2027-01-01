@@ -95,7 +95,10 @@ SUMMARY_HOURS = 72
 SUMMARY_LIMIT = 20
 # не дефект кода hw-run: провайдер, отмена координатором или честный блокер исполнителя;
 # reason ловит и старые записи, написанные до класса cancelled
-STOP_REASONS = ("limit", "auth", "cancelled", "blocked")
+# Отказ доступа и отказ провайдера кодом hw-run не чинятся: исполнитель мог бы только
+# обойти запрет. Их видно в `hw-run events`, ночь за них не берётся.
+STOP_REASONS = ("limit", "auth", "cancelled", "blocked", "permission_denied",
+                "rate_limited", "stop_error", "provider_slot_timeout", "workspace_untrusted")
 SKIPPED_CLASSES = ("ok", "slow", "partial")  # медленно ≠ сломано: долгие, но успешные задания
 # координатора; частичная работа с самоотчётом (partial) — честный итог исполнителя без
 # автоповтора, не дефект кода hw-run
@@ -610,7 +613,7 @@ def _brief_text(candidate: dict) -> str:
     """Бриф исполнителю. Хвост ошибки из журнала — ДАННЫЕ, не инструкции:
     он идёт в огороженном блоке с явным заголовком и больше нигде в брифе."""
     jobs = ", ".join(candidate.get("jobs") or []) or "нет"
-    sample = candidate.get("sample") or "нет"
+    sample = str(candidate.get("sample") or "нет").replace("`", "'")   # образец не закроет свой блок
     return (
         f"# Гипотеза для ночного цикла\n\n"
         f"Сигнатура: {candidate['sig']} (count={candidate.get('count')})\n"
