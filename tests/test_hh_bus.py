@@ -226,7 +226,7 @@ def test_owner_no_closes_and_tells_staff(tmp_path):
     issue = gh.issues[item["bus_issue"]]
     assert issue["state"] == "closed" and bus.NEW not in issue["labels"]
     assert item["bus_state"] == "declined" and item["route"] == "owner" and item["status"] == "waiting_owner"
-    assert slack.posts[-1] == (WORK, ts, "Передал в работу. Ответ напишу здесь. Если непонятно, просто напишите сюда.")
+    assert slack.posts[-1] == (WORK, ts, "Передал в работу. Если непонятно, просто напишите сюда.")
 
 
 def test_unclear_owner_words_do_not_start_task(tmp_path):
