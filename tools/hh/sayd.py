@@ -40,6 +40,7 @@ from __future__ import annotations
 import atexit
 import contextlib
 import errno
+import hashlib
 import json
 import logging
 import os
@@ -1491,7 +1492,7 @@ def _deliver_wrapup_inbox(text: str) -> bool:
 
 # 18.12.2026 incident: a plain staff post promising a handover («Передаю
 # разработчикам…») went out while nothing was handed over. A real handover
-# goes through the explicit --handoff flag (site intake) or hh-ticket, so a
+# goes through the explicit --handoff flag or hh-ticket, so a
 # plain post carrying both a handover verb and a handover target is refused
 # (say-refused: handover-without-handoff) and hh-say exits non-zero with the
 # reason — the model sees the refusal and retries with the flag. Deliberately
@@ -1514,6 +1515,54 @@ def _promises_handover(text: str) -> bool:
     if _HANDOVER_PHRASE_RE.search(lowered):
         return True
     return bool(_HANDOVER_VERB_RE.search(lowered) and _HANDOVER_TARGET_RE.search(lowered))
+
+
+def _staff_handoff(store, poster, inbox, routes, turn_id, dest, trigger_ts, case, style, audit):
+    """--handoff outside #им-развитие: one durable coordinator record, then one fixed ack in the thread.
+
+    The claim is per case (the turn and the case text) and is taken before the ack, so a repeat posts
+    nothing more, while another case in the same turn or thread gets its own record and ack."""
+    channel, thread_ts = dest
+    case_id = f"{turn_id}:{hashlib.sha256(case.strip().encode()).hexdigest()[:12]}"
+    key = (channel, thread_ts, case_id)
+
+    def refused(reason, kind="staff-handoff-failed"):
+        if audit is not None:
+            audit.record(kind, reason=reason, channel=channel, thread_ts=thread_ts)
+        return {"ok": False, "reason": reason}
+
+    if not store.claim_site_owner_handoff(key):
+        if store.site_owner_handoff_delivered(key):
+            return {"ok": True}
+        return refused("handoff-in-flight", "site-handoff-refused")
+    permalink = message_link(channel, trigger_ts or thread_ts)
+    body = [clip(mask_case_text(case), SUMMARY_LIMIT)] + ([f"<{permalink}|сообщение>"] if permalink else [])
+    recorded = False
+    try:
+        recorded = inbox is not None and bool(
+            inbox.submit(f"handoff:{channel}:{thread_ts}:{case_id}", "H_H: передача из Slack", body))
+    except Exception as exc:  # noqa: BLE001 - no record means no ack
+        log_exc(logger, "staff handoff inbox", exc)
+    if not recorded:
+        store.recover_site_owner_handoff(key, delivered=False)
+        return refused("handoff-unavailable")
+    try:
+        _staff_post(poster, routes, channel, _mask_post_text(SITE_QUEUED_ACK), thread_ts=thread_ts, style=style)
+    except SlackPostRejected as exc:  # surely not posted: a retry may ack, the inbox key keeps one record
+        log_exc(logger, "staff handoff ack", exc)
+        store.recover_site_owner_handoff(key, delivered=False)
+        return refused("ack-rejected")
+    except Exception as exc:  # noqa: BLE001 - maybe posted: keep the claim, never ack twice
+        log_exc(logger, "staff handoff ack", exc)
+        return refused("ack-unknown")
+    try:
+        store.record_site_owner_handoff(key)
+        store.count_turn_post(turn_id)
+    except Exception as exc:  # noqa: BLE001 - the ack is already delivered
+        log_exc(logger, "staff handoff record", exc)
+    if audit is not None:
+        audit.record("staff-handoff-recorded", channel=channel, thread_ts=thread_ts)
+    return {"ok": True}
 
 
 def _post_locked(store, poster, owner_id, style_fn, request, turn_id, text, audit, routes, inbox=None, gh=None):
@@ -1614,16 +1663,20 @@ def _post_locked(store, poster, owner_id, style_fn, request, turn_id, text, audi
                                       style, include_status=include_status, watch_item=watch_item, audit=audit,
                                       routes=routes, gh=gh)
         if handoff:
-            # An explicit handoff outside the site-intake conditions: refuse
-            # with a reason instead of a plain post that would silently drop
-            # the request (or lie about it). A site channel without a thread
-            # reports no-thread, not a wrong channel.
-            if channel != SITE_INTAKE_CHANNEL:
-                reason = "not-site-channel"
+            # Any other staff thread hands over to the coordinator inbox. The
+            # rest is refused with a reason instead of a plain post that would
+            # silently drop the request (or lie about it).
+            if channel.startswith(("D", "G")):  # direct and group messages
+                reason = "dm-channel"
             elif not thread_ts:
                 reason = "no-thread"
-            else:
+            elif channel == SITE_INTAKE_CHANNEL:
                 reason = "not-intake-channel"
+            elif thread_ts != own_thread_ts:
+                reason = "other-thread"
+            else:
+                return _staff_handoff(store, poster, inbox, routes, turn_id, (channel, thread_ts),
+                                      info["trigger_ts"], text, style, audit)
             if audit is not None:
                 audit.record("site-handoff-refused", reason=reason)
             return {"ok": False, "reason": reason}

@@ -39,7 +39,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--summary", action="store_true")
     parser.add_argument("--mention-author", action="store_true")
     parser.add_argument("--handoff", action="store_true",
-                        help="завести задачу по случаю (сайт, канал разработки, свой тред); "
+                        help="передать случай в работу (свой тред в любом рабочем канале); "
                              "слушатель сам напишет в тред, что получилось")
     parser.add_argument("--file")
     parser.add_argument("text", nargs="*")
