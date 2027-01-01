@@ -252,3 +252,14 @@ def test_review_machinery_is_strict(path):
     проверку со всех правок, и разбор долга (Haiku) не должен их трогать."""
     level, reasons = review_brief.classify([path], review_brief.load_rules())
     assert level == "строгий", reasons
+
+
+def test_main_reviewer_gets_the_same_threshold():
+    """hw-review пишет порог сам: правило «случится в нашей работе» и строгие темы не теряются ни там, ни тут."""
+    brief = review_brief.load_threshold()
+    for prompt in (hw_review.VERDICT_DEMAND, hw_review.CLAUDE_DEMAND):
+        text = " ".join(prompt.format(head="0" * 40).split())
+        assert "случится в нашей обычной работе" in text and "кто и при каком обычном действии" in text
+        for topic in ("безопасность", "недоверенного источника", "деньги", "заказы", "остатки", "доступы", "секреты", "данные клиентов",
+                      "прод", "обращения человека", "само ревью и слияние"):
+            assert topic in text and topic in " ".join(brief.split())
