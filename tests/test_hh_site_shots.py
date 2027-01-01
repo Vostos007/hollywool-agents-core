@@ -220,6 +220,26 @@ BAD_PROCS = [
     _mutated(lambda p, f: p["pages"][0]["views"]["desktop"].update(status=True)),
     _mutated(lambda p, f: p["pages"][0]["views"]["desktop"].update(status=99)),
     _mutated(lambda p, f: p["pages"][0]["views"]["desktop"].update(status=700)),
+    _mutated(lambda p, f: p["pages"][0]["views"]["desktop"].update(shifts={})),
+    _mutated(lambda p, f: p["pages"][0]["views"]["desktop"].update(shifts=[{"value": 0.1}] * 6)),
+    _mutated(lambda p, f: p["pages"][0]["views"]["desktop"].update(
+        shifts=[{"value": 0.1, "time": 10, "element": "div", "extra": 1}])),
+    _mutated(lambda p, f: p["pages"][0]["views"]["desktop"].update(
+        shifts=[{"time": 10, "element": "div"}])),
+    _mutated(lambda p, f: p["pages"][0]["views"]["desktop"].update(
+        shifts=[{"value": "0.1", "time": 10, "element": "div"}])),
+    _mutated(lambda p, f: p["pages"][0]["views"]["desktop"].update(
+        shifts=[{"value": True, "time": 10, "element": "div"}])),
+    _mutated(lambda p, f: p["pages"][0]["views"]["desktop"].update(
+        shifts=[{"value": -1, "time": 10, "element": "div"}])),
+    _mutated(lambda p, f: p["pages"][0]["views"]["desktop"].update(
+        shifts=[{"value": 0.1, "time": -5, "element": "div"}])),
+    _mutated(lambda p, f: p["pages"][0]["views"]["desktop"].update(
+        shifts=[{"value": 0.1, "time": "10", "element": "div"}])),
+    _mutated(lambda p, f: p["pages"][0]["views"]["desktop"].update(
+        shifts=[{"value": 0.1, "time": 10, "element": "x" * 121}])),
+    _mutated(lambda p, f: p["pages"][0]["views"]["desktop"].update(
+        shifts=[{"value": 0.1, "time": 10, "element": 5}])),
     _symlink_proc,
 ]
 
@@ -390,3 +410,125 @@ def test_a_section_number_is_the_only_allowed_query(module):
     assert module._path_ok("/lookbooks/?section_id=102")
     for path in ("/lookbooks/?section_id=0", "/lookbooks/?section_id=1\n", "/a//?section_id=1", "/?x=1", "/a/?section_id=1#b"):
         assert not module._path_ok(path)
+
+
+# --- 7. cls as the largest session window, the largest shifts described -------
+
+def shift_row(value, when, tag="div", node_id="", classes=()):
+    """One raw shift record as the page's observer leaves it in window.__hw_shifts."""
+    return {"v": value, "t": when, "tag": tag, "id": node_id, "cls": list(classes)}
+
+
+@pytest.mark.parametrize("shifts, want", [
+    ([], 0.0),
+    ([shift_row(0.25, 100)], 0.25),
+    ([shift_row(0.10, 0), shift_row(0.20, 900)], 0.30),   # a pause under 1 s keeps the window open
+    ([shift_row(0.10, 0), shift_row(0.20, 1000)], 0.20),  # a pause of a second closes it
+    ([shift_row(0.10, 0), shift_row(0.20, 900), shift_row(0.30, 1800)], 0.60),
+    ([shift_row(0.10, 0), shift_row(0.20, 900), shift_row(0.35, 2600)], 0.35),  # 1.7 s: the new window wins
+    # the window is capped at 5 s: the shift at 5.94 s cannot join the one opened at 0
+    ([shift_row(0.10, 0), shift_row(0.10, 990), shift_row(0.10, 1980), shift_row(0.10, 2970),
+      shift_row(0.10, 3960), shift_row(0.10, 4950), shift_row(0.40, 5940)], 0.60),
+    # the largest window wins, not the first one and not the sum of them all
+    ([shift_row(0.05, 0), shift_row(0.05, 500), shift_row(0.40, 4000), shift_row(0.40, 4500),
+      shift_row(0.01, 70000)], 0.80),
+])
+def test_given_shifts_when_session_value_computed_then_largest_window(shifts, want):
+    assert site_shots_probe._cls_session_value(shifts) == pytest.approx(want)
+
+
+def test_given_shifts_when_described_then_tag_id_and_two_classes_without_page_text():
+    describe = site_shots_probe._shift_element
+    assert describe(shift_row(0.1, 0, "div", "header", ("fixed", "menu", "third"))) == "div#header.fixed.menu"
+    assert describe(shift_row(0.1, 0, "img")) == "img"
+    # the page writes these names: only plain ones pass, a sentence loses its spaces and letters
+    assert describe(shift_row(0.1, 0, "span", 'a"b', ("c<d", "x мир;"))) == "span#ab.cd.x"
+    assert describe(shift_row(0.1, 0, "p", "a\nb\x00c", ("x\t",))) == "p#abc.x"
+    assert len(describe(shift_row(0.1, 0, "div", "i" * 300, ("c" * 300, "d" * 300)))) <= 120
+
+
+def test_given_more_than_five_shifts_when_reported_then_five_largest_in_order():
+    shifts = [shift_row(0.05, 1000), shift_row(0.40, 2000, "img", "late"), shift_row(0.30, 3000),
+              shift_row(0.20, 4000), shift_row(0.10, 5000), shift_row(0.35, 6000), shift_row(0.02, 7000)]
+    top = site_shots_probe._top_shifts(shifts)
+    assert [row["value"] for row in top] == [0.4, 0.35, 0.3, 0.2, 0.1]
+    assert [row["time"] for row in top] == [2000, 6000, 3000, 4000, 5000]
+    assert top[0]["element"] == "img#late"
+    assert set(top[0]) == {"value", "time", "element"}
+
+
+def test_given_the_page_bent_its_shift_store_when_shaped_then_cut_to_shape():
+    rows = site_shots_probe._shift_rows(
+        [shift_row(0.20, 12, "div", "x") | {"cls": "many", "tag": 5},
+         "junk", [1], None,
+         {"v": 0.10, "t": -5, "tag": "p", "id": "y", "cls": ["a", 7]},
+         {"v": "x", "t": "9", "tag": "i", "id": "z", "cls": ["c" * 300]}]
+        + [shift_row(0.1, 8000)] * (site_shots_probe.SHIFT_RAW_MAX + 100))
+    assert len(rows) == site_shots_probe.SHIFT_RAW_MAX  # the store cannot grow without end
+    assert rows[0] == {"v": 0.1, "t": 0.0, "tag": "p", "id": "y", "cls": ["a"]}  # sorted by time
+    assert rows[1] == {"v": 0.0, "t": 9.0, "tag": "i", "id": "z", "cls": ["c" * 40]}
+    assert rows[2] == {"v": 0.2, "t": 12.0, "tag": "", "id": "x", "cls": []}
+    assert rows[3] == {"v": 0.1, "t": 8000.0, "tag": "div", "id": "", "cls": []}
+
+
+def test_given_old_probe_answer_without_shifts_when_captured_then_empty_list():
+    result = site_shots.capture(GOOD_BASE, ["/a/"], runner=good_run())
+    assert result["ok"] is True
+    for shot in result["shots"]:
+        assert shot["shifts"] == []
+
+
+def test_given_probe_answer_with_shifts_when_captured_then_records_carry_them():
+    shifts = [{"value": 0.25, "time": 234, "element": "div#top.fixed"},
+              {"value": 0.1, "time": 5678, "element": "img"}]
+
+    def run(argv, **kwargs):
+        payload = build_payload(json.loads(argv[8]), Path(argv[4]))
+        for page in payload["pages"]:
+            for view in page["views"].values():
+                view["shifts"] = shifts
+        return finished(json.dumps(payload).encode("utf-8"))
+
+    result = site_shots.capture(GOOD_BASE, ["/a/"], runner=run)
+    assert result["ok"] is True
+    for shot in result["shots"]:
+        assert shot["shifts"] == shifts
+
+
+@pytest.mark.parametrize("element", ["div#top.fixed:after", "div top", "дом", "a" * 121, "div\n", None])
+def test_given_shift_element_of_other_letters_when_captured_then_probe_failed(element):
+    def run(argv, **kwargs):
+        payload = build_payload(json.loads(argv[8]), Path(argv[4]))
+        for page in payload["pages"]:
+            for view in page["views"].values():
+                view["shifts"] = [{"value": 0.1, "time": 5, "element": element}]
+        return finished(json.dumps(payload).encode("utf-8"))
+
+    assert site_shots.capture(GOOD_BASE, ["/a/"], runner=run) == {"ok": False, "error": "probe-failed"}
+
+
+@pytest.mark.parametrize("load_takes_ms,settle_ms,left_ms", [
+    (100, 7500, 6900), (4700, 7500, 2300), (60_000, 7500, 2000), (60_000, 2500, 625)])
+def test_given_slow_load_when_waited_then_the_time_comes_out_of_the_image_budget(
+        monkeypatch, load_takes_ms, settle_ms, left_ms):
+    clock = [0.0]
+
+    class Page:
+        async def wait_for_load_state(self, _state, *, timeout):
+            clock[0] += min(load_takes_ms, timeout) / 1000
+            if load_takes_ms > timeout:
+                raise TimeoutError
+
+        async def wait_for_timeout(self, wait_ms):
+            clock[0] += wait_ms / 1000
+
+    monkeypatch.setattr(site_shots_probe.time, "monotonic", lambda: clock[0])
+    waited = site_shots_probe._wait_loaded(Page(), settle_ms)
+    with pytest.raises(StopIteration) as done:  # nothing in the fake page suspends
+        waited.send(None)
+    assert done.value.value == left_ms
+
+
+def test_given_shifts_filling_exactly_five_seconds_then_one_window():
+    rows = [{"t": when, "v": 0.1} for when in (0, 900, 1800, 2700, 3600, 4500, 5000)]
+    assert site_shots_probe._cls_session_value(rows) == pytest.approx(0.7)

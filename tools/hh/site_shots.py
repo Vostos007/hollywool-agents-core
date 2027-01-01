@@ -4,9 +4,11 @@
 capture() runs site_shots_probe.py as a separate process of the given
 interpreter (the listener venv has no playwright) and returns the
 validated result: one flat record per page and screen — the JPEG bytes
-(straight from playwright, no PNG conversion), CLS, horizontal overflow,
-the page's images with their sizes, the page-error count and the HTTP
-status. The site address and the host map come from the calling code;
+(straight from playwright, no PNG conversion), CLS, the five largest
+layout shifts (value, time from navigation start, the element's tag,
+id and classes — optional, an older probe sends none), horizontal
+overflow, the page's images with their sizes, the page-error count and
+the HTTP status. The site address and the host map come from the calling code;
 the model only ever names site-relative paths (one leading "/", clean,
 at most 300 characters, at most 3 pages per call).
 
@@ -50,7 +52,11 @@ ENV_NAMES = ("PATH", "HOME", "LANG", "TMPDIR", "PLAYWRIGHT_BROWSERS_PATH", "PYTH
 
 PAYLOAD_KEYS = frozenset({"ok", "elapsed_s", "pages"})
 PAGE_KEYS = frozenset({"path", "views"})
-VIEW_KEYS = frozenset({"file", "cls", "overflow", "images", "errors", "status"})
+VIEW_KEYS = frozenset({"file", "cls", "shifts", "overflow", "images", "errors", "status"})
+VIEW_REQUIRED_KEYS = VIEW_KEYS - {"shifts"}  # an older probe sends no shifts at all
+SHIFT_KEYS = frozenset({"value", "time", "element"})
+SHIFTS_MAX = 5
+SHIFT_ELEMENT_RE = re.compile(r"[A-Za-z0-9_#.-]{0,120}")
 IMAGE_KEYS = frozenset({"name", "kb"})
 # probe failures the listener passes through by name; anything else is probe-failed
 KNOWN_PROBE_ERRORS = frozenset({"too-large"})
@@ -111,7 +117,7 @@ def _check_host_map(host_map: object) -> tuple[str, str] | None:
 def _compose_view(entry: object, folder: Path, root: Path) -> dict | None:
     """One validated view entry with the image bytes read from folder, or
     None on any shape violation; _TooLargeError on a broken size cap."""
-    if not isinstance(entry, dict) or set(entry) != VIEW_KEYS:
+    if not isinstance(entry, dict) or not VIEW_REQUIRED_KEYS <= set(entry) <= VIEW_KEYS:
         return None
     file_name = entry["file"]
     if not isinstance(file_name, str) or FILE_NAME_RE.fullmatch(file_name) is None:
@@ -148,10 +154,31 @@ def _compose_view(entry: object, folder: Path, root: Path) -> dict | None:
     if (not isinstance(status, int) or isinstance(status, bool)
             or not (status == 0 or 100 <= status <= 599)):
         return None
+    shift_rows = []
+    if "shifts" in entry:  # optional: an older probe answer has no field
+        shifts = entry["shifts"]
+        if not isinstance(shifts, list) or len(shifts) > SHIFTS_MAX:
+            return None
+        for shift in shifts:
+            if not isinstance(shift, dict) or set(shift) != SHIFT_KEYS:
+                return None
+            value, when, element = shift["value"], shift["time"], shift["element"]
+            if (not isinstance(value, (int, float)) or isinstance(value, bool)
+                    or not 0 <= float(value) <= 100):
+                return None
+            if (not isinstance(when, (int, float)) or isinstance(when, bool)
+                    or not 0 <= float(when) <= 600_000):  # no page is measured longer than the probe's own timeout
+                return None
+            if not isinstance(element, str) or SHIFT_ELEMENT_RE.fullmatch(element) is None:
+                return None
+            shift_rows.append({"value": round(float(value), 3),
+                               "time": int(when),
+                               "element": element})
     if file_path.stat().st_size > SHOT_MAX_BYTES:
         raise _TooLargeError()
     return {"image": file_path.read_bytes(),
             "cls": round(float(cls), 3),
+            "shifts": shift_rows,
             "overflow": overflow,
             "images": rows,
             "errors": errors,
@@ -203,7 +230,7 @@ def capture(base_url, paths, *, host_map=None, runner=None,
     """Run the probe once and return its validated result.
 
     {"ok": True, "shots": [records], "elapsed_s": float} on success, where
-    every record is {path, view, image: bytes, cls, overflow,
+    every record is {path, view, image: bytes, cls, shifts, overflow,
     images: [{name, kb}], errors, status}; {"ok": False, "error": kind}
     with kind from CAPTURE_ERRORS otherwise. Raises ValueError for a bad
     base_url, bad page paths (site-relative only), a bad host pair, a bad

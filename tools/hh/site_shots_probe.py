@@ -10,9 +10,12 @@ paths. One JSON document on stdout, one fixed shape:
    "pages": [{"path": str, "views": {"desktop": {...}, "tablet": {...},
                                      "phone": {...}}}]}
 
-with one view entry {"file", "cls", "overflow", "images": [{"name",
+with one view entry {"file", "cls", "shifts", "overflow", "images": [{"name",
 "kb"}], "errors", "status"} — file is a plain name inside the temp
-folder, cls is the layout-shift sum without hadRecentInput, overflow
+folder, cls is the largest layout-shift session window without
+hadRecentInput (web-vitals: pauses under 1 s, window at most 5 s),
+shifts lists up to five of the largest shifts with value, time from
+the navigation start and the element's tag, id and two classes, overflow
 says the page horizontally overflows, images lists the page's <img>
 elements with their transfer sizes, errors counts uncaught page errors
 (their texts never leave this probe) and status is the HTTP status of
@@ -69,17 +72,33 @@ VIEW_SETTINGS = {
               "is_mobile": True, "has_touch": True},
 }
 
+LOAD_WAIT_MS = 5000  # an image that never answers must not hold the whole shot
+SHIFT_RAW_MAX = 20_000  # raw shift records kept in the page: one per frame for five minutes, never without end
+
 _CLS_INIT = """(() => {
     performance.setResourceTimingBufferSize(5000);  // the default 250 loses late images
-    window.__hw_cls = 0;
+    window.__hw_shifts = [];
     try {
         new PerformanceObserver(list => {
             for (const entry of list.getEntries()) {
-                if (!entry.hadRecentInput) window.__hw_cls += entry.value;
+                if (entry.hadRecentInput) continue;  // the page's own visitors click; the probe never does
+                if (window.__hw_shifts.length >= SHIFT_RAW_MAX) return;
+                let tag = "", nodeId = "", cls = [];
+                for (const source of entry.sources || []) {  // the first moved element names the shift
+                    const node = source && source.node;
+                    if (node && node.tagName) {
+                        tag = String(node.tagName).toLowerCase().slice(0, 40);
+                        if (node.id) nodeId = String(node.id).slice(0, 40);
+                        for (let i = 0; node.classList && i < node.classList.length && cls.length < 2; i++)
+                            cls.push(String(node.classList[i]).slice(0, 40));
+                        break;
+                    }
+                }
+                window.__hw_shifts.push({v: entry.value, t: entry.startTime, tag: tag, id: nodeId, cls: cls});
             }
         }).observe({ type: "layout-shift", buffered: true });
-    } catch (err) { /* no observer: cls stays 0 */ }
-})();"""
+    } catch (err) { /* no observer: no shifts */ }
+})();""".replace("SHIFT_RAW_MAX", str(SHIFT_RAW_MAX))
 
 _SCROLL_JS = """async (settleMs) => {
     const step = Math.max(300, window.innerHeight);
@@ -226,6 +245,62 @@ def _num(value: object) -> float:
     return number if math.isfinite(number) else 0.0
 
 
+def _text(value: object, cap: int) -> str:
+    return value[:cap] if isinstance(value, str) else ""
+
+
+def _shift_rows(shifts: object) -> list[dict]:
+    """The page's raw shift list cut to shape: numbers, strings and at most
+    two classes (the page's own scripts can bend the observer's store)."""
+    rows = []
+    for shift in shifts if isinstance(shifts, list) else []:
+        if len(rows) >= SHIFT_RAW_MAX:  # a broken page cannot grow this without end
+            break
+        if isinstance(shift, dict):
+            classes = shift.get("cls")
+            kept = [c[:40] for c in classes if isinstance(c, str)][:2] if isinstance(classes, list) else []
+            rows.append({"v": max(0.0, _num(shift.get("v"))),
+                         "t": max(0.0, _num(shift.get("t"))),  # the first shift may start below zero
+                         "tag": _text(shift.get("tag"), 40),
+                         "id": _text(shift.get("id"), 40),
+                         "cls": kept})
+    rows.sort(key=lambda row: row["t"])  # the window math walks them in time order
+    return rows
+
+
+def _cls_session_value(rows: list[dict]) -> float:
+    """CLS as in web-vitals: the largest session window — shifts with pauses
+    under 1 s inside a window at most 5 s long, never the sum of all time."""
+    best = session = 0.0
+    first = last = None
+    for row in rows:
+        when, value = row["t"], row["v"]
+        if session and when - last < 1000 and when - first <= 5000:
+            session += value
+        else:
+            session, first = value, when
+        last = when
+        best = max(best, session)
+    return best
+
+
+def _shift_element(row: dict) -> str:
+    """tag#id.class.class of the moved element. The page writes these names, so only
+    letters, digits, "_" and "-" stay: no text of the page can travel in them."""
+    names = [row["tag"], *(["#" + row["id"]] if row["id"] else []), *("." + name for name in row["cls"][:2])]
+    return "".join(re.sub(r"[^A-Za-z0-9_#.-]", "", name) for name in names)[:120]
+
+
+def _top_shifts(rows: list[dict]) -> list[dict]:
+    """The five largest shifts: value, time from the navigation start and
+    the element's short description."""
+    top = sorted(rows, key=lambda row: -row["v"])[:5]
+    return [{"value": round(min(100.0, row["v"]), 3),
+             "time": int(round(row["t"])),
+             "element": _shift_element(row)}
+            for row in top]
+
+
 def _image_rows(images: object) -> list[dict]:
     """The page's own scripts can bend the measurement, so its answer is cut to shape here."""
     rows = []
@@ -244,6 +319,18 @@ async def _shoot_jpeg(page, view: str, height: float, width: float) -> bytes:
             clip={"x": 0, "y": 0, "width": max(width, VIEW_SETTINGS[view]["viewport"]["width"]),
                   "height": SHOT_HEIGHT_MAX})
     return await page.screenshot(type="jpeg", quality=JPEG_QUALITY, full_page=True)
+
+
+async def _wait_loaded(page, settle_ms: int) -> int:
+    """Nobody scrolls in the first moments: scripts that fold the page while it loads would be
+    counted as jumps before the reader's eyes (#1264). The wait is taken out of the time for slow
+    images, not added to it: what is left is returned, at least a quarter for the lazy ones."""
+    started = time.monotonic()
+    with contextlib.suppress(Exception):
+        await page.wait_for_load_state("load", timeout=min(LOAD_WAIT_MS, max(1, settle_ms - 500)))
+    with contextlib.suppress(Exception):
+        await page.wait_for_timeout(500)
+    return max(settle_ms // 4, settle_ms - round((time.monotonic() - started) * 1000))
 
 
 async def _shoot_view(browser, guard, base_url: str, path: str,
@@ -276,8 +363,10 @@ async def _shoot_view(browser, guard, base_url: str, path: str,
             await page.goto(base_url + path, wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS)
         for _ in range(3):  # A script opened another page meanwhile: everything is taken again, from that one.
             pages = opened["pages"]
-            scrolled = await _eval(page, _SCROLL_JS, default=False, arg=settle_ms)
-            cls = _num(await _eval(page, "() => window.__hw_cls", default=0))
+            left_ms = await _wait_loaded(page, settle_ms)
+            scrolled = await _eval(page, _SCROLL_JS, default=False, arg=left_ms)
+            shifts = _shift_rows(await _eval(page, "() => window.__hw_shifts", default=[]))
+            cls = _cls_session_value(shifts)
             overflow = bool(await _eval(page, _OVERFLOW_JS, default=False))
             height = _num(await _eval(page, _HEIGHT_JS, default=0))
             images = await _eval(page, _IMAGES_JS, default=[])
@@ -286,6 +375,8 @@ async def _shoot_view(browser, guard, base_url: str, path: str,
             same = opened["pages"] == pages
             if same and scrolled:
                 break
+            if same:  # the full-page shot may shift the page: the next read starts clean
+                await _eval(page, "() => { window.__hw_shifts = [] }", default=None)
             with contextlib.suppress(Exception):
                 await page.wait_for_load_state("domcontentloaded", timeout=NAV_TIMEOUT_MS)
         # Status 0 also for a page that never stayed: the shot and the numbers may not belong together.
@@ -295,6 +386,7 @@ async def _shoot_view(browser, guard, base_url: str, path: str,
         (out_dir / f"{stem}.jpg").write_bytes(shot)
         return {"file": f"{stem}.jpg",
                 "cls": round(min(100.0, max(0.0, cls)), 3),
+                "shifts": _top_shifts(shifts),
                 "overflow": overflow,
                 "images": _image_rows(images),
                 "errors": counters["errors"],
