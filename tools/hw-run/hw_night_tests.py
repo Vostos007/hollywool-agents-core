@@ -26,6 +26,7 @@ def execute(permit, budget, args, now):
     runtime = min(RUN_MAX_S, budget - wait) - 60
     if runtime <= 0:
         return 124
+    permit.NIGHT_CACHE_FREE = True
     return _run_admitted(permit, [sys.executable, "-m", "pytest", *args], wait, runtime, CAPACITY_RC)
 
 

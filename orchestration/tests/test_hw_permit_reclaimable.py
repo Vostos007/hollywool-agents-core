@@ -69,6 +69,19 @@ def test_clean_active_page_cache_is_reclaimable(hw, monkeypatch, extra, dirty, h
     assert hw.resources("lane")["parent_head_mb"] == 636  # только для тестов CI
 
 
+def test_night_flag_counts_clean_cache_for_local_tests_only(hw, monkeypatch):
+    """Ночной запуск тестов: кэш вытесняется и у местных тестов; грязный и память программ — заняты."""
+    monkeypatch.setenv("HW_PERMIT_PRIORITY", "local")
+    path = group(service(hw), 1536*M, 2048*M, 900*M)
+    (path / "memory.stat").write_text(stat() + active(500))
+    assert hw.resources("tests")["parent_head_mb"] == 636  # без флага, как прежде
+    monkeypatch.setattr(hw, "NIGHT_CACHE_FREE", True)
+    assert hw.resources("tests")["parent_head_mb"] == 1343
+    assert hw.resources("lane")["parent_head_mb"] == 636
+    (path / "memory.stat").write_text(stat(inactive=0) + active(0, file=0, anon=900))
+    assert hw.resources("tests")["mem_ok"] is False
+
+
 def test_slab_alone_does_not_admit(hw, monkeypatch):
     monkeypatch.setenv("HW_PERMIT_PRIORITY", "ci")
     path = group(service(hw), 1536*M, 2048*M, 1100*M)

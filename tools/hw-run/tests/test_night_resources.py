@@ -24,12 +24,15 @@ def test_admission(monkeypatch):
 
     def run(kind, argv, **kwargs):
         seen.append((kind, argv, kwargs))
+        cache_free.append(permit.NIGHT_CACHE_FREE)
         return 124, True
 
-    permit = SimpleNamespace(plan_add=lambda *a, **k: {"id": "p"}, run_result=run)
+    cache_free = []
+    permit = SimpleNamespace(NIGHT_CACHE_FREE=False, plan_add=lambda *a, **k: {"id": "p"}, run_result=run)
     assert runner.execute(permit, 1800, ["-q"], datetime(2026, 12, 12, 12, tzinfo=night.PARIS)) == 124
-    assert not seen
+    assert not seen and permit.NIGHT_CACHE_FREE is False  # днём расчёт памяти прежний
     assert runner.execute(permit, 1800, ["-q"], datetime(2026, 12, 12, 2, tzinfo=night.PARIS)) == runner.CAPACITY_RC
+    assert cache_free == [True]  # к запросу слота ночной расчёт уже включён
     kind, argv, kwargs = seen.pop()
     assert kind == "tests" and argv[1:3] == ["-m", "pytest"]
     assert kwargs["plan_token"] == "p"

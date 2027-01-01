@@ -132,6 +132,11 @@ def _really_outside_worker() -> bool:
         return False
     paths = [line.split(":", 2)[2] for line in lines if line.startswith("0::")]
     return len(paths) == 1 and not (paths[0] == WORKER_UNIT or paths[0].startswith(WORKER_UNIT + "/"))
+
+
+# Включает только ночной запуск тестов (tools/hw-run/hw_night_tests.py): чистый файловый кэш
+# группы не считать занятым, как у тестов CI (#757). 01.01.2027 цикл час ждал память: кэша 28 ГиБ, anon 3,5 ГиБ.
+NIGHT_CACHE_FREE = False
 MOUNTINFO = Path(os.environ.get("HW_PERMIT_MOUNTINFO", "/proc/self/mountinfo"))
 MAX_LOAD_PER_CORE = float(os.environ.get("HW_PERMIT_MAX_LOAD_PER_CORE", "2"))
 # 07.10 (дефект в DEFECTS.md): дневная волна полос держит load 30–57 при
@@ -377,7 +382,7 @@ def _memory_capacity(kind: str | None = None) -> tuple[int | None, str | None, l
                   if values[name] is not None]
         if limits:
             current = values["current"]
-            if kind == "tests" and _my_priority() == "ci":
+            if kind == "tests" and (_my_priority() == "ci" or NIGHT_CACHE_FREE):
                 try:
                     rows = [line.split() for line in _read_small(group / "memory.stat").splitlines()]
                     fields = dict(rows)
