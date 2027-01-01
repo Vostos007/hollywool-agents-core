@@ -394,7 +394,7 @@ orchestration:
     kind: own
     source: hollywool-agents
     version: "7"
-    sha256: "f71549906701b9a3356853b1e30847503ab38a4ef24aada9d899e523dfe6597e"
+    sha256: "6fde2c3f28b0d633e857e18f395651378ef1206ffa9f3b1186002b397e60e3ad"
 
   - name: hw-review-runtime
     path: tools/hw_review_runtime.py

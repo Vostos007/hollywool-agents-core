@@ -1178,11 +1178,12 @@ def check_journal_bytes(data: bytes, thread_id: str, repo: Path, *, cwd: Path | 
 
 # (type, subtype) pairs of `claude -p --output-format stream-json --verbose --include-hook-events`
 # without partial messages, as read in two read-only probes on 2026-11-30 (Claude Code 2.1.332).
-# Anything else — a hook lifecycle event, compaction, forwarded subagent text, a result of another
+# Anything else — a hook lifecycle event, forwarded subagent text, a result of another
 # subtype, a type a newer CLI adds — refuses by name until a read-only probe adds it here.
 CLAUDE_EVENTS = frozenset({("system", "init"), ("system", "thinking_tokens"), ("assistant", None),
                            ("user", None), ("result", "success"), ("rate_limit_event", None),
-                           ("system", "permission_denied")})  # checked by _denied_calls, not inert
+                           ("system", "permission_denied"),  # checked by _denied_calls, not inert
+                           ("system", "status"), ("system", "compact_boundary")})  # checked by _compactions
 # Content blocks of an assistant message that carry no action: text is the answer, thinking and
 # redacted_thinking are data (redacted_thinking was not seen in the probes; it is inert).
 CLAUDE_INERT_BLOCKS = frozenset({"text", "thinking", "redacted_thinking"})
@@ -1261,6 +1262,72 @@ def _denied_calls(events: list[tuple[int, dict]], result: dict) -> tuple[dict[st
     if not isinstance(listed, list) or sorted(map(_canonical, listed)) != sorted(map(_canonical, expected)):
         reasons.append("result.permission_denials does not match the permission_denied events")
     return denied, reasons
+
+
+# Keys of the events of one automatic compaction, as two live reviews of Claude Code 2.1.358 printed them on 2027-01-01.
+CLAUDE_COMPACT_KEYS = {
+    "started": frozenset({"type", "subtype", "status", "compact_output_chars", "session_id", "uuid", "written_at"}),
+    "ended": frozenset({"type", "subtype", "status", "compact_result", "session_id", "uuid", "written_at"}),
+    "boundary": frozenset({"type", "subtype", "uuid", "compact_metadata", "logical_parent_uuid", "session_id", "written_at"}),
+    "summary": frozenset({"type", "message", "isSynthetic", "parent_tool_use_id", "session_id", "timestamp", "uuid"})}
+
+
+def _compact_step(event: dict) -> str | None:
+    """Which step of an automatic compaction this event is, by its exact live shape; None: it is none of them."""
+    if event.get("type") == "user":
+        message, step = event.get("message"), "summary"
+        content = message.get("content") if isinstance(message, dict) else None
+        fits = (event.get("isSynthetic") is True and isinstance(content, list) and len(content) == 1
+                and isinstance(content[0], dict) and content[0].keys() == {"type", "text"}
+                and content[0]["type"] == "text" and isinstance(content[0]["text"], str))
+    elif event.get("subtype") == "compact_boundary":
+        meta, step = event.get("compact_metadata"), "boundary"
+        fits = isinstance(meta, dict) and meta.get("trigger") == "auto"
+    elif event.get("status") == "compacting":
+        step, fits = "started", type(event.get("compact_output_chars")) is int
+    else:
+        step, fits = "ended", event.get("status") is None and event.get("compact_result") == "success"
+    stamp, own = event.get("timestamp" if step == "summary" else "written_at"), event.get("uuid")
+    return step if (fits and event.keys() == CLAUDE_COMPACT_KEYS[step] and isinstance(stamp, str) and _claude_stamp(stamp)
+                    and isinstance(own, str) and UUID_RE.fullmatch(own)) else None
+
+
+def _compactions(events: list[tuple[int, dict]]) -> tuple[set[int], list[str]]:
+    """Automatic compactions of the reviewer's own context: (lines of their summaries, reasons). The CLI replaces
+    the older messages with a summary and goes on in the same session, so nothing ran and nobody else spoke.
+    Only the whole live sequence counts: started (repeated as progress), ended, boundary, summary, one right
+    after another, where the boundary names that summary and messages already in this stream. Any of these
+    events outside the sequence is a refusal."""
+    summaries: set[int] = set()
+    reasons: list[str] = []
+    follows = {None: ("started",), "started": ("started", "ended"), "ended": ("boundary",), "boundary": ("summary",)}
+    before, seen, anchor = None, set(), None
+    for number, event in events:
+        ours = (event.get("type"), event.get("subtype")) in {("system", "status"), ("system", "compact_boundary")}
+        if before is None and not ours and "isSynthetic" not in event:
+            seen.add(event.get("uuid"))
+            continue
+        step = _compact_step(event) if ours or event.get("type") == "user" else None
+        fits = step in follows[before]
+        if fits and step == "boundary":
+            meta = event["compact_metadata"]
+            segment, kept = meta["preserved_segment"], meta["preserved_messages"]
+            anchor = segment["anchor_uuid"]
+            fits = (kept["anchor_uuid"] == anchor and bool(kept["uuids"]) and kept["uuids"] == kept["all_uuids"]
+                    and {event["logical_parent_uuid"], *kept["uuids"]} <= seen - {None}
+                    and [segment["head_uuid"], segment["tail_uuid"]] == [kept["uuids"][0], kept["uuids"][-1]])
+        elif fits and step == "summary":
+            fits = event["uuid"] == anchor
+        if not fits:
+            reasons.append(f"stream line {number}: not a whole automatic compaction of the reviewer's context")
+            return summaries, reasons
+        if step == "summary":
+            summaries.add(number)
+        seen.add(event["uuid"])
+        before = None if step == "summary" else step
+    if before is not None:
+        reasons.append("the stream ends inside a compaction")
+    return summaries, reasons
 
 
 def check_stream(data: bytes, session_id: str, repo: Path) -> tuple[list[str], dict]:
@@ -1409,6 +1476,8 @@ def _check_stream(data: bytes, session_id: str, repo: Path) -> tuple[list[str], 
     # Invoked tools and permission decisions, aloneness.
     denied, denied_reasons = _denied_calls(events, result)
     reasons += denied_reasons
+    summaries, compact_reasons = _compactions(events)
+    reasons += compact_reasons
     used: set[str] = set()
     for number, event in events:
         if event.get("type") == "assistant":
@@ -1425,7 +1494,7 @@ def _check_stream(data: bytes, session_id: str, repo: Path) -> tuple[list[str], 
                         reasons.append(f"stream line {number}: tool_use {name} is outside the read-only tools")
                 elif block.get("type") not in CLAUDE_INERT_BLOCKS:
                     reasons.append(f"stream line {number}: assistant block of unknown type {block.get('type')}")
-        elif event.get("type") == "user":
+        elif event.get("type") == "user" and number not in summaries:
             message = event.get("message") if isinstance(event.get("message"), dict) else {}
             content = message.get("content") if isinstance(message.get("content"), list) else []
             results_here = [block.get("tool_use_id") for block in content
@@ -1485,6 +1554,7 @@ def _check_stream(data: bytes, session_id: str, repo: Path) -> tuple[list[str], 
         "claude_code_version": version,
         "num_turns": turns,
         **({"denied_calls": len(denied)} if denied else {}),
+        **({"compactions": len(summaries)} if summaries else {}),
         "stream_sha256": hashlib.sha256(data).hexdigest(),
         "answer": shown,  # the result text for the shared answer parser; not part of the receipt
     }
@@ -2214,7 +2284,8 @@ def receipt_problem(receipt: dict) -> str | None:
 
 # Facts `check_stream` derives from a stream; a receipt must repeat them unchanged.
 _STREAM_FACT_FIELDS = ("kind", "family", "model", "requested_model", "session_id", "cwd", "tools",
-                       "tools_used", "permission_mode", "claude_code_version", "num_turns", "denied_calls", "stream_sha256")
+                       "tools_used", "permission_mode", "claude_code_version", "num_turns", "denied_calls", "compactions",
+                       "stream_sha256")
 
 
 def _stream_facts_problem(facts: dict, reviewer: dict, answer: object) -> str | None:
@@ -2609,9 +2680,10 @@ def _reviewer_problem(reviewer: object) -> str | None:
     turns = reviewer.get("num_turns")
     if isinstance(turns, bool) or not isinstance(turns, int) or turns < 1:
         return bad("num_turns", "not a positive integer")
-    denied = reviewer.get("denied_calls", 1)
-    if type(denied) is not int or denied < 1:
-        return bad("denied_calls", "not a positive integer")
+    for field in ("denied_calls", "compactions"):
+        count = reviewer.get(field, 1)
+        if type(count) is not int or count < 1:
+            return bad(field, "not a positive integer")
     for field in ("stream_sha256", "diff_sha256"):
         value = reviewer.get(field)
         if not isinstance(value, str) or not HEX64_RE.fullmatch(value):

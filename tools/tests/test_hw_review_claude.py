@@ -422,6 +422,36 @@ WITNESS_CASES = [
 ]
 
 
+def compacted(items):
+    """The same review with one automatic compaction before the last answer, in the live shape of 2.1.358."""
+    at = items.index(last_assistant(items))
+    for event in items[:at]:
+        event.setdefault("uuid", str(uuid.uuid4()))
+    kept, stamp = [items[at - 2]["uuid"], items[at - 1]["uuid"]], last_assistant(items)["timestamp"][:19] + ".000Z"
+    anchor = str(uuid.uuid4())
+
+    def system(**fields):
+        return {"type": "system", "session_id": "<SESSION>", "uuid": str(uuid.uuid4()), "written_at": stamp, **fields}
+
+    items[at:at] = [
+        system(subtype="status", status="compacting", compact_output_chars=0),
+        system(subtype="status", status="compacting", compact_output_chars=900),
+        system(subtype="status", status=None, compact_result="success"),
+        system(subtype="compact_boundary", logical_parent_uuid=kept[-1], compact_metadata={
+            "trigger": "auto", "pre_tokens": 400000, "post_tokens": 20000, "cumulative_dropped_tokens": 380000,
+            "duration_ms": 50000,
+            "preserved_segment": {"head_uuid": kept[0], "anchor_uuid": anchor, "tail_uuid": kept[-1]},
+            "preserved_messages": {"anchor_uuid": anchor, "uuids": kept, "all_uuids": list(kept)}}),
+        {"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": "summary"}]}, "isSynthetic": True,
+         "parent_tool_use_id": None, "session_id": "<SESSION>", "timestamp": stamp, "uuid": anchor}]
+    return items
+
+
+def compact_steps(items):
+    at = next(i for i, e in enumerate(items) if e.get("subtype") == "status")
+    return at, items[at:at + 5]
+
+
 @pytest.mark.parametrize("script, code", [("printf 'a\\377'; exec sleep 30", 124), ("printf 'a\\377'", 0)],
                          ids=["timeout", "not UTF-8"])
 def test_the_real_runner_keeps_every_byte_of_a_broken_stream(world, tmp_path, monkeypatch, script, code):
@@ -498,6 +528,49 @@ class TestStreamWitnesses:
         assert "denied_calls" not in self.checked(world)[1]
         assert hw_review._stream_facts_problem(info, dict(info), info["answer"]) is None
         assert "denied_calls" in hw_review._stream_facts_problem(info, {**info, "denied_calls": True}, info["answer"])
+
+    def test_an_automatic_compaction_is_a_fact(self, world):
+        reasons, info = self.checked(world, items=compacted(events()))
+        assert reasons == [] and info["compactions"] == 1
+        assert "compactions" not in self.checked(world)[1]
+        assert hw_review._stream_facts_problem(info, dict(info), info["answer"]) is None
+        assert "compactions" in hw_review._stream_facts_problem(info, {**info, "compactions": True}, info["answer"])
+        reasons, info = self.checked(world, items=compacted(compacted(events())))
+        assert reasons == [] and info["compactions"] == 2
+
+    @pytest.mark.parametrize("spoil", [
+        lambda items, at, steps: items.pop(at + 4),
+        lambda items, at, steps: items.pop(at + 3),
+        lambda items, at, steps: items.pop(at + 2),
+        lambda items, at, steps: items.__delitem__(slice(at, at + 2)),
+        lambda items, at, steps: items.__delitem__(slice(at, at + 4)),
+        lambda items, at, steps: items.__delitem__(slice(at + 1, at + 5)),
+        lambda items, at, steps: items.insert(at + 5, {**steps[4], "uuid": str(uuid.uuid4())}),
+        lambda items, at, steps: items.insert(at + 4, items.pop(at - 1)),
+        lambda items, at, steps: steps[2].__setitem__("compact_result", "failed"),
+        lambda items, at, steps: steps[0].__setitem__("status", "requesting"),
+        lambda items, at, steps: steps[0].__setitem__("hook", "x"),
+        lambda items, at, steps: steps[0].__setitem__("written_at", "yesterday"),
+        lambda items, at, steps: steps[3]["compact_metadata"].__setitem__("trigger", "manual"),
+        lambda items, at, steps: steps[3].__setitem__("compact_metadata", []),
+        lambda items, at, steps: steps[3]["compact_metadata"].pop("preserved_segment"),
+        lambda items, at, steps: steps[3]["compact_metadata"]["preserved_messages"]["uuids"].append(str(uuid.uuid4())),
+        lambda items, at, steps: steps[3].__setitem__("logical_parent_uuid", str(uuid.uuid4())),
+        lambda items, at, steps: steps[4].__setitem__("uuid", str(uuid.uuid4())),
+        lambda items, at, steps: steps[4].__setitem__("isSynthetic", 1),
+        lambda items, at, steps: steps[4]["message"]["content"].append({"type": "tool_result", "tool_use_id": "x"}),
+        lambda items, at, steps: steps[4].__setitem__("parent_tool_use_id", "toolu_synthetic_0001"),
+        lambda items, at, steps: steps[4].__setitem__("session_id", "other"),
+        lambda items, at, steps: last_assistant(items)["message"].__setitem__("model", "claude-haiku-5-5"),
+    ], ids=["no summary", "no boundary", "no end", "no start", "summary alone", "start alone", "two summaries",
+            "event inside", "failed", "another status", "extra key", "bad stamp", "manual", "metadata is a list", "no segment",
+            "unknown message kept", "unknown parent", "another summary", "synthetic is 1", "tool result in summary",
+            "subagent", "another session", "another model after it"])
+    def test_a_broken_compaction_is_refused_without_a_crash(self, world, spoil):
+        items = compacted(events())
+        spoil(items, *compact_steps(items))
+        reasons, facts = self.checked(world, items=items)
+        assert reasons and facts == {}
 
     @pytest.mark.parametrize("name", ["Read", "Grep", "Glob"])
     @pytest.mark.parametrize("count", [1, 2])
@@ -632,7 +705,7 @@ class TestStreamWitnesses:
         (stream(items=events()[:-1] + [{"type": "system", "subtype": "hook_started", "session_id": "<SESSION>"}, events()[-1]]),
          "unknown event system/hook_started"),
         (stream(items=events()[:-1] + [{"type": "system", "subtype": "compact_boundary", "session_id": "<SESSION>"}, events()[-1]]),
-         "unknown event system/compact_boundary"),
+         "not a whole automatic compaction"),
         (stream(items=events()[:-1] + [dict(events()[-1], subtype="error_max_turns")]), "unknown event result/error_max_turns"),
     ], ids=["not-json", "empty", "no-init-first", "result-not-last", "init-last", "two-inits", "two-results",
            "stream_event", "hook-event", "compaction", "result-error-subtype"])
